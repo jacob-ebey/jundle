@@ -9,7 +9,7 @@
 //! (semantic, traverser) churned smp slabs back to the OS,
 //! and system time dominated the build (2.5s system vs 1.25s
 //! user on an M1). Here threads carve thread-local blocks
-//! (256KB) out of large mmap chunks (16MB doubling to
+//! (1MB) out of large mmap chunks (16MB doubling to
 //! 64MB) with one atomic fetchAdd per block, then bump
 //! locally with no atomics at all: a fetchAdd per allocation
 //! put every worker on one cache line and resolve time
@@ -27,7 +27,6 @@
 
 const std = @import("std");
 const profile = @import("profile.zig");
-const spin = @import("spin.zig");
 
 const Allocator = std.mem.Allocator;
 const Alignment = std.mem.Alignment;
@@ -46,15 +45,20 @@ const first_chunk_len = 16 * 1024 * 1024;
 // build. 64MB chunks still amortize mmap to noise.
 const max_chunk_len = 64 * 1024 * 1024;
 /// Thread-local block carved from the global chunk per refill.
-const local_block_len = 256 * 1024;
+const local_block_len = 1024 * 1024;
 /// Allocations larger than this bypass the local block (they
 /// would waste most of it) and reserve globally.
-const local_max_len = 64 * 1024;
+const local_max_len = 128 * 1024;
 
 var current: std.atomic.Value(?*Chunk) = std.atomic.Value(?*Chunk).init(null);
-var chunks: ?*Chunk = null;
-var chunks_mutex: spin.Mutex = .init;
-var next_chunk_len: usize = first_chunk_len;
+/// Lock-free stack of every chunk (for reset): CAS push in
+/// newChunk, atomic exchange in reset (single-threaded then).
+var chunks: std.atomic.Value(?*Chunk) = std.atomic.Value(?*Chunk).init(null);
+/// Chunk installs attempted so far (race losers and
+/// allocation failures included); sizes double per attempt
+/// without a lock around the size counter. Counting
+/// attempts only makes later chunks reach the cap sooner.
+var chunk_installs: std.atomic.Value(usize) = .init(0);
 /// Bumped by reset(); thread-local blocks from an older
 /// generation point into unmapped chunks and are discarded.
 var generation: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
@@ -110,18 +114,15 @@ pub fn stats() Stats {
 /// (build start, after discovery/parallel workers joined).
 pub fn reset() void {
     _ = generation.fetchAdd(1, .release);
-    chunks_mutex.lock();
-    defer chunks_mutex.unlock();
-    var chunk = chunks;
+    var chunk = chunks.swap(null, .acq_rel);
     while (chunk) |c| {
         const next = c.next;
         std.heap.page_allocator.free(c.base[0..c.len]);
         std.heap.page_allocator.destroy(c);
         chunk = next;
     }
-    chunks = null;
     current.store(null, .release);
-    next_chunk_len = first_chunk_len;
+    chunk_installs.store(0, .release);
     stat_requested_bytes.store(0, .monotonic);
     stat_alloc_calls.store(0, .monotonic);
     stat_reserved_bytes.store(0, .monotonic);
@@ -152,20 +153,20 @@ fn newChunk(len: usize) ?*Chunk {
         _ = stat_reserved_bytes.fetchAdd(len, .monotonic);
         _ = stat_chunks.fetchAdd(1, .monotonic);
     }
-    chunks_mutex.lock();
-    defer chunks_mutex.unlock();
-    chunk.next = chunks;
-    chunks = chunk;
+    while (true) {
+        const head = chunks.load(.acquire);
+        chunk.next = head;
+        if (chunks.cmpxchgWeak(head, chunk, .acq_rel, .acquire) == null) break;
+    }
     return chunk;
 }
 
 /// Install a fresh current chunk unless another thread beat
 /// us to it. Returns the chunk to retry allocation in.
 fn installChunk(stale: ?*Chunk) ?*Chunk {
-    chunks_mutex.lock();
-    const size = next_chunk_len;
-    next_chunk_len = @min(next_chunk_len * 2, max_chunk_len);
-    chunks_mutex.unlock();
+    const installs = chunk_installs.fetchAdd(1, .monotonic);
+    const shift: u6 = @intCast(@min(installs, 2));
+    const size = @min(@as(usize, first_chunk_len) << shift, @as(usize, max_chunk_len));
     const chunk = newChunk(size) orelse return null;
     // Publish only if current is still the chunk that ran
     // out; otherwise the new chunk stays in the reset list
@@ -178,26 +179,7 @@ fn installChunk(stale: ?*Chunk) ?*Chunk {
 }
 
 fn alloc(_: *anyopaque, len: usize, alignment: Alignment, _: usize) ?[*]u8 {
-    if (profile.enabled()) {
-        _ = stat_requested_bytes.fetchAdd(len, .monotonic);
-        _ = stat_alloc_calls.fetchAdd(1, .monotonic);
-        const bucket: usize = if (len <= 64)
-            0
-        else if (len <= 256)
-            1
-        else if (len <= 1024)
-            2
-        else if (len <= 4096)
-            3
-        else if (len <= 16384)
-            4
-        else if (len <= 65536)
-            5
-        else
-            6;
-        _ = stat_bucket_bytes[bucket].fetchAdd(len, .monotonic);
-        _ = stat_bucket_calls[bucket].fetchAdd(1, .monotonic);
-    }
+    account(len);
     const align_bytes = alignment.toByteUnits();
     if (len <= local_max_len) {
         const gen = generation.load(.acquire);
@@ -281,3 +263,105 @@ fn remap(_: *anyopaque, memory: []u8, alignment: Alignment, new_len: usize, ret_
 }
 
 fn free(_: *anyopaque, _: []u8, _: Alignment, _: usize) void {}
+
+/// Child allocator for one yuku tree arena, with virtual slack.
+///
+/// A tree's ArenaAllocator grows geometrically: each new chunk
+/// is 1.5x (previous + need), and every chunk is retained
+/// until build end. For a ~500-byte module that requested
+/// ~76KB in two 16-64KB chunks (synthetic histogram: bucket5
+/// was 460MB of 613MB requested) for maybe 35KB live, and the
+/// touched pages of those chunks are the page-fault/system
+/// cost at 19k modules. ArenaAllocator first tries to resize
+/// its current chunk in place through the child allocator;
+/// that only succeeds when the chunk happens to be the last
+/// bump on the thread, which interleaved graph allocations
+/// usually defeat.
+///
+/// This wrapper reserves slack after the arena's first chunk:
+/// the reservation advances the bump cursor (virtual space in
+/// already-mmap'd chunks; untouched pages never fault), and
+/// resize of that chunk then always succeeds up to the
+/// reservation, so the arena stays a single chunk sized to
+/// what the tree actually touches. Requested-bytes accounting
+/// counts what the arena asked for, not the slack; reserved
+/// bytes show the virtual cost.
+///
+/// Sizing: live tree bytes scale with yuku's node capacity
+/// estimate (max(256, len/2) nodes) plus semantic arrays, so
+/// slack is max(64KB, 4x first chunk) capped at 8MB; beyond
+/// that the arena allocates further chunks normally.
+const TreeChild = struct {
+    base: ?[*]u8 = null,
+    capacity: usize = 0,
+
+    const vtable: Allocator.VTable = .{
+        .alloc = treeAlloc,
+        .resize = treeResize,
+        .remap = treeRemap,
+        .free = free,
+    };
+
+    fn treeAlloc(ctx: *anyopaque, len: usize, alignment: Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *TreeChild = @ptrCast(@alignCast(ctx));
+        // First large allocation is the arena's first chunk
+        // (node capacity); reserve slack behind it. Small
+        // allocations (direct scratch via child_allocator)
+        // and later arena chunks go through the bump arena.
+        if (self.base == null and len >= 4096) {
+            // Clamp before multiplying (len * 4 overflows for
+            // a huge first chunk); honor alignments past 64.
+            const capped = @min(len, 2 * 1024 * 1024);
+            const reserve = @max(len, @min(@max(64 * 1024, capped * 4), 8 * 1024 * 1024));
+            const ptr = allocGlobal(reserve, @max(64, alignment.toByteUnits())) orelse return null;
+            self.base = ptr;
+            self.capacity = reserve;
+            account(len);
+            return ptr;
+        }
+        return alloc(undefined, len, alignment, ret_addr);
+    }
+
+    fn treeResize(ctx: *anyopaque, memory: []u8, alignment: Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *TreeChild = @ptrCast(@alignCast(ctx));
+        if (self.base != null and memory.ptr == self.base.?) {
+            return new_len <= self.capacity;
+        }
+        return resize(undefined, memory, alignment, new_len, ret_addr);
+    }
+
+    fn treeRemap(ctx: *anyopaque, memory: []u8, alignment: Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        return if (treeResize(ctx, memory, alignment, new_len, ret_addr)) memory.ptr else null;
+    }
+};
+
+fn account(len: usize) void {
+    if (!profile.enabled()) return;
+    _ = stat_requested_bytes.fetchAdd(len, .monotonic);
+    _ = stat_alloc_calls.fetchAdd(1, .monotonic);
+    const bucket: usize = if (len <= 64)
+        0
+    else if (len <= 256)
+        1
+    else if (len <= 1024)
+        2
+    else if (len <= 4096)
+        3
+    else if (len <= 16384)
+        4
+    else if (len <= 65536)
+        5
+    else
+        6;
+    _ = stat_bucket_bytes[bucket].fetchAdd(len, .monotonic);
+    _ = stat_bucket_calls[bucket].fetchAdd(1, .monotonic);
+}
+
+/// Allocator to pass as a yuku tree's child allocator. The
+/// wrapper state lives in the bump arena (build lifetime).
+pub fn treeAllocator() Allocator {
+    const child = allocator().create(TreeChild) catch
+        return allocator();
+    child.* = .{};
+    return .{ .ptr = child, .vtable = &TreeChild.vtable };
+}

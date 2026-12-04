@@ -108,9 +108,13 @@ export function printPhaseProfile(stderr, wallMs, medianMs) {
   const busyCores = coreCpuMs !== undefined && coreMs > 0 ? coreCpuMs / coreMs : undefined;
 
   console.log(`\nphase profile (one JUNDLE_PROFILE=1 build, wall ${wallMs.toFixed(1)}ms):`);
+  const openConcurrency = get("core.open_concurrency");
   console.log(
     `  modules=${formatCount(modules)} chunks=${formatCount(chunks)} ` +
       `threads=${threads} cpus=${cpus || "-"} ` +
+      (openConcurrency !== undefined
+        ? `open-concurrency=${openConcurrency === 0 ? "unlimited" : openConcurrency} `
+        : "") +
       `core-modules/sec=${modules > 0 ? formatCount(modules / (wallMs / 1000)) : "-"}` +
       (medianMs && modules > 0
         ? ` median-modules/sec=${formatCount(modules / (medianMs / 1000))}`
@@ -204,11 +208,77 @@ export function printPhaseProfile(stderr, wallMs, medianMs) {
     }
   }
 
+  const fileLoadMs = get("core.file_load_ms");
+  const fileLoadParts = [
+    ["dir_cache", "dir-cache (wait+lookup)"],
+    ["open_wait", "open-wait (semaphore)"],
+    ["open", "open (openat syscall)"],
+    ["read", "read"],
+    ["close", "close"],
+    ["alloc", "alloc"],
+    ["utf8", "utf8"],
+  ].map(([part, label]) => ({
+    label,
+    ms: get(`core.file_load_${part}_ms`),
+    count: get(`core.file_load_${part}_count`),
+  }));
+  if (
+    fileLoadMs !== undefined &&
+    fileLoadParts.some((part) => part.ms !== undefined)
+  ) {
+    const attributedMs = fileLoadParts.reduce(
+      (sum, part) => sum + (part.ms ?? 0),
+      0,
+    );
+    const residualMs = Math.max(0, fileLoadMs - attributedMs);
+    console.log(
+      "\n  file_load breakdown (cumulative thread-ms; disjoint submetrics):",
+    );
+    for (const part of fileLoadParts) {
+      if (part.ms === undefined) continue;
+      const extras = [
+        fileLoadMs > 0 ? `${((part.ms / fileLoadMs) * 100).toFixed(1)}%` : null,
+        part.count !== undefined ? `count=${formatCount(part.count)}` : null,
+        part.count > 0 ? `${((part.ms * 1000) / part.count).toFixed(1)}us/call` : null,
+      ]
+        .filter(Boolean)
+        .join(" ");
+      console.log(
+        `    ${part.label.padEnd(28)} ${part.ms.toFixed(1).padStart(8)} thread-ms  ${extras}`,
+      );
+    }
+    console.log(
+      `    ${"residual/other".padEnd(28)} ${residualMs.toFixed(1).padStart(8)} thread-ms  ` +
+        (fileLoadMs > 0
+          ? `${((residualMs / fileLoadMs) * 100).toFixed(1)}%`
+          : ""),
+    );
+  }
+
   const counter = (name) => get(`core.${name}_count`);
   const fileOpen = counter("file_open");
   const fileRead = counter("file_read");
   const fileClose = counter("file_close");
   const dirOpen = counter("dir_open");
+  const dirOpenRoot = counter("dir_open_root");
+  const dirOpenShared = counter("dir_open_shared");
+  const dirOpenLoad = counter("dir_open_load");
+  const dirOpenListing = counter("dir_open_listing");
+  const dirCacheLoadTlsHit = counter("dir_cache_load_tls_hit");
+  const dirCacheLoadSharedHit = counter("dir_cache_load_shared_hit");
+  const dirCacheLoadSharedMiss = counter("dir_cache_load_shared_miss");
+  const dirCacheLoadBypass = counter("dir_cache_load_bypass");
+  const dirCacheSharedHit = counter("dir_cache_shared_hit");
+  const dirCacheSharedMiss = counter("dir_cache_shared_miss");
+  const dirCacheSharedBypass = counter("dir_cache_shared_bypass");
+  const dirOpenSharedDuplicate = counter("dir_open_shared_duplicate");
+  const dirOpenLoadDuplicate = counter("dir_open_load_duplicate");
+  const dirOpenSharedUncached = counter("dir_open_shared_uncached");
+  const dirOpenLoadUncached = counter("dir_open_load_uncached");
+  const dirListingCacheHit = counter("dir_listing_cache_hit");
+  const dirListingCacheMiss = counter("dir_listing_cache_miss");
+  const dirListingCacheWait = counter("dir_listing_cache_wait");
+  const dirListingUncached = counter("dir_listing_uncached");
   const dirClose = counter("dir_close");
   const dirListing = counter("dir_listing");
   const stat = counter("stat");
@@ -222,6 +292,9 @@ export function printPhaseProfile(stderr, wallMs, medianMs) {
   const hasCounters = [
     fileOpen,
     dirOpen,
+    dirOpenRoot,
+    dirListingCacheHit,
+    dirListingUncached,
     stat,
     realpath,
     resolveHit,
@@ -246,6 +319,60 @@ export function printPhaseProfile(stderr, wallMs, medianMs) {
           `listings=${formatCount(dirListing)} stat=${formatCount(stat)} ` +
           `realpath=${formatCount(realpath)} ` +
           `(${perModule((dirOpen ?? 0) + (stat ?? 0) + (realpath ?? 0), modules)} dir/stat/realpath ops)`,
+      );
+    }
+    if (
+      [
+        dirOpenRoot,
+        dirOpenShared,
+        dirOpenLoad,
+        dirOpenListing,
+      ].some((value) => value !== undefined)
+    ) {
+      const accounted =
+        (dirOpenRoot ?? 0) +
+        (dirOpenShared ?? 0) +
+        (dirOpenLoad ?? 0) +
+        (dirOpenListing ?? 0);
+      console.log(
+        `    dir open by site: root=${formatCount(dirOpenRoot)} ` +
+          `shared-handle=${formatCount(dirOpenShared)} ` +
+          `module-load=${formatCount(dirOpenLoad)} ` +
+          `listing=${formatCount(dirOpenListing)}` +
+          (dirOpen !== undefined
+            ? ` (accounted ${formatCount(accounted)}/${formatCount(dirOpen)})`
+            : ""),
+      );
+      console.log(
+        `    dir cache: load tls-hit=${formatCount(dirCacheLoadTlsHit)} ` +
+          `shared-hit=${formatCount(dirCacheLoadSharedHit)} ` +
+          `shared-miss=${formatCount(dirCacheLoadSharedMiss)} ` +
+          `bypass=${formatCount(dirCacheLoadBypass)}; ` +
+          `shared-handle hit=${formatCount(dirCacheSharedHit)} ` +
+          `miss=${formatCount(dirCacheSharedMiss)} ` +
+          `bypass=${formatCount(dirCacheSharedBypass)}`,
+      );
+      console.log(
+        `    dir open outcomes: duplicate shared/load=` +
+          `${formatCount(dirOpenSharedDuplicate)}/${formatCount(dirOpenLoadDuplicate)} ` +
+          `uncached shared/load=` +
+          `${formatCount(dirOpenSharedUncached)}/${formatCount(dirOpenLoadUncached)}`,
+      );
+    }
+    if (
+      [
+        dirListingCacheHit,
+        dirListingCacheMiss,
+        dirListingCacheWait,
+        dirListingUncached,
+      ].some((value) => value !== undefined)
+    ) {
+      console.log(
+        `    dir listing cache: hit=${formatCount(dirListingCacheHit)} ` +
+          `miss=${formatCount(dirListingCacheMiss)} ` +
+          `wait=${formatCount(dirListingCacheWait)} ` +
+          `uncached=${formatCount(dirListingUncached)} ` +
+          `(listings read=${formatCount(dirListing)})`,
       );
     }
     if (writeOpen !== undefined) {

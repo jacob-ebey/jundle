@@ -17,8 +17,17 @@
 //! Counters (file_open/read/close, dir_open/close, stat,
 //! realpath, dir_listing, resolve_cache_*) count attempted
 //! operations, including ones that fail: a failed open is still
-//! a syscall. file_* covers every native file read (modules and
-//! package.json files), not just module loads. Process user/
+//! a syscall. dir_open is also split by call site
+//! (root/shared/load/listing), with dir-cache hit/miss and
+//! duplicate/uncached-open outcomes, so the total can be
+//! attributed without guessing. file_* counters cover every
+//! native file read (modules and package.json files), while
+//! file_load and its dir_cache/open/read/close/alloc/utf8
+//! submetrics cover module loads only: dir_cache is the
+//! pre-open directory resolution (path cleaning, TLS probe,
+//! shared-cache lock waits, dir open on miss), open_wait is
+//! the concurrent-openat semaphore wait, open brackets
+//! only the openat syscall itself. Process user/
 //! system CPU and peak RSS come from getrusage where the
 //! platform has it (POSIX); they cover the whole core process,
 //! so user+system divided by core_total is the average number
@@ -49,6 +58,13 @@ pub const Metric = enum {
     source_maps,
     rpc_total,
     file_load,
+    file_load_dir_cache,
+    file_load_open_wait,
+    file_load_open,
+    file_load_read,
+    file_load_close,
+    file_load_alloc,
+    file_load_utf8,
     rpc_plugin,
     resolve,
     file_write,
@@ -65,6 +81,25 @@ pub const Counter = enum {
     file_write_call,
     file_write_close,
     dir_open,
+    dir_open_root,
+    dir_open_shared,
+    dir_open_load,
+    dir_open_listing,
+    dir_cache_load_tls_hit,
+    dir_cache_load_shared_hit,
+    dir_cache_load_shared_miss,
+    dir_cache_load_bypass,
+    dir_cache_shared_hit,
+    dir_cache_shared_miss,
+    dir_cache_shared_bypass,
+    dir_open_shared_duplicate,
+    dir_open_load_duplicate,
+    dir_open_shared_uncached,
+    dir_open_load_uncached,
+    dir_listing_cache_hit,
+    dir_listing_cache_miss,
+    dir_listing_cache_wait,
+    dir_listing_uncached,
     dir_close,
     stat,
     realpath,
@@ -89,6 +124,7 @@ var counter_totals: [counter_count]std.atomic.Value(u64) =
 
 pub fn reset(on: bool) void {
     enabled_state = on;
+    open_concurrency = null;
     for (&ns_totals) |*value| value.store(0, .monotonic);
     for (&counts) |*value| value.store(0, .monotonic);
     for (&byte_totals) |*value| value.store(0, .monotonic);
@@ -114,6 +150,17 @@ var bump_stats: BumpStats = .{};
 
 pub fn setBumpStats(stats: BumpStats) void {
     bump_stats = stats;
+}
+
+/// Concurrent-openat cap in effect (0 = unlimited), supplied
+/// by host.setOpenConcurrency so every profile names it.
+/// Null until set for this build (printed as -1): the
+/// default is CPU-derived in the core, so a fixed default
+/// here would misreport builds that never set it.
+var open_concurrency: ?usize = null;
+
+pub fn setOpenConcurrency(limit: usize) void {
+    open_concurrency = limit;
 }
 
 pub fn now() i96 {
@@ -202,8 +249,14 @@ pub fn print(modules: usize, chunks: usize, threads: usize) void {
     var buffer: [16384]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
     writer.print(
-        "jundle-profile core modules={d} chunks={d} threads={d} cpus={d}",
-        .{ modules, chunks, threads, std.Thread.getCpuCount() catch 0 },
+        "jundle-profile core modules={d} chunks={d} threads={d} cpus={d} open_concurrency={d}",
+        .{
+            modules,
+            chunks,
+            threads,
+            std.Thread.getCpuCount() catch 0,
+            if (open_concurrency) |limit| @as(i64, @intCast(limit)) else -1,
+        },
     ) catch return;
     inline for (@typeInfo(Metric).@"enum".field_names, 0..) |name, index| {
         const ms = @as(f64, @floatFromInt(ns_totals[index].load(.monotonic))) / 1e6;

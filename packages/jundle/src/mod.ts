@@ -330,6 +330,34 @@ function serializeResolution(
 }
 
 /**
+ * Boolean env override: recognized true/false spellings win,
+ * anything else (including unset/empty) leaves the config
+ * value in charge.
+ */
+function envBool(name: string): boolean | undefined {
+  const value = process.env[name]?.trim().toLowerCase();
+  if (value === "1" || value === "true" || value === "yes" || value === "on") {
+    return true;
+  }
+  if (value === "0" || value === "false" || value === "no" || value === "off") {
+    return false;
+  }
+  return undefined;
+}
+
+/**
+ * Non-negative integer env override: the whole trimmed value
+ * must be decimal digits (`4abc` is invalid, not 4).
+ * Anything else leaves the core default in charge.
+ */
+function envNonNegativeInt(name: string): number | undefined {
+  const value = process.env[name]?.trim();
+  if (!value || !/^\d+$/.test(value)) return undefined;
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) ? parsed : undefined;
+}
+
+/**
  * Serialize the user config for the Zig core. Plugin config hooks
  * run here first (they may replace the config); built-in plugins
  * cross by name/options and run in Zig. Function-valued options
@@ -373,14 +401,30 @@ async function serializeConfig(config: JundleConfig): Promise<{
   }
   const root = canonicalPath(resolved.root ?? process.cwd());
   const tsconfig = readTsConfig(root);
-  const threads = Number.parseInt(process.env.JUNDLE_THREADS ?? "", 10);
+  const threads = envNonNegativeInt("JUNDLE_THREADS");
+  const openConcurrency = envNonNegativeInt("JUNDLE_OPEN_CONCURRENCY");
   const json = JSON.stringify({
     root,
     nodePath: (process.env.NODE_PATH ?? "")
       .split(path.delimiter)
       .filter(Boolean),
-    profile: Boolean(process.env.JUNDLE_PROFILE),
-    threads: Number.isFinite(threads) && threads > 0 ? threads : undefined,
+    profile: envBool("JUNDLE_PROFILE") ?? false,
+    threads: threads !== undefined && threads > 0 ? threads : undefined,
+    // Internal only (not public config): directory listings
+    // cache per build run by default;
+    // JUNDLE_CACHE_DIR_LISTINGS=0 selects the uncached mode
+    // kept for future dev/watch modes.
+    internalCacheDirListings:
+      envBool("JUNDLE_CACHE_DIR_LISTINGS") ?? true,
+    // Internal only: file contents cache per build run by
+    // default; JUNDLE_CACHE_FILE_LOADS=0 selects uncached
+    // mode kept for future dev/watch modes.
+    internalCacheFileLoads:
+      envBool("JUNDLE_CACHE_FILE_LOADS") ?? true,
+    // Internal only: cap concurrent openat syscalls in the
+    // core (macOS kernel contention); unset defaults in the
+    // core to max(1, cpus/2), =0 selects unlimited.
+    internalOpenConcurrency: openConcurrency,
     esModuleInterop: tsconfig.esModuleInterop,
     tsconfigPaths: tsconfig.tsconfigPaths,
     clientBundle: resolved.clientBundle,
@@ -454,7 +498,7 @@ function encodeFrame(tag: string, fields: (string | Buffer)[]): Buffer {
 export async function build(
   config: JundleConfig,
 ): Promise<{ manifest: BuildManifest }> {
-  const profileEnabled = Boolean(process.env.JUNDLE_PROFILE);
+  const profileEnabled = envBool("JUNDLE_PROFILE") ?? false;
   const profileStart = performance.now();
   // JS host CPU only (the core reports its own user/system);
   // resourceUsage values are microseconds.

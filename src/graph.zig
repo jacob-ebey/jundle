@@ -85,15 +85,22 @@ fn parallelFor(
         messages: [][]const u8,
 
         fn run(shared: *@This()) void {
+            // Grab work in batches: one atomic per item put all
+            // workers on one cache line at 19k modules. Batch
+            // size caps grabs at count/64 for load balance.
+            const batch = @max(1, @min(64, shared.count / 64));
             while (!shared.stopped.load(.monotonic)) {
-                const index = shared.next.fetchAdd(1, .monotonic);
-                if (index >= shared.count) return;
-                func(shared.ctx, index) catch |err| {
-                    shared.errors[index] = err;
-                    shared.messages[index] = last_error;
-                    shared.stopped.store(true, .monotonic);
-                    return;
-                };
+                const start = shared.next.fetchAdd(batch, .monotonic);
+                if (start >= shared.count) return;
+                const end = @min(start + batch, shared.count);
+                for (start..end) |index| {
+                    func(shared.ctx, index) catch |err| {
+                        shared.errors[index] = err;
+                        shared.messages[index] = last_error;
+                        shared.stopped.store(true, .monotonic);
+                        return;
+                    };
+                }
             }
         }
     };
@@ -103,17 +110,14 @@ fn parallelFor(
         .errors = errors,
         .messages = messages,
     };
-    var threads: std.ArrayList(?std.Thread) = .empty;
-    for (0..workers) |_| {
-        const thread = std.Thread.spawn(.{}, Shared.run, .{&shared}) catch null;
-        try threads.append(alloc(), thread);
+    const threads = try alloc().alloc(?std.Thread, workers - 1);
+    for (threads) |*slot| {
+        slot.* = std.Thread.spawn(.{}, Shared.run, .{&shared}) catch null;
     }
-    // Spawn failures run on this thread rather than failing the
-    // build; the atomic queue keeps work disjoint either way.
-    for (threads.items) |thread| {
-        if (thread == null) Shared.run(&shared);
-    }
-    for (threads.items) |thread| {
+    // Main thread works too instead of idling at join; spawn
+    // failures just mean fewer workers, queue still drains.
+    Shared.run(&shared);
+    for (threads) |thread| {
         if (thread) |t| t.join();
     }
     for (errors, 0..) |maybe_error, index| {
@@ -219,7 +223,7 @@ fn parseTree(source: []const u8, options_in: parser.Options) Allocator.Error!ast
     // is pure allocation retained in every tree arena.
     var options = options_in;
     options.comments = .none;
-    return parser.parse(alloc(), source, options);
+    return parser.parse(bump.treeAllocator(), source, options);
 }
 
 fn analyzeSemantic(tree: *ast.Tree) Allocator.Error!parser.semantic.Semantic {
@@ -300,6 +304,16 @@ const Config = struct {
     es_module_interop: bool = false,
     /// tsconfig compilerOptions.paths/baseUrl (host-read).
     tsconfig_paths: ?resolver_mod.TsConfigPaths = null,
+    /// Cache resolver directory listings for this build run.
+    /// False is the uncached mode for future dev/watch modes.
+    cache_dir_listings: bool = true,
+    // Internal only: file contents cached per build run;
+    // uncached mode kept for future dev/watch modes.
+    cache_file_loads: bool = true,
+    // Internal only (JUNDLE_OPEN_CONCURRENCY): concurrent
+    // openat cap; 0 = unlimited. Default max(1, cpus/2).
+    // See host.acquireOpen.
+    open_concurrency: usize = 0,
     /// Worker threads for independent stages; 0 = auto (CPU count).
     threads: usize = 0,
     /// Which user-plugin hooks exist; absent hooks never cross RPC.
@@ -490,6 +504,13 @@ fn parseResolution(value: ?Json, platform: Platform) BuildError!Resolution {
     };
 }
 
+/// Default concurrent-openat cap: half the CPUs (the macOS
+/// contention knee measured at 4 on an 8-cpu M1), at least 1.
+fn defaultOpenConcurrency() usize {
+    const cpus = std.Thread.getCpuCount() catch 1;
+    return @max(1, cpus / 2);
+}
+
 fn parseConfig(root: Json) BuildError!Config {
     const output = jsonGet(root, "output");
     const output_dir = jsonString(jsonGet(output orelse .null, "dir")) orelse "dist";
@@ -618,6 +639,15 @@ fn parseConfig(root: Json) BuildError!Config {
         .treeshake = jsonBool(jsonGet(root, "treeshake"), true),
         .es_module_interop = jsonBool(jsonGet(root, "esModuleInterop"), false),
         .tsconfig_paths = tsconfig_paths,
+        .cache_dir_listings = jsonBool(jsonGet(root, "internalCacheDirListings"), true),
+        .cache_file_loads = jsonBool(jsonGet(root, "internalCacheFileLoads"), true),
+        .open_concurrency = if (jsonGet(root, "internalOpenConcurrency")) |v|
+            if (v == .integer and v.integer >= 0)
+                @min(@as(usize, @intCast(v.integer)), 1024)
+            else
+                defaultOpenConcurrency()
+        else
+            defaultOpenConcurrency(),
         .threads = if (jsonGet(root, "threads")) |v|
             if (v == .integer and v.integer > 0) @intCast(v.integer) else 0
         else
@@ -712,6 +742,17 @@ const Module = struct {
     records: ?parser.semantic.module_record.Records = null,
     /// JSX + namespace desugar already ran in prepareModule.
     jsx_done: bool = false,
+    /// Partial shake analysis computed in prepareModule;
+    /// import-dependent maps filled after linking.
+    analysis: ?*Analysis = null,
+    /// Link plan computed in prepareModule (discovery workers):
+    /// static/dynamic/export groups with resolved targets, so
+    /// main-thread linking is node creation + ref assignment
+    /// only. Invalidated with semantic/records on tree rewrites.
+    link_plan: ?*LinkPlan = null,
+    /// Discovery already scanned/enqueued this module's static
+    /// targets; linkModule need not rescan/resolve them.
+    discovery_scanned: bool = false,
     state: enum { empty, building, done } = .empty,
 };
 
@@ -743,46 +784,138 @@ const Node = struct {
 var nodes: std.ArrayList(Node) = .empty;
 var node_by_key: std.StringHashMap(usize) = undefined;
 var client_entry_imports: std.AutoHashMap(usize, std.ArrayList(usize)) = undefined;
-/// Sharded string cache: 32 independently spinlocked maps
-/// (see spin.zig), so discovery workers contend only on
-/// same-shard keys and never hold a lock across file/resolver
-/// work. Buckets, keys, and values all live in the bump
-/// arena until the next build reset.
+/// Sharded string cache with a thread-local front cache:
+/// 128 independently spinlocked maps behind a direct-mapped
+/// TLS cache, so repeat lookups on one worker (the common
+/// case: sibling imports resolving/loading the same files)
+/// take no lock at all, and shard contention is 128-way.
+/// Buckets, keys, and values all live in the bump arena
+/// until the next build reset; the generation counter
+/// invalidates TLS entries across resets.
 fn ShardedCache(comptime V: type) type {
     return struct {
         const Self = @This();
         const Shard = struct {
-            mutex: spin.Mutex = .init,
+            mutex: spin.RwMutex = .init,
             map: std.StringHashMap(V) = undefined,
         };
-        shards: [32]Shard = @splat(.{}),
+        const TlsEntry = struct {
+            generation: u64 = 0,
+            hash: u64 = 0,
+            key: []const u8 = "",
+            value: ?V = null,
+        };
+        shards: [128]Shard = @splat(.{}),
+        generation: std.atomic.Value(u64) = .init(1),
+        threadlocal var tls: [1024]TlsEntry = @splat(.{});
 
-        fn shardFor(self: *Self, key: []const u8) *Shard {
-            const hash = std.hash.Wyhash.hash(0, key);
-            return &self.shards[@intCast(hash & 31)];
+        fn shardFor(self: *Self, hash: u64) *Shard {
+            return &self.shards[@intCast(hash & 127)];
         }
         fn reset(self: *Self) void {
             // Old buckets are in the bump arena, already
             // unmapped by bump.reset(); just overwrite.
+            // Presize shards so inserts do not rehash under
+            // the exclusive shard lock while other workers
+            // spin/yield on it (20k entries / 128 shards).
+            _ = self.generation.fetchAdd(1, .release);
             for (&self.shards) |*shard| {
                 shard.map = std.StringHashMap(V).init(alloc());
+                shard.map.ensureTotalCapacity(256) catch {};
             }
         }
+        fn tlsGet(self: *Self, key: []const u8, hash: u64) ?V {
+            const generation = self.generation.load(.acquire);
+            const home = @as(usize, @intCast(hash & (tls.len - 1)));
+            for (0..4) |probe| {
+                const entry = &tls[(home + probe) & (tls.len - 1)];
+                if (entry.generation != generation) return null;
+                if (entry.hash == hash and std.mem.eql(u8, entry.key, key)) {
+                    return entry.value;
+                }
+            }
+            return null;
+        }
+        fn tlsPut(self: *Self, key: []const u8, hash: u64, value: V) void {
+            const generation = self.generation.load(.acquire);
+            const home = @as(usize, @intCast(hash & (tls.len - 1)));
+            for (0..4) |probe| {
+                const entry = &tls[(home + probe) & (tls.len - 1)];
+                if (entry.generation != generation or
+                    (entry.hash == hash and std.mem.eql(u8, entry.key, key)))
+                {
+                    entry.* = .{
+                        .generation = generation,
+                        .hash = hash,
+                        .key = key,
+                        .value = value,
+                    };
+                    return;
+                }
+            }
+            tls[home] = .{
+                .generation = generation,
+                .hash = hash,
+                .key = key,
+                .value = value,
+            };
+        }
         fn get(self: *Self, key: []const u8) ?V {
-            const shard = self.shardFor(key);
-            shard.mutex.lock();
-            defer shard.mutex.unlock();
-            return shard.map.get(key);
+            const hash = std.hash.Wyhash.hash(0, key);
+            if (self.tlsGet(key, hash)) |value| return value;
+            const shard = self.shardFor(hash);
+            shard.mutex.lockRead();
+            const value = shard.map.get(key);
+            shard.mutex.unlockRead();
+            if (value) |found| self.tlsPut(key, hash, found);
+            return value;
         }
         /// Insert if absent; returns the stored value (an
         /// existing entry wins a race).
         fn putIfAbsent(self: *Self, key: []const u8, value: V) V {
-            const shard = self.shardFor(key);
+            const hash = std.hash.Wyhash.hash(0, key);
+            if (self.tlsGet(key, hash)) |existing| return existing;
+            const shard = self.shardFor(hash);
+            shard.mutex.lock();
+            const stored = if (shard.map.get(key)) |existing|
+                existing
+            else blk: {
+                shard.map.put(key, value) catch {};
+                break :blk value;
+            };
+            shard.mutex.unlock();
+            self.tlsPut(key, hash, stored);
+            return stored;
+        }
+        /// Insert if absent; false only on allocation failure.
+        fn putFirst(self: *Self, key: []const u8, value: V) bool {
+            const hash = std.hash.Wyhash.hash(0, key);
+            const shard = self.shardFor(hash);
             shard.mutex.lock();
             defer shard.mutex.unlock();
-            if (shard.map.get(key)) |existing| return existing;
-            shard.map.put(key, value) catch {};
-            return value;
+            if (shard.map.contains(key)) return true;
+            shard.map.put(key, value) catch return false;
+            self.tlsPut(key, hash, value);
+            return true;
+        }
+        fn remove(self: *Self, key: []const u8) ?V {
+            const hash = std.hash.Wyhash.hash(0, key);
+            const generation = self.generation.load(.acquire);
+            const home = @as(usize, @intCast(hash & (tls.len - 1)));
+            for (0..4) |probe| {
+                const entry = &tls[(home + probe) & (tls.len - 1)];
+                if (entry.generation == generation and entry.hash == hash and
+                    std.mem.eql(u8, entry.key, key))
+                {
+                    entry.generation = 0;
+                    entry.value = null;
+                }
+            }
+            const shard = self.shardFor(hash);
+            shard.mutex.lock();
+            defer shard.mutex.unlock();
+            const entry = shard.map.fetchRemove(key) orelse return null;
+            return entry.value;
         }
     };
 }
@@ -795,20 +928,33 @@ fn keyOf(bundle: ?usize, env: ?[]const u8, file: []const u8) BuildError![]const 
     return keyOfVariant(bundle, env, file, null);
 }
 
+/// Exact-size key concat: allocPrint format parsing per
+/// node creation / discovery enqueue was serial main-thread
+/// (and worker) work at 20k modules.
 fn keyOfVariant(
     bundle: ?usize,
     env: ?[]const u8,
     file: []const u8,
     variant: ?[]const u8,
 ) BuildError![]const u8 {
-    if (bundle == null) return std.fmt.allocPrint(alloc(), "external:{s}", .{file});
-    const name = config.bundles[bundle.?].name;
-    const suffix = if (variant) |v|
-        try std.fmt.allocPrint(alloc(), "?type={s}", .{v})
-    else
-        "";
-    if (env) |e| return std.fmt.allocPrint(alloc(), "{s}:{s}::{s}{s}", .{ name, e, file, suffix });
-    return std.fmt.allocPrint(alloc(), "{s}::{s}{s}", .{ name, file, suffix });
+    const parts = [_][]const u8{
+        if (bundle) |b| config.bundles[b].name else "external",
+        if (bundle != null and env != null) ":" else "",
+        if (bundle != null) (env orelse "") else "",
+        if (bundle != null) "::" else ":",
+        file,
+        if (bundle != null and variant != null) "?type=" else "",
+        if (bundle != null) (variant orelse "") else "",
+    };
+    var total: usize = 0;
+    for (parts) |part| total += part.len;
+    const out = try alloc().alloc(u8, total);
+    var at: usize = 0;
+    for (parts) |part| {
+        @memcpy(out[at .. at + part.len], part);
+        at += part.len;
+    }
+    return out;
 }
 
 const ParsedKey = struct { bundle: ?usize, env: ?[]const u8, file: []const u8, external: bool, variant: ?[]const u8 = null };
@@ -846,12 +992,46 @@ fn getOrCreateNode(bundle: ?usize, env: ?[]const u8, file: []const u8) BuildErro
     return getOrCreateNodeVariant(bundle, env, file, null);
 }
 
+/// Node index for an identity, looked up with a stack-built
+/// key: the common case (existing node, 25k+ lookups on the
+/// main thread) allocates nothing. Null when absent or the
+/// key does not fit the buffer (caller falls back to alloc).
+fn nodeIndexFor(
+    bundle: ?usize,
+    env: ?[]const u8,
+    file: []const u8,
+    variant: ?[]const u8,
+) ?usize {
+    var buf: [1024]u8 = undefined;
+    // Manual concat, matching keyOfVariant: bufPrint format
+    // parsing per existing-node lookup was main-thread work.
+    const parts = [_][]const u8{
+        if (bundle) |b| config.bundles[b].name else "external",
+        if (bundle != null and env != null) ":" else "",
+        if (bundle != null) (env orelse "") else "",
+        if (bundle != null) "::" else ":",
+        file,
+        if (bundle != null and variant != null) "?type=" else "",
+        if (bundle != null) (variant orelse "") else "",
+    };
+    var total: usize = 0;
+    for (parts) |part| total += part.len;
+    if (total > buf.len) return null;
+    var at: usize = 0;
+    for (parts) |part| {
+        @memcpy(buf[at .. at + part.len], part);
+        at += part.len;
+    }
+    return node_by_key.get(buf[0..total]);
+}
+
 fn getOrCreateNodeVariant(
     bundle: ?usize,
     env: ?[]const u8,
     file: []const u8,
     variant: ?[]const u8,
 ) BuildError!usize {
+    if (nodeIndexFor(bundle, env, file, variant)) |index| return index;
     const key = try keyOfVariant(bundle, env, file, variant);
     if (node_by_key.get(key)) |index| return index;
     const index = nodes.items.len;
@@ -877,11 +1057,12 @@ fn modulePtr(index: usize) ?*Module {
 
 /// Follow bare reference chains with a cycle guard (PORT.md §10.3).
 fn followReference(index: usize) usize {
+    // Fast path: modules/externals (the overwhelming majority of
+    // calls) return without allocating a seen-set hash map.
+    // Reference chains are bounded by node count, which doubles
+    // as the cycle guard.
     var current = index;
-    var seen = std.AutoHashMap(usize, void).init(alloc());
-    while (true) {
-        if (seen.contains(current)) return current;
-        seen.put(current, {}) catch return current;
+    for (0..nodes.items.len) |_| {
         switch (nodes.items[current].kind) {
             .client_entry, .server_entry => |target| {
                 if (target >= nodes.items.len) return current;
@@ -890,6 +1071,7 @@ fn followReference(index: usize) usize {
             else => return current,
         }
     }
+    return current;
 }
 
 fn linkDependents(source: usize, refs: []const ImportRef) BuildError!void {
@@ -966,21 +1148,30 @@ const ExportIndex = struct {
 var export_indexes: []?ExportIndex = &.{};
 
 fn buildExportIndexes() BuildError!void {
-    export_indexes = try alloc().alloc(?ExportIndex, nodes.items.len);
-    @memset(export_indexes, null);
-    for (nodes.items, 0..) |_, index| {
-        const module = modulePtr(index) orelse continue;
-        if (module.exports.len < 8) continue;
-        var by_name = std.StringHashMap(usize).init(alloc());
-        var stars: std.ArrayList(usize) = .empty;
-        for (module.exports, 0..) |ref, ref_index| {
-            if (ref.type_only) continue;
-            if (ref.kind == .star) try stars.append(alloc(), ref_index);
-            const name = ref.name orelse continue;
-            if (!by_name.contains(name)) try by_name.put(name, ref_index);
-        }
-        export_indexes[index] = .{ .by_name = by_name, .stars = stars.items };
+    if (export_indexes.len < nodes.items.len) {
+        const grown = try alloc().alloc(?ExportIndex, nodes.items.len);
+        @memset(grown, null);
+        @memcpy(grown[0..export_indexes.len], export_indexes);
+        export_indexes = grown;
     }
+    const Ctx = struct {
+        fn run(_: @This(), index: usize) BuildError!void {
+            if (export_indexes[index] != null) return;
+            const module = modulePtr(index) orelse return;
+            if (module.exports.len < 8) return;
+            var by_name = std.StringHashMap(usize).init(alloc());
+            try by_name.ensureTotalCapacity(@intCast(@min(module.exports.len, 1 << 20)));
+            var stars: std.ArrayList(usize) = .empty;
+            for (module.exports, 0..) |ref, ref_index| {
+                if (ref.type_only) continue;
+                if (ref.kind == .star) try stars.append(alloc(), ref_index);
+                const name = ref.name orelse continue;
+                if (!by_name.contains(name)) by_name.putAssumeCapacity(name, ref_index);
+            }
+            export_indexes[index] = .{ .by_name = by_name, .stars = stars.items };
+        }
+    };
+    try parallelFor(nodes.items.len, Ctx{}, Ctx.run);
 }
 
 fn resolveExport(index: usize, name: []const u8) BuildError!?ResolvedExport {
@@ -1247,11 +1438,22 @@ fn importBindingSpan(module: *Module, local: ?[]const u8) ?ast.Span {
 /// reads proceed in parallel; racing readers of one file both
 /// read and the first stored copy wins.
 fn hostLoad(path: []const u8) BuildError!?[]const u8 {
-    if (load_cache.get(path)) |cached| return cached;
+    if (config.cache_file_loads) {
+        if (load_cache.get(path)) |cached| return cached;
+    }
+    // No lock across the read: a striped single-flight lock
+    // here serialized unrelated files sharing a stripe for
+    // the whole open/read/close (64 stripes, 20k files, 8
+    // workers -- open measured 111-161us/call regardless of
+    // thread count). Racing readers of one file both read;
+    // putIfAbsent keeps the first stored copy, so identity
+    // is stable and duplicates are rare (same file in
+    // several bundles/environments discovered concurrently).
     const source = host.loadFile(alloc(), config.root, path) orelse {
         if (host.takeError()) |message| return fail("{s}", .{message});
         return null;
     };
+    if (!config.cache_file_loads) return source;
     return load_cache.putIfAbsent(path, source);
 }
 
@@ -1294,21 +1496,30 @@ fn bufWriter(list: *std.ArrayList(u8)) BufWriter {
 }
 
 fn jsonEscape(writer: anytype, s: []const u8) BuildError!void {
+    // Append unescaped runs as slices: source-map JSON escapes
+    // ~22MB (mappings + sourcesContent) per build, and the old
+    // byte-at-a-time append dominated emit's serial tail.
     try writer.writeByte('"');
-    for (s) |c| {
-        switch (c) {
-            '"' => try writer.writeAll("\\\""),
-            '\\' => try writer.writeAll("\\\\"),
-            '\n' => try writer.writeAll("\\n"),
-            '\r' => try writer.writeAll("\\r"),
-            '\t' => try writer.writeAll("\\t"),
-            else => if (c < 0x20) {
-                try writer.print("\\u{x:0>4}", .{c});
-            } else {
-                try writer.writeByte(c);
-            },
+    var start: usize = 0;
+    for (s, 0..) |c, i| {
+        const escaped: ?[]const u8 = switch (c) {
+            '"' => "\\\"",
+            '\\' => "\\\\",
+            '\n' => "\\n",
+            '\r' => "\\r",
+            '\t' => "\\t",
+            else => null,
+        };
+        if (escaped == null and c >= 0x20) continue;
+        if (i > start) try writer.writeAll(s[start..i]);
+        if (escaped) |text| {
+            try writer.writeAll(text);
+        } else {
+            try writer.print("\\u{x:0>4}", .{c});
         }
+        start = i + 1;
     }
+    if (s.len > start) try writer.writeAll(s[start..]);
     try writer.writeByte('"');
 }
 
@@ -1338,6 +1549,57 @@ const ImportAttrs = struct {
     env: ?[]const u8 = null,
     type_: ?[]const u8 = null,
     type_span: ast.Span = .{ .start = 0, .end = 0 },
+};
+
+/// Precomputed linking work for one module, built in
+/// prepareModule on discovery workers: import/export groups,
+/// bindings, attributes, and resolved targets. Main-thread
+/// linking then only creates/loads target nodes and assigns
+/// refs/exports -- the records grouping, binding extraction,
+/// and specifier resolution no longer serialize on the DFS.
+/// `resolved` is null when speculative resolution failed or
+/// was skipped (plugin resolve hooks, graph-id specifiers);
+/// linking then resolves itself and reproduces any error in
+/// sequential order.
+const LinkStatic = struct {
+    stmt: NodeIndex,
+    spec: []const u8,
+    bindings: []const Binding,
+    all_type_only: bool,
+    attrs: ImportAttrs,
+    phase: ?[]const u8,
+    source_span: ast.Span,
+    resolved: ?Resolved = null,
+    /// Target graph key pre-interned into the tree on the
+    /// discovery worker, so main-thread linking rewrites the
+    /// specifier literal with a plain setData instead of a
+    /// hash-map intern per import.
+    target_key: ?ast.String = null,
+};
+const LinkDynamic = struct {
+    node: NodeIndex,
+    kind: ImportKind,
+    spec: []const u8,
+    attrs: ImportAttrs,
+    /// False when dynamicImportAttrs failed during planning;
+    /// linking recomputes it to report the error in order.
+    attrs_valid: bool = true,
+    phase: ?[]const u8,
+    resolved: ?Resolved = null,
+    target_key: ?ast.String = null,
+};
+const LinkExport = struct {
+    ref: ExportRef,
+    decl_stmt: ?NodeIndex,
+    attrs: ImportAttrs,
+    record_node: NodeIndex,
+    resolved: ?Resolved = null,
+    target_key: ?ast.String = null,
+};
+const LinkPlan = struct {
+    statics: []const LinkStatic,
+    dynamics: []const LinkDynamic,
+    exports: []const LinkExport,
 };
 
 /// Plugin virtual id: `\0`-prefixed or scheme (`virtual:thing`).
@@ -1714,16 +1976,20 @@ const Prepared = struct {
     semantic: ?parser.semantic.Semantic = null,
     records: ?parser.semantic.module_record.Records = null,
     jsx_done: bool = false,
+    analysis: ?*Analysis = null,
+    link_plan: ?*LinkPlan = null,
+    scanned: bool = false,
     err: ?BuildError = null,
     message: []const u8 = "",
 };
 
-var prepared_cache: std.StringHashMap(Prepared) = undefined;
+var prepared_cache: ShardedCache(Prepared) = .{};
 
 /// Background discovery queue state (see scanAndEnqueueImports /
-/// discoveryWorker below). prepared_cache, discovery_seen, and
-/// discovery_queue are only touched under discovery_mutex and
-/// allocate buckets/keys/jobs from the bump arena.
+/// discoveryWorker below). prepared_cache is sharded with a
+/// TLS front cache and discovery_seen is a lock-free set;
+/// discovery_mutex only guards the queue and condition
+/// waiters. All allocate from the bump arena.
 const DiscoveryJob = struct {
     key: []const u8,
     bundle: usize,
@@ -1732,9 +1998,13 @@ const DiscoveryJob = struct {
     module_type: ModuleType,
     type_attr: ?[]const u8,
 };
-var discovery_queue: std.ArrayList(DiscoveryJob) = .empty;
+/// Ring buffer (power-of-two capacity, presized in
+/// startDiscovery): append/pop are O(batch) memcpy with no
+/// ArrayList growth or compaction copies under the mutex.
+var discovery_queue: []DiscoveryJob = &.{};
 var discovery_queue_head: usize = 0;
-var discovery_seen: std.StringHashMap(void) = undefined;
+var discovery_queue_count: usize = 0;
+var discovery_seen: *ConcurrentStringSet = undefined;
 var discovery_mutex: spin.Mutex = .init;
 var discovery_work_cond: DiscoveryCond = .{};
 var discovery_done_cond: DiscoveryCond = .{};
@@ -1765,9 +2035,13 @@ const DiscoveryCond = struct {
     /// unlock cannot miss: a waiter not yet asleep sees the
     /// changed epoch and its futex wait returns immediately.
     fn signalLocked(cond: *DiscoveryCond) u32 {
-        if (cond.waiters == 0) return 0;
+        return cond.signalManyLocked(1);
+    }
+
+    fn signalManyLocked(cond: *DiscoveryCond, max_waiters: usize) u32 {
+        if (cond.waiters == 0 or max_waiters == 0) return 0;
         _ = cond.epoch.fetchAdd(1, .release);
-        return 1;
+        return @intCast(@min(@min(cond.waiters, max_waiters), std.math.maxInt(u32)));
     }
 
     fn broadcastLocked(cond: *DiscoveryCond) u32 {
@@ -1800,6 +2074,19 @@ const DiscoveryCond = struct {
 /// already waking for.
 var discovery_idle_workers: usize = 0;
 var discovery_await_key: ?[]const u8 = null;
+/// Hash mirror of discovery_await_key (0 = not waiting), so
+/// storeDiscoveryPrepared can skip the queue mutex entirely
+/// unless it stored the awaited module: that lock was taken
+/// once per module by every worker, contending with enqueue
+/// and pop. The DFS registers the hash under the mutex
+/// before rechecking the prepared cache, so a store either
+/// sees the hash (and signals) or published before the
+/// recheck (and is seen there) -- no missed wakeup.
+var discovery_await_hash: std.atomic.Value(u64) = .init(0);
+
+fn discoveryAwaitHash(key: []const u8) u64 {
+    return std.hash.Wyhash.hash(0, key) | 1;
+}
 /// Lock-free mirrors of queue length / stopped, updated
 /// under discovery_mutex, so an idle worker can spin briefly
 /// for the next job (jobs arrive in bursts as scans enqueue
@@ -1944,6 +2231,8 @@ fn prepareModule(
     var semantic_out: ?parser.semantic.Semantic = null;
     var records_out: ?parser.semantic.module_record.Records = null;
     var jsx_done = false;
+    var analysis_out: ?*Analysis = null;
+    var link_plan_out: ?*LinkPlan = null;
     if (effective_type == .module) {
         try checkErasableTree(file, source, tree);
         {
@@ -1959,6 +2248,24 @@ fn prepareModule(
         const semantic = analyzeSemantic(tree) catch |err| return oom(err);
         semantic_out = semantic;
         records_out = parser.semantic.module_record.collect(tree, &semantic) catch |err| return oom(err);
+        // Shake analysis (import-independent part) here, on
+        // discovery workers, overlapping graph_load instead
+        // of in the shake phase. Invalidated wherever the
+        // semantic model is (tree rewrites) or body strips.
+        analysis_out = computePartialAnalysis(tree, semantic) catch |err| return oom(err);
+        // Link plan here, on the worker: grouping/bindings/
+        // resolution overlap graph_load instead of serializing
+        // in linkModule. Failure (dynamic-attr errors, OOM)
+        // leaves no plan; linking recomputes in order.
+        link_plan_out = computeLinkPlan(
+            bundle,
+            env,
+            file,
+            source,
+            tree,
+            semantic,
+            records_out.?,
+        ) catch null;
     }
 
     return .{
@@ -1970,6 +2277,8 @@ fn prepareModule(
         .semantic = semantic_out,
         .records = records_out,
         .jsx_done = jsx_done,
+        .analysis = analysis_out,
+        .link_plan = link_plan_out,
     };
 }
 
@@ -2030,7 +2339,7 @@ fn loadAndTransform(
     // Prepared by background discovery (or help/wait for it)?
     // Not seen: discoveryAwait marks the key seen and returns
     // null, and this thread loads/prepares the module itself.
-    const prepared_key = try keyOfVariant(bundle, env, file, variant);
+    const prepared_key = nodes.items[index].key;
     if (try discoveryAwait(prepared_key)) |prepared| {
         if (prepared.err) |err| {
             last_error = prepared.message;
@@ -2042,6 +2351,9 @@ fn loadAndTransform(
             module.semantic = prepared.semantic;
             module.records = prepared.records;
             module.jsx_done = prepared.jsx_done;
+            module.analysis = prepared.analysis;
+            module.link_plan = prepared.link_plan;
+            module.discovery_scanned = prepared.scanned;
             module.tree = prepared.tree;
             module.source = prepared.source;
         }
@@ -2056,10 +2368,7 @@ fn loadAndTransform(
         if (prepared.effective_type != .module) {
             return fail("Module type {s} not supported for {s}", .{ @tagName(prepared.effective_type), file });
         }
-        var child_chain: std.ArrayList(usize) = .empty;
-        for (chain) |ancestor| try child_chain.append(alloc(), ancestor);
-        try child_chain.append(alloc(), index);
-        try buildParsedModule(index, bundle, env, file, child_chain.items, false);
+        try buildParsedModule(index, bundle, env, file, try childChain(chain, index), false);
         if (modulePtr(index)) |module| module.state = .done;
         return index;
     }
@@ -2119,6 +2428,8 @@ fn loadAndTransform(
         module.semantic = prepared.semantic;
         module.records = prepared.records;
         module.jsx_done = prepared.jsx_done;
+        module.analysis = prepared.analysis;
+        module.link_plan = prepared.link_plan;
     }
     if (effective_type == .commonjs) {
         return fail(
@@ -2136,12 +2447,46 @@ fn loadAndTransform(
         module.tree = tree;
         module.source = source;
     }
-    var child_chain: std.ArrayList(usize) = .empty;
-    for (chain) |ancestor| try child_chain.append(alloc(), ancestor);
-    try child_chain.append(alloc(), index);
-    try buildParsedModule(index, bundle, env, file, child_chain.items, false);
+    try buildParsedModule(index, bundle, env, file, try childChain(chain, index), false);
     if (modulePtr(index)) |module| module.state = .done;
     return index;
+}
+
+/// DFS ancestor chain extended by one, exact-size: the
+/// ArrayList version growth-allocated per module on the
+/// main thread.
+fn childChain(chain: []const usize, index: usize) BuildError![]const usize {
+    const out = try alloc().alloc(usize, chain.len + 1);
+    @memcpy(out[0..chain.len], chain);
+    out[chain.len] = index;
+    return out;
+}
+
+/// Load an already-resolved target (link plans carry the
+/// resolution from discovery workers).
+fn loadResolvedTarget(
+    bundle: usize,
+    env: ?[]const u8,
+    resolved: Resolved,
+    chain: []const usize,
+    attrs: ImportAttrs,
+) BuildError!usize {
+    if (resolved.external) {
+        return getOrCreateNode(null, null, resolved.id);
+    }
+    if (attrs.type_ == null and resolved.from_plugin and
+        (resolved.module_type == .json or resolved.module_type == .text))
+    {
+        return loadAndTransform(
+            bundle,
+            env,
+            resolved.id,
+            .module,
+            chain,
+            @tagName(resolved.module_type),
+        );
+    }
+    return loadAndTransform(bundle, env, resolved.id, resolved.module_type, chain, attrs.type_);
 }
 
 /// Resolve + load an import/re-export target (PORT.md §2).
@@ -2155,8 +2500,7 @@ fn resolveAndLoad(
 ) BuildError!usize {
     // Graph-ID fast path.
     if (parseKey(spec)) |parsed| {
-        const key = try keyOfVariant(parsed.bundle, parsed.env, parsed.file, parsed.variant);
-        if (node_by_key.get(key)) |existing| {
+        if (nodeIndexFor(parsed.bundle, parsed.env, parsed.file, parsed.variant)) |existing| {
             if (nodes.items[existing].kind == .module and
                 modulePtr(existing).?.state == .building and
                 modulePtr(existing).?.tree == null)
@@ -2174,25 +2518,7 @@ fn resolveAndLoad(
         }
     }
     const resolved = try resolveSpecifier(bundle, env, spec, importer, attrs);
-    if (resolved.external) {
-        return getOrCreateNode(null, null, resolved.id);
-    }
-    // Plugin-declared json/text is explicit typing: load it as that
-    // synthetic variant even without a type attribute. A bare .json
-    // file (resolver-typed, no attribute) errors in loadAndTransform.
-    if (attrs.type_ == null and resolved.from_plugin and
-        (resolved.module_type == .json or resolved.module_type == .text))
-    {
-        return loadAndTransform(
-            bundle,
-            env,
-            resolved.id,
-            .module,
-            chain,
-            @tagName(resolved.module_type),
-        );
-    }
-    return loadAndTransform(bundle, env, resolved.id, resolved.module_type, chain, attrs.type_);
+    return loadResolvedTarget(bundle, env, resolved, chain, attrs);
 }
 
 fn manifestGate(spec: []const u8, bundle: usize, env: ?[]const u8) BuildError!void {
@@ -2515,14 +2841,19 @@ fn buildParsedModule(
         try desugarNamespaceExports(tree);
         modulePtr(index).?.jsx_done = true;
         modulePtr(index).?.semantic = null;
+        modulePtr(index).?.analysis = null;
         modulePtr(index).?.records = null;
+        modulePtr(index).?.link_plan = null;
+        modulePtr(index).?.discovery_scanned = false;
     }
 
     // Directive scan: sequential, first routing directive wins.
     var is_client = false;
     var is_server = false;
     var is_server_entry = false;
-    var strip = std.AutoHashMap(NodeIndex, void).init(alloc());
+    // At most a handful of leading directives: a small list
+    // beats a hash map allocated/put per module on the DFS.
+    var strip: std.ArrayList(NodeIndex) = .empty;
     for (bodyOf(tree)) |stmt| {
         if (tree.data(stmt) != .directive) break;
         const directive = directiveOf(tree, stmt) orelse continue;
@@ -2537,7 +2868,7 @@ fn buildParsedModule(
                     nodes.items[index].kind = .{ .client_entry = target };
                     return;
                 }
-                try strip.put(stmt, {});
+                try strip.append(alloc(), stmt);
             },
             .server_entry => {
                 if (std.mem.eql(u8, config.bundles[bundle].name, config.client_bundle)) {
@@ -2545,7 +2876,7 @@ fn buildParsedModule(
                 }
                 is_server_entry = true;
                 try addToBundleList(&config.bundles[bundle].server_entries, index);
-                try strip.put(stmt, {});
+                try strip.append(alloc(), stmt);
             },
             .client, .server => {
                 const routed = try routeCrossContext(
@@ -2558,16 +2889,19 @@ fn buildParsedModule(
                 );
                 if (routed) return;
                 if (directive == .client) is_client = true else is_server = true;
-                try strip.put(stmt, {});
+                try strip.append(alloc(), stmt);
             },
         }
     }
-    if (strip.count() > 0) {
+    if (strip.items.len > 0) {
         var body: std.ArrayList(NodeIndex) = .empty;
+        try body.ensureTotalCapacity(alloc(), bodyOf(tree).len);
         for (bodyOf(tree)) |stmt| {
-            if (!strip.contains(stmt)) try body.append(alloc(), stmt);
+            if (std.mem.indexOfScalar(NodeIndex, strip.items, stmt) == null)
+                try body.append(alloc(), stmt);
         }
         try setBody(tree, body.items);
+        modulePtr(index).?.analysis = null;
     }
     if (modulePtr(index)) |module| {
         module.client = is_client;
@@ -2605,7 +2939,10 @@ fn buildParsedModule(
         if (ctx != null and server_ctx != null and std.mem.eql(u8, ctx.?, server_ctx.?)) {
             try registerServerReferences(index);
             modulePtr(index).?.semantic = null;
+            modulePtr(index).?.analysis = null;
             modulePtr(index).?.records = null;
+            modulePtr(index).?.link_plan = null;
+            modulePtr(index).?.discovery_scanned = false;
             // Re-run parse-stage transforms on generated code is not
             // needed (plain JS, no JSX/desugar forms), but linking
             // below sees the appended import/registrations.
@@ -2826,7 +3163,10 @@ fn routeCrossContext(
             // Cached semantic/records describe the original
             // tree; their string ids are meaningless here.
             module.semantic = null;
+            module.analysis = null;
             module.records = null;
+            module.link_plan = null;
+            module.discovery_scanned = false;
         }
         // Generated code: JSX + desugar both run (§10.4 fix), no
         // directive scan / define / plugin pipeline.
@@ -3230,7 +3570,10 @@ fn assetTransform(
     // Helper injection rewrites the tree: cached semantic
     // model/records no longer describe it.
     modulePtr(index).?.semantic = null;
+    modulePtr(index).?.analysis = null;
     modulePtr(index).?.records = null;
+    modulePtr(index).?.link_plan = null;
+    modulePtr(index).?.discovery_scanned = false;
 
     const suffix = helperSuffix(file);
     const helper = try std.fmt.allocPrint(alloc(), "preinitAssets{s}", .{suffix});
@@ -3356,84 +3699,122 @@ fn assetTransform(
 /// main-thread tree, which covers imports generated after
 /// preparation (JSX runtime, asset transforms, reference
 /// modules); seen-dedup makes the overlap a cache hit.
-fn enqueueDiscovery(job: DiscoveryJob) void {
+/// Enqueue a scan's worth of jobs under one mutex
+/// acquisition: per-job locking put every worker on the
+/// queue mutex for barrel modules importing thousands of
+/// targets in one burst. Dedup (lock-free seen set) happens
+/// before the lock; accepted jobs compact in place.
+fn enqueueDiscoveryBatch(jobs: []DiscoveryJob) void {
+    if (jobs.len == 0) return;
+    if (discovery_stopped_atomic.load(.acquire)) return;
+    // Lock-free dedup first: a seen key always gets a job
+    // (or a Prepared) behind it, or is unmarked on failure:
+    // the DFS waits on seen keys and must never wait on a
+    // dropped job.
+    var accepted: usize = 0;
+    for (jobs) |job| {
+        const existed = discovery_seen.insert(job.key) catch continue;
+        if (existed) continue;
+        jobs[accepted] = job;
+        accepted += 1;
+    }
+    if (accepted == 0) return;
+    const batch = jobs[0..accepted];
     var wake_work: u32 = 0;
     var wake_done: u32 = 0;
     discovery_mutex.lock();
-    defer {
+    if (discovery_stopped) {
         discovery_mutex.unlock();
-        discovery_work_cond.wake(wake_work);
-        discovery_done_cond.wake(wake_done);
+        for (batch) |job| discovery_seen.remove(job.key);
+        return;
     }
-    if (discovery_stopped) return;
-    if (discovery_seen.contains(job.key)) return;
-    // Reserve queue space before marking seen, so a seen key
-    // always has a job (or a Prepared) behind it: the DFS waits
-    // on seen keys and must never wait on a dropped job.
-    discovery_queue.ensureUnusedCapacity(alloc(), 1) catch return;
-    discovery_seen.put(job.key, {}) catch return;
-    discovery_queue.appendAssumeCapacity(job);
-    discovery_queue_len.store(
-        discovery_queue.items.len - discovery_queue_head,
-        .release,
-    );
-    wake_work = discovery_work_cond.signalLocked();
+    if (discovery_queue_count + accepted > discovery_queue.len) {
+        // Grow the ring (rare: presized in startDiscovery).
+        var new_cap: usize = @max(discovery_queue.len * 2, 8192);
+        while (new_cap < discovery_queue_count + accepted) new_cap *= 2;
+        const grown = alloc().alloc(DiscoveryJob, new_cap) catch {
+            // Unmarking alone can strand the DFS: it may be
+            // asleep on done_cond waiting for one of these
+            // keys, with no job behind it. Signal under the
+            // lock, unmark, then wake; the DFS rechecks seen
+            // and loads the module itself.
+            const wake = discovery_done_cond.broadcastLocked();
+            discovery_mutex.unlock();
+            for (batch) |job| discovery_seen.remove(job.key);
+            discovery_done_cond.wake(wake);
+            return;
+        };
+        if (discovery_queue_count > 0) {
+            const first = @min(discovery_queue_count, discovery_queue.len - discovery_queue_head);
+            @memcpy(grown[0..first], discovery_queue[discovery_queue_head..][0..first]);
+            if (discovery_queue_count > first) {
+                @memcpy(
+                    grown[first..discovery_queue_count],
+                    discovery_queue[0 .. discovery_queue_count - first],
+                );
+            }
+        }
+        discovery_queue = grown;
+        discovery_queue_head = 0;
+    }
+    const mask = discovery_queue.len - 1;
+    const tail = (discovery_queue_head + discovery_queue_count) & mask;
+    const first = @min(accepted, discovery_queue.len - tail);
+    @memcpy(discovery_queue[tail..][0..first], batch[0..first]);
+    if (accepted > first) {
+        @memcpy(discovery_queue[0 .. accepted - first], batch[first..accepted]);
+    }
+    discovery_queue_count += accepted;
+    discovery_queue_len.store(discovery_queue_count, .release);
+    // Wake up to one waiter per queued job (a barrel burst
+    // should wake every idle worker, not one).
+    wake_work = discovery_work_cond.signalManyLocked(accepted);
     // Wake the DFS to help only when no idle worker is
-    // already waking for this job.
+    // already waking for these jobs.
     if (discovery_idle_workers == 0) {
         wake_done = discovery_done_cond.signalLocked();
     }
+    discovery_mutex.unlock();
+    discovery_work_cond.wake(wake_work);
+    discovery_done_cond.wake(wake_done);
 }
 
-/// Pop the oldest queued job. Caller holds discovery_mutex.
-fn popDiscoveryLocked() ?DiscoveryJob {
-    if (discovery_queue_head >= discovery_queue.items.len) return null;
-    const job = discovery_queue.items[discovery_queue_head];
-    discovery_queue_head += 1;
-    if (discovery_queue_head == discovery_queue.items.len) {
-        discovery_queue.clearRetainingCapacity();
-        discovery_queue_head = 0;
-    } else if (discovery_queue_head >= 1024 and
-        discovery_queue_head * 2 >= discovery_queue.items.len)
-    {
-        const remaining = discovery_queue.items.len - discovery_queue_head;
-        std.mem.copyForwards(
-            DiscoveryJob,
-            discovery_queue.items[0..remaining],
-            discovery_queue.items[discovery_queue_head..],
-        );
-        discovery_queue.shrinkRetainingCapacity(remaining);
-        discovery_queue_head = 0;
+/// Pop up to out.len oldest queued jobs. Caller holds
+/// discovery_mutex. One queue-length store per batch.
+fn popDiscoveryBatchLocked(out: []DiscoveryJob) usize {
+    const count = @min(out.len, discovery_queue_count);
+    if (count == 0) return 0;
+    const first = @min(count, discovery_queue.len - discovery_queue_head);
+    @memcpy(out[0..first], discovery_queue[discovery_queue_head..][0..first]);
+    if (count > first) {
+        @memcpy(out[first..count], discovery_queue[0 .. count - first]);
     }
-    discovery_queue_len.store(
-        discovery_queue.items.len - discovery_queue_head,
-        .release,
-    );
-    return job;
+    discovery_queue_head = (discovery_queue_head + count) & (discovery_queue.len - 1);
+    discovery_queue_count -= count;
+    if (discovery_queue_count == 0) discovery_queue_head = 0;
+    discovery_queue_len.store(discovery_queue_count, .release);
+    return count;
 }
 
 fn storeDiscoveryPrepared(key: []const u8, prepared: Prepared) void {
-    var wake_done: u32 = 0;
-    discovery_mutex.lock();
-    defer {
-        discovery_mutex.unlock();
-        discovery_done_cond.wake(wake_done);
-    }
-    prepared_cache.put(key, prepared) catch {
+    if (!prepared_cache.putFirst(key, prepared)) {
         // Never leave a seen key with no Prepared behind it:
         // unmark it so the DFS loads the module itself.
-        _ = discovery_seen.remove(key);
-    };
-    // Wake the DFS only if this is the module it waits for,
-    // or queued jobs it could help with have appeared. The
-    // DFS is the only done-cond waiter, so signal suffices.
+        discovery_seen.remove(key);
+    }
+    // Fast path: DFS is not waiting on this module (the
+    // common case) -- no queue mutex at all. Queued jobs
+    // for the DFS to help with wake it via enqueue instead.
+    if (discovery_await_hash.load(.acquire) != discoveryAwaitHash(key)) return;
+    var wake_done: u32 = 0;
+    discovery_mutex.lock();
     const awaited = if (discovery_await_key) |await_key|
         std.mem.eql(u8, await_key, key)
     else
         false;
-    if (awaited or discovery_queue_head < discovery_queue.items.len) {
-        wake_done = discovery_done_cond.signalLocked();
-    }
+    if (awaited) wake_done = discovery_done_cond.signalLocked();
+    discovery_mutex.unlock();
+    discovery_done_cond.wake(wake_done);
 }
 
 /// DFS side of discovery: return the Prepared for `key`,
@@ -3444,40 +3825,57 @@ fn storeDiscoveryPrepared(key: []const u8, prepared: Prepared) void {
 /// thread is about to do itself.
 fn discoveryAwait(key: []const u8) BuildError!?Prepared {
     if (!discovery_enabled) return null;
-    discovery_mutex.lock();
     while (true) {
-        if (prepared_cache.fetchRemove(key)) |entry| {
+        if (prepared_cache.remove(key)) |prepared| return prepared;
+        // One seen-set probe: insert marks an unseen key
+        // (load it here) and reports an inflight one.
+        const existed = discovery_seen.insert(key) catch {
+            last_error = "out of memory";
+            return error.OutOfMemory;
+        };
+        if (!existed) return null;
+        discovery_mutex.lock();
+        // Register the await hash before rechecking the
+        // cache: a store after this either sees the hash
+        // and signals, or published before the recheck.
+        discovery_await_key = key;
+        discovery_await_hash.store(discoveryAwaitHash(key), .release);
+        if (prepared_cache.remove(key)) |prepared| {
+            discovery_await_key = null;
+            discovery_await_hash.store(0, .release);
             discovery_mutex.unlock();
-            return entry.value;
+            return prepared;
         }
         if (!discovery_seen.contains(key)) {
-            discovery_seen.put(key, {}) catch {
-                discovery_mutex.unlock();
-                last_error = "out of memory";
-                return error.OutOfMemory;
-            };
+            discovery_await_key = null;
+            discovery_await_hash.store(0, .release);
             discovery_mutex.unlock();
-            return null;
+            continue;
         }
-        if (popDiscoveryLocked()) |job| {
+        var job_buf: [1]DiscoveryJob = undefined;
+        if (popDiscoveryBatchLocked(&job_buf) == 1) {
+            discovery_await_key = null;
+            discovery_await_hash.store(0, .release);
             discovery_mutex.unlock();
             const saved_diag = diag_context;
             const saved_error = last_error;
-            processDiscoveryJob(job);
+            processDiscoveryJob(job_buf[0]);
             diag_context = saved_diag;
             last_error = saved_error;
-            discovery_mutex.lock();
             continue;
         }
         if (discovery_stopped) {
             // Workers are gone (stop raced graph loading): load
             // it on this thread rather than waiting forever.
+            discovery_await_key = null;
+            discovery_await_hash.store(0, .release);
             discovery_mutex.unlock();
             return null;
         }
-        discovery_await_key = key;
         discovery_done_cond.wait();
         discovery_await_key = null;
+        discovery_await_hash.store(0, .release);
+        discovery_mutex.unlock();
     }
 }
 
@@ -3488,7 +3886,7 @@ fn processDiscoveryJob(job: DiscoveryJob) void {
         .text => "text",
         else => null,
     };
-    const prepared: Prepared = blk: {
+    var prepared: Prepared = blk: {
         const source = hostLoad(job.file) catch |err| break :blk .{
             .tree = undefined,
             .source = "",
@@ -3529,7 +3927,8 @@ fn processDiscoveryJob(job: DiscoveryJob) void {
         };
     };
     if (prepared.err == null) {
-        scanAndEnqueueImports(job.bundle, job.env, job.file, prepared.tree, prepared.source);
+        scanAndEnqueueImports(job.bundle, job.env, job.file, prepared.tree, prepared.source, prepared.link_plan);
+        prepared.scanned = true;
     }
     storeDiscoveryPrepared(job.key, prepared);
     diag_context = null;
@@ -3546,8 +3945,44 @@ fn scanAndEnqueueImports(
     file: []const u8,
     tree: *ast.Tree,
     source: []const u8,
+    plan: ?*LinkPlan,
 ) void {
     if (!discovery_enabled) return;
+    // Collect the scan's jobs, then enqueue as one batch
+    // under a single queue-mutex acquisition.
+    var jobs: std.ArrayList(DiscoveryJob) = .empty;
+    // Plan fast path: targets were resolved while computing
+    // the plan; enqueue them without rescanning the body or
+    // re-resolving every specifier.
+    if (plan) |link_plan| {
+        jobs.ensureTotalCapacity(
+            alloc(),
+            link_plan.statics.len + link_plan.dynamics.len + link_plan.exports.len,
+        ) catch {};
+        for (link_plan.statics) |entry| {
+            if (entry.all_type_only) continue;
+            const resolved = entry.resolved orelse continue;
+            enqueueResolvedDiscovery(&jobs, bundle, entry.attrs.env orelse env, entry.attrs, resolved);
+        }
+        // Dynamic targets are linked (and loaded) by the DFS
+        // too; without this they were prepared serially on
+        // the main thread when linking reached them.
+        for (link_plan.dynamics) |entry| {
+            if (!entry.attrs_valid) continue;
+            const resolved = entry.resolved orelse continue;
+            enqueueResolvedDiscovery(&jobs, bundle, entry.attrs.env orelse env, entry.attrs, resolved);
+        }
+        var last_decl: ?NodeIndex = null;
+        for (link_plan.exports) |entry| {
+            if (entry.ref.type_only) continue;
+            if (entry.decl_stmt != null and entry.decl_stmt == last_decl) continue;
+            last_decl = entry.decl_stmt;
+            const resolved = entry.resolved orelse continue;
+            enqueueResolvedDiscovery(&jobs, bundle, entry.attrs.env orelse env, entry.attrs, resolved);
+        }
+        enqueueDiscoveryBatch(jobs.items);
+        return;
+    }
     const saved_diag = diag_context;
     const saved_error = last_error;
     defer {
@@ -3572,6 +4007,7 @@ fn scanAndEnqueueImports(
                 }
                 if (all_type_only) continue;
                 enqueueDiscoverySpecifier(
+                    &jobs,
                     bundle,
                     env,
                     file,
@@ -3595,6 +4031,7 @@ fn scanAndEnqueueImports(
                 }
                 if (all_type_only) continue;
                 enqueueDiscoverySpecifier(
+                    &jobs,
                     bundle,
                     env,
                     file,
@@ -3607,6 +4044,7 @@ fn scanAndEnqueueImports(
             .export_all_declaration => |decl| {
                 if (decl.export_kind == .type) continue;
                 enqueueDiscoverySpecifier(
+                    &jobs,
                     bundle,
                     env,
                     file,
@@ -3619,9 +4057,38 @@ fn scanAndEnqueueImports(
             else => {},
         }
     }
+    enqueueDiscoveryBatch(jobs.items);
+}
+
+/// Collect an already-resolved discovery target (plan path).
+fn enqueueResolvedDiscovery(
+    jobs: *std.ArrayList(DiscoveryJob),
+    bundle: usize,
+    effective_env: ?[]const u8,
+    attrs: ImportAttrs,
+    resolved: Resolved,
+) void {
+    if (resolved.external or isManifestSpecifier(resolved.id) or
+        isVirtualId(resolved.id)) return;
+    if (attrs.type_ == null and resolved.module_type == .json) return;
+    const variant: ?[]const u8 = attrs.type_ orelse switch (resolved.module_type) {
+        .json => "json",
+        .text => "text",
+        else => null,
+    };
+    const key = keyOfVariant(bundle, effective_env, resolved.id, variant) catch return;
+    jobs.append(alloc(), .{
+        .key = key,
+        .bundle = bundle,
+        .env = effective_env,
+        .file = resolved.id,
+        .module_type = resolved.module_type,
+        .type_attr = attrs.type_,
+    }) catch {};
 }
 
 fn enqueueDiscoverySpecifier(
+    jobs: *std.ArrayList(DiscoveryJob),
     bundle: usize,
     env: ?[]const u8,
     file: []const u8,
@@ -3651,22 +4118,20 @@ fn enqueueDiscoverySpecifier(
         else => null,
     };
     const key = keyOfVariant(bundle, effective_env, resolved.id, variant) catch return;
-    enqueueDiscovery(.{
+    jobs.append(alloc(), .{
         .key = key,
         .bundle = bundle,
         .env = effective_env,
         .file = resolved.id,
         .module_type = resolved.module_type,
         .type_attr = attrs.type_,
-    });
+    }) catch {};
 }
 
 fn discoveryWorker() void {
     while (true) {
         discovery_mutex.lock();
-        while (!discovery_stopped and
-            discovery_queue_head >= discovery_queue.items.len)
-        {
+        while (!discovery_stopped and discovery_queue_count == 0) {
             // Spin briefly for the next burst before sleeping:
             // counted idle while spinning, so enqueue does not
             // wake the DFS to help with a job this worker is
@@ -3675,7 +4140,7 @@ fn discoveryWorker() void {
             discovery_idle_workers += 1;
             discovery_mutex.unlock();
             var spins: usize = 0;
-            while (spins < 512 and
+            while (spins < 64 and
                 discovery_queue_len.load(.acquire) == 0 and
                 !discovery_stopped_atomic.load(.acquire))
             {
@@ -3683,9 +4148,7 @@ fn discoveryWorker() void {
                 spins += 1;
             }
             discovery_mutex.lock();
-            if (!discovery_stopped and
-                discovery_queue_head >= discovery_queue.items.len)
-            {
+            if (!discovery_stopped and discovery_queue_count == 0) {
                 discovery_work_cond.wait();
             }
             discovery_idle_workers -= 1;
@@ -3694,9 +4157,11 @@ fn discoveryWorker() void {
             discovery_mutex.unlock();
             return;
         }
-        const job = popDiscoveryLocked().?;
+        // Batch pop: one lock acquisition for up to 4 jobs.
+        var batch: [4]DiscoveryJob = undefined;
+        const batch_count = popDiscoveryBatchLocked(&batch);
         discovery_mutex.unlock();
-        processDiscoveryJob(job);
+        for (batch[0..batch_count]) |job| processDiscoveryJob(job);
     }
 }
 
@@ -3711,6 +4176,11 @@ fn startDiscovery() void {
         alloc(),
         workerCount() - 1,
     ) catch return;
+    if (discovery_queue.len == 0) {
+        discovery_queue = alloc().alloc(DiscoveryJob, 16384) catch return;
+        discovery_queue_head = 0;
+        discovery_queue_count = 0;
+    }
     discovery_stopped = false;
     discovery_stopped_atomic.store(false, .release);
     discovery_enabled = true;
@@ -3739,53 +4209,114 @@ fn stopDiscovery() void {
     discovery_enabled = false;
 }
 
-fn linkModule(
-    index: usize,
+/// Speculative resolution for a link-plan entry: failures
+/// leave `resolved` null so linking reproduces the error in
+/// sequential order. Plugin resolve hooks are observable, so
+/// they are never called speculatively.
+fn planResolve(
     bundle: usize,
     env: ?[]const u8,
     file: []const u8,
-    chain: []const usize,
-) BuildError!void {
-    const tree = modulePtr(index).?.tree.?;
-    // Enqueue static import/re-export targets (including
-    // generated JSX-runtime / asset / reference imports) for
-    // background discovery before this thread's semantic pass.
-    scanAndEnqueueImports(bundle, env, file, tree, modulePtr(index).?.source);
-    const semantic = modulePtr(index).?.semantic orelse blk: {
-        const analyzed = analyzeSemantic(tree) catch |err| return oom(err);
-        modulePtr(index).?.semantic = analyzed;
-        break :blk analyzed;
-    };
-    const records = modulePtr(index).?.records orelse blk: {
-        const collected = parser.semantic.module_record.collect(tree, &semantic) catch |err| return oom(err);
-        modulePtr(index).?.records = collected;
-        break :blk collected;
-    };
+    source: []const u8,
+    spec: []const u8,
+    span: ast.Span,
+    attrs: ImportAttrs,
+) ?Resolved {
+    if (config.plugin_hooks.resolve) return null;
+    if (parseKey(spec) != null) return null;
+    validateTypeAttr(attrs, file, source) catch return null;
+    const effective_env = attrs.env orelse env;
+    manifestGate(spec, bundle, effective_env) catch return null;
+    const saved_diag = diag_context;
+    const saved_error = last_error;
+    defer {
+        diag_context = saved_diag;
+        last_error = saved_error;
+    }
+    diag_context = .{ .file = file, .source = source, .span = span };
+    return resolveSpecifier(bundle, effective_env, spec, file, attrs) catch null;
+}
 
-    var refs: std.ArrayList(ImportRef) = .empty;
-    var strip = std.AutoHashMap(NodeIndex, void).init(alloc());
+/// Pre-intern a resolved target's graph key into the tree
+/// (worker side of computeLinkPlan). The key is exactly the
+/// node key loadResolvedTarget/loadAndTransform will create:
+/// same bundle, effective env, file, and variant derivation.
+/// Null for externals (literal is not rewritten) and on OOM
+/// (linking falls back to interning itself).
+fn planTargetKey(
+    tree: *ast.Tree,
+    bundle: usize,
+    env: ?[]const u8,
+    attrs: ImportAttrs,
+    resolved: ?Resolved,
+) ?ast.String {
+    const target = resolved orelse return null;
+    if (target.external) return null;
+    const variant: ?[]const u8 = attrs.type_ orelse switch (target.module_type) {
+        .json => "json",
+        .text => "text",
+        else => null,
+    };
+    const key = keyOfVariant(bundle, attrs.env orelse env, target.id, variant) catch return null;
+    return tree.addString(key) catch null;
+}
 
-    // Static import groups, in body order.
+/// Build the link plan for a prepared tree: group import
+/// records by declaration, extract bindings/exports, and
+/// resolve targets. Runs on discovery workers (prepareModule)
+/// or, for modules prepared on the main thread / after tree
+/// rewrites, in linkModule. Dynamic-attribute errors abort
+/// the plan; linking recomputes and reports them in order.
+fn computeLinkPlan(
+    bundle: usize,
+    env: ?[]const u8,
+    file: []const u8,
+    source: []const u8,
+    tree: *ast.Tree,
+    semantic: parser.semantic.Semantic,
+    records: parser.semantic.module_record.Records,
+) BuildError!*LinkPlan {
+    // Group import records by declaration statement once:
+    // scanning all records per import declaration (and the
+    // whole body per export record) was quadratic serial
+    // work on the main thread for barrel/icon modules.
+    var records_by_stmt = std.AutoHashMap(NodeIndex, std.ArrayList(usize)).init(alloc());
+    try records_by_stmt.ensureTotalCapacity(@intCast(@min(records.imports.len, 1 << 20)));
+    var specifier_stmt = std.AutoHashMap(NodeIndex, NodeIndex).init(alloc());
+    try specifier_stmt.ensureTotalCapacity(@intCast(@min(bodyOf(tree).len * 2, 1 << 20)));
+    for (bodyOf(tree)) |stmt| {
+        const specifiers = switch (tree.data(stmt)) {
+            .import_declaration => |decl| decl.specifiers,
+            .export_named_declaration => |decl| decl.specifiers,
+            else => continue,
+        };
+        for (tree.extra(specifiers)) |spec_node| {
+            try specifier_stmt.put(spec_node, stmt);
+        }
+    }
+    for (records.imports, 0..) |record, record_index| {
+        if (record.kind == .augmentation or record.kind == .dynamic or
+            record.kind == .require) continue;
+        const stmt = specifier_stmt.get(record.node) orelse record.node;
+        const entry = try records_by_stmt.getOrPut(stmt);
+        if (!entry.found_existing) entry.value_ptr.* = .empty;
+        try entry.value_ptr.append(alloc(), record_index);
+    }
+
+    var statics: std.ArrayList(LinkStatic) = .empty;
+    try statics.ensureTotalCapacity(alloc(), records.imports.len);
     for (bodyOf(tree)) |stmt| {
         const decl = switch (tree.data(stmt)) {
             .import_declaration => |d| d,
             else => continue,
         };
-        const spec = nodeName(tree, decl.source);
+        const record_indexes = if (records_by_stmt.get(stmt)) |list| list.items else &.{};
+        if (record_indexes.len == 0) continue;
         var bindings: std.ArrayList(Binding) = .empty;
+        try bindings.ensureTotalCapacity(alloc(), record_indexes.len);
         var all_type_only = true;
-        var has_records = false;
-        for (records.imports) |record| {
-            if (record.kind == .augmentation or record.kind == .dynamic or
-                record.kind == .require) continue;
-            const matches = record.node == stmt or blk: {
-                for (tree.extra(decl.specifiers)) |spec_node| {
-                    if (spec_node == record.node) break :blk true;
-                }
-                break :blk false;
-            };
-            if (!matches) continue;
-            has_records = true;
+        for (record_indexes) |record_index| {
+            const record = records.imports[record_index];
             if (!record.type_only) all_type_only = false;
             if (record.symbol != .none) {
                 try bindings.append(alloc(), .{
@@ -3798,103 +4329,69 @@ fn linkModule(
                 });
             }
         }
-        if (!has_records) continue;
-        if (all_type_only) {
-            try strip.put(stmt, {});
-            continue;
-        }
+        const spec = nodeName(tree, decl.source);
         const attrs = importAttributes(tree, stmt);
-        try validateTypeAttr(attrs, file, modulePtr(index).?.source);
-        const effective_env = attrs.env orelse env;
-        diag_context = .{ .file = file, .source = modulePtr(index).?.source, .span = tree.span(decl.source) };
-        try manifestGate(spec, bundle, effective_env);
-        const target = try resolveAndLoad(bundle, effective_env, spec, file, chain, attrs);
-        diag_context = null;
-        // Side-effect client-entry erasure (non-client bundle).
-        if (bindings.items.len == 0 and
-            !std.mem.eql(u8, config.bundles[bundle].name, config.client_bundle) and
-            nodes.items[target].kind == .client_entry)
-        {
-            const entry = try client_entry_imports.getOrPut(index);
-            if (!entry.found_existing) entry.value_ptr.* = .empty;
-            var exists = false;
-            for (entry.value_ptr.items) |existing| {
-                if (existing == target) exists = true;
-            }
-            if (!exists) try entry.value_ptr.append(alloc(), target);
-            try strip.put(stmt, {});
-            continue;
-        }
-        if (nodes.items[target].kind != .external) {
-            try setStringLiteral(tree, decl.source, nodes.items[target].key);
-        }
-        try refs.append(alloc(), .{
-            .target = target,
-            .kind = .static,
-            .specifier = spec,
+        const resolved = if (all_type_only) null else planResolve(
+            bundle,
+            env,
+            file,
+            source,
+            spec,
+            tree.span(decl.source),
+            attrs,
+        );
+        try statics.append(alloc(), .{
+            .stmt = stmt,
+            .spec = spec,
             .bindings = bindings.items,
+            .all_type_only = all_type_only,
+            .attrs = attrs,
             .phase = if (decl.phase) |phase| @tagName(phase) else null,
+            .source_span = tree.span(decl.source),
+            .resolved = resolved,
+            .target_key = planTargetKey(tree, bundle, env, attrs, resolved),
         });
     }
 
-    // Dynamic import / require records.
+    var dynamics: std.ArrayList(LinkDynamic) = .empty;
+    try dynamics.ensureTotalCapacity(alloc(), records.imports.len);
     for (records.imports) |record| {
         if (record.kind != .dynamic and record.kind != .require) continue;
         const spec = tree.string(record.specifier);
+        var attrs_valid = true;
         const attrs: ImportAttrs = if (record.kind == .dynamic)
             switch (tree.data(record.node)) {
-                .import_expression => |expr| try dynamicImportAttrs(
-                    tree,
-                    expr,
-                    file,
-                    modulePtr(index).?.source,
-                ),
+                .import_expression => |expr| dynamicImportAttrs(tree, expr, file, source) catch blk: {
+                    attrs_valid = false;
+                    break :blk .{};
+                },
                 else => .{},
             }
         else
             .{};
-        try validateTypeAttr(attrs, file, modulePtr(index).?.source);
-        diag_context = .{ .file = file, .source = modulePtr(index).?.source, .span = tree.span(record.node) };
-        const target = try resolveAndLoad(bundle, attrs.env orelse env, spec, file, chain, attrs);
-        diag_context = null;
-        // Record the specifier literal for emission rewriting, and
-        // rewrite it to the graph key unless external.
-        switch (tree.data(record.node)) {
-            .import_expression => |expr| {
-                if (tree.data(expr.source) == .string_literal) {
-                    try modulePtr(index).?.specifier_nodes.put(expr.source, target);
-                    if (nodes.items[target].kind != .external) {
-                        try setStringLiteral(tree, expr.source, nodes.items[target].key);
-                        try stripDynamicImportAttrs(tree, record.node);
-                    }
-                }
-            },
-            .call_expression => |call| {
-                const args = tree.extra(call.arguments);
-                if (args.len == 1 and tree.data(args[0]) == .string_literal) {
-                    try modulePtr(index).?.specifier_nodes.put(args[0], target);
-                    if (nodes.items[target].kind != .external) {
-                        try setStringLiteral(tree, args[0], nodes.items[target].key);
-                    }
-                }
-            },
-            else => {},
-        }
-        try refs.append(alloc(), .{
-            .target = target,
+        const resolved = if (attrs_valid)
+            planResolve(bundle, env, file, source, spec, tree.span(record.node), attrs)
+        else
+            null;
+        try dynamics.append(alloc(), .{
+            .node = record.node,
             .kind = if (record.kind == .dynamic) .dynamic else .static,
-            .specifier = spec,
+            .spec = spec,
+            .attrs = attrs,
+            .attrs_valid = attrs_valid,
             .phase = if (record.phase) |phase| @tagName(phase) else null,
+            .resolved = resolved,
+            .target_key = planTargetKey(tree, bundle, env, attrs, resolved),
         });
     }
 
-    // Exports + re-export edges.
-    var exports: std.ArrayList(ExportRef) = .empty;
+    var exports: std.ArrayList(LinkExport) = .empty;
+    try exports.ensureTotalCapacity(alloc(), records.exports.len);
     for (records.exports) |record| {
         const name = tree.string(record.name);
         const from_name = tree.string(record.from_name);
         const specifier = tree.string(record.specifier);
-        var ref: ExportRef = .{
+        const ref: ExportRef = .{
             .kind = switch (record.kind) {
                 .named => .named,
                 .re_export => .re_export,
@@ -3912,38 +4409,209 @@ fn linkModule(
             .specifier = if (specifier.len > 0) specifier else null,
             .type_only = record.type_only,
         };
+        var attrs: ImportAttrs = .{};
+        var decl_stmt: ?NodeIndex = null;
+        var resolved: ?Resolved = null;
         if (!record.type_only and specifier.len > 0) {
-            // Attributes live on the containing declaration; the
-            // record node is the declaration (star/namespace) or one
-            // of its specifiers (named re-export).
-            var attrs: ImportAttrs = .{};
-            var decl_stmt: ?NodeIndex = null;
-            for (bodyOf(tree)) |stmt| {
-                const contains = stmt == record.node or blk: {
-                    const specifiers = switch (tree.data(stmt)) {
-                        .export_named_declaration => |decl| decl.specifiers,
-                        else => break :blk false,
-                    };
-                    for (tree.extra(specifiers)) |spec_node| {
-                        if (spec_node == record.node) break :blk true;
-                    }
-                    break :blk false;
-                };
-                if (!contains) continue;
-                decl_stmt = stmt;
-                attrs = importAttributes(tree, stmt);
-                break;
+            decl_stmt = specifier_stmt.get(record.node) orelse
+                if (tree.data(record.node) == .export_all_declaration or
+                    tree.data(record.node) == .export_named_declaration)
+                    record.node
+                else
+                    null;
+            if (decl_stmt) |stmt| attrs = importAttributes(tree, stmt);
+            resolved = planResolve(bundle, env, file, source, specifier, tree.span(record.node), attrs);
+        }
+        try exports.append(alloc(), .{
+            .ref = ref,
+            .decl_stmt = decl_stmt,
+            .attrs = attrs,
+            .record_node = record.node,
+            .resolved = resolved,
+            .target_key = planTargetKey(tree, bundle, env, attrs, resolved),
+        });
+    }
+
+    const plan = try alloc().create(LinkPlan);
+    plan.* = .{
+        .statics = statics.items,
+        .dynamics = dynamics.items,
+        .exports = exports.items,
+    };
+    return plan;
+}
+
+/// Rewrite a specifier literal to the target graph key,
+/// using the worker-pre-interned key when present.
+fn setSpecifierLiteral(
+    tree: *ast.Tree,
+    node: NodeIndex,
+    target: usize,
+    preinterned: ?ast.String,
+) BuildError!void {
+    if (preinterned) |key| {
+        tree.setData(node, .{ .string_literal = .{ .value = key } });
+        return;
+    }
+    try setStringLiteral(tree, node, nodes.items[target].key);
+}
+
+fn linkModule(
+    index: usize,
+    bundle: usize,
+    env: ?[]const u8,
+    file: []const u8,
+    chain: []const usize,
+) BuildError!void {
+    const tree = modulePtr(index).?.tree.?;
+    const source = modulePtr(index).?.source;
+    // Plan from prepareModule (worker) when present; compute
+    // here only after tree rewrites invalidated it.
+    const plan = modulePtr(index).?.link_plan orelse blk: {
+        const semantic = modulePtr(index).?.semantic orelse inner: {
+            const analyzed = analyzeSemantic(tree) catch |err| return oom(err);
+            modulePtr(index).?.semantic = analyzed;
+            break :inner analyzed;
+        };
+        const records = modulePtr(index).?.records orelse inner: {
+            const collected = parser.semantic.module_record.collect(tree, &semantic) catch |err| return oom(err);
+            modulePtr(index).?.records = collected;
+            break :inner collected;
+        };
+        const computed = try computeLinkPlan(bundle, env, file, source, tree, semantic, records);
+        modulePtr(index).?.link_plan = computed;
+        break :blk computed;
+    };
+    // Enqueue static targets for background discovery, unless
+    // discovery already scanned this module (the common case:
+    // rescanning + re-resolving every specifier on the main
+    // thread was pure serial duplication).
+    if (!modulePtr(index).?.discovery_scanned) {
+        scanAndEnqueueImports(bundle, env, file, tree, source, plan);
+        modulePtr(index).?.discovery_scanned = true;
+    }
+
+    var refs: std.ArrayList(ImportRef) = .empty;
+    try refs.ensureTotalCapacity(
+        alloc(),
+        plan.statics.len + plan.dynamics.len + plan.exports.len,
+    );
+    var strip: std.ArrayList(NodeIndex) = .empty;
+
+    // Static import groups, in body order.
+    for (plan.statics) |entry| {
+        if (entry.all_type_only) {
+            try strip.append(alloc(), entry.stmt);
+            continue;
+        }
+        // A resolved plan entry already passed type-attr
+        // validation and the manifest gate in planResolve
+        // (on the worker); only unresolved entries (plugin
+        // hooks / speculative failure) re-check here, in
+        // sequential error order.
+        if (entry.resolved == null) try validateTypeAttr(entry.attrs, file, source);
+        const effective_env = entry.attrs.env orelse env;
+        diag_context = .{ .file = file, .source = source, .span = entry.source_span };
+        if (entry.resolved == null) try manifestGate(entry.spec, bundle, effective_env);
+        const target = if (entry.resolved) |resolved|
+            try loadResolvedTarget(bundle, effective_env, resolved, chain, entry.attrs)
+        else
+            try resolveAndLoad(bundle, effective_env, entry.spec, file, chain, entry.attrs);
+        diag_context = null;
+        // Side-effect client-entry erasure (non-client bundle).
+        if (entry.bindings.len == 0 and
+            !std.mem.eql(u8, config.bundles[bundle].name, config.client_bundle) and
+            nodes.items[target].kind == .client_entry)
+        {
+            const assoc = try client_entry_imports.getOrPut(index);
+            if (!assoc.found_existing) assoc.value_ptr.* = .empty;
+            var exists = false;
+            for (assoc.value_ptr.items) |existing| {
+                if (existing == target) exists = true;
             }
-            try validateTypeAttr(attrs, file, modulePtr(index).?.source);
-            diag_context = .{ .file = file, .source = modulePtr(index).?.source, .span = tree.span(record.node) };
-            const target = try resolveAndLoad(
-                bundle,
-                attrs.env orelse env,
-                specifier,
-                file,
-                chain,
-                attrs,
-            );
+            if (!exists) try assoc.value_ptr.append(alloc(), target);
+            try strip.append(alloc(), entry.stmt);
+            continue;
+        }
+        if (nodes.items[target].kind != .external) {
+            const decl = tree.data(entry.stmt).import_declaration;
+            try setSpecifierLiteral(tree, decl.source, target, entry.target_key);
+        }
+        try refs.append(alloc(), .{
+            .target = target,
+            .kind = .static,
+            .specifier = entry.spec,
+            .bindings = entry.bindings,
+            .phase = entry.phase,
+        });
+    }
+
+    // Dynamic import / require records.
+    for (plan.dynamics) |entry| {
+        if (!entry.attrs_valid) {
+            // Recompute to surface the planning-time error here,
+            // in sequential order.
+            const expr = tree.data(entry.node).import_expression;
+            _ = try dynamicImportAttrs(tree, expr, file, source);
+        }
+        if (entry.resolved == null) try validateTypeAttr(entry.attrs, file, source);
+        diag_context = .{ .file = file, .source = source, .span = tree.span(entry.node) };
+        // Resolved entries passed the gate in planResolve;
+        // unresolved (plugin hooks / speculative failure)
+        // must gate here, as static entries do.
+        if (entry.resolved == null)
+            try manifestGate(entry.spec, bundle, entry.attrs.env orelse env);
+        const target = if (entry.resolved) |resolved|
+            try loadResolvedTarget(bundle, entry.attrs.env orelse env, resolved, chain, entry.attrs)
+        else
+            try resolveAndLoad(bundle, entry.attrs.env orelse env, entry.spec, file, chain, entry.attrs);
+        diag_context = null;
+        // Record the specifier literal for emission rewriting, and
+        // rewrite it to the graph key unless external.
+        switch (tree.data(entry.node)) {
+            .import_expression => |expr| {
+                if (tree.data(expr.source) == .string_literal) {
+                    try modulePtr(index).?.specifier_nodes.put(expr.source, target);
+                    if (nodes.items[target].kind != .external) {
+                        try setSpecifierLiteral(tree, expr.source, target, entry.target_key);
+                        try stripDynamicImportAttrs(tree, entry.node);
+                    }
+                }
+            },
+            .call_expression => |call| {
+                const args = tree.extra(call.arguments);
+                if (args.len == 1 and tree.data(args[0]) == .string_literal) {
+                    try modulePtr(index).?.specifier_nodes.put(args[0], target);
+                    if (nodes.items[target].kind != .external) {
+                        try setSpecifierLiteral(tree, args[0], target, entry.target_key);
+                    }
+                }
+            },
+            else => {},
+        }
+        try refs.append(alloc(), .{
+            .target = target,
+            .kind = entry.kind,
+            .specifier = entry.spec,
+            .phase = entry.phase,
+        });
+    }
+
+    // Exports + re-export edges.
+    var exports: std.ArrayList(ExportRef) = .empty;
+    try exports.ensureTotalCapacity(alloc(), plan.exports.len);
+    for (plan.exports) |entry| {
+        var ref = entry.ref;
+        if (!ref.type_only and ref.specifier != null) {
+            const specifier = ref.specifier.?;
+            if (entry.resolved == null) try validateTypeAttr(entry.attrs, file, source);
+            diag_context = .{ .file = file, .source = source, .span = tree.span(entry.record_node) };
+            if (entry.resolved == null)
+                try manifestGate(specifier, bundle, entry.attrs.env orelse env);
+            const target = if (entry.resolved) |resolved|
+                try loadResolvedTarget(bundle, entry.attrs.env orelse env, resolved, chain, entry.attrs)
+            else
+                try resolveAndLoad(bundle, entry.attrs.env orelse env, specifier, file, chain, entry.attrs);
             diag_context = null;
             ref.from = target;
             try refs.append(alloc(), .{
@@ -3953,15 +4621,15 @@ fn linkModule(
             });
             // Rewrite declaration source unless external.
             if (nodes.items[target].kind != .external) {
-                if (decl_stmt) |stmt| {
+                if (entry.decl_stmt) |stmt| {
                     switch (tree.data(stmt)) {
                         .export_named_declaration => |decl| {
                             if (decl.source != .null) {
-                                try setStringLiteral(tree, decl.source, nodes.items[target].key);
+                                try setSpecifierLiteral(tree, decl.source, target, entry.target_key);
                             }
                         },
                         .export_all_declaration => |decl| {
-                            try setStringLiteral(tree, decl.source, nodes.items[target].key);
+                            try setSpecifierLiteral(tree, decl.source, target, entry.target_key);
                         },
                         else => {},
                     }
@@ -3971,12 +4639,33 @@ fn linkModule(
         try exports.append(alloc(), ref);
     }
 
-    if (strip.count() > 0) {
+    if (strip.items.len > 0) {
         var body: std.ArrayList(NodeIndex) = .empty;
+        try body.ensureTotalCapacity(alloc(), bodyOf(tree).len);
+        // Hash set past a handful: scanning the strip list
+        // per body statement is quadratic for modules with
+        // many type-only imports.
+        var strip_set: ?std.AutoHashMap(NodeIndex, void) = null;
+        if (strip.items.len > 8) {
+            var set = std.AutoHashMap(NodeIndex, void).init(alloc());
+            try set.ensureTotalCapacity(@intCast(@min(strip.items.len, 1 << 20)));
+            for (strip.items) |strip_stmt| set.putAssumeCapacity(strip_stmt, {});
+            strip_set = set;
+        }
         for (bodyOf(tree)) |stmt| {
-            if (!strip.contains(stmt)) try body.append(alloc(), stmt);
+            const stripped = if (strip_set) |*set|
+                set.contains(stmt)
+            else blk: {
+                var found = false;
+                for (strip.items) |strip_stmt| {
+                    if (strip_stmt == stmt) found = true;
+                }
+                break :blk found;
+            };
+            if (!stripped) try body.append(alloc(), stmt);
         }
         try setBody(tree, body.items);
+        modulePtr(index).?.analysis = null;
     }
     if (modulePtr(index)) |module| module.exports = exports.items;
     try setImports(index, refs.items);
@@ -4009,6 +4698,10 @@ const Analysis = struct {
     semantic: Semantic,
     root_scope: ScopeId,
     body: []const NodeIndex,
+    /// Body statements as a set (topLevelStatementOf lookups);
+    /// built once with the partial analysis instead of rebuilt
+    /// in fillAnalysisImports and eliminate per module.
+    body_set: std.AutoHashMap(NodeIndex, void),
     /// Top-level statement -> root bindings it references (non-type).
     stmt_refs: std.AutoHashMap(NodeIndex, std.ArrayList(SymbolId)),
     /// Root binding -> declaring top-level statements.
@@ -4025,9 +4718,13 @@ const Analysis = struct {
     dynamic_target: std.AutoHashMap(NodeIndex, usize),
     default_export_stmt: ?NodeIndex,
     side_effect_free: ?bool = null,
+    /// Root-scope symbols in declaration order (naming/rename).
+    root_symbols: []const SymbolId = &.{},
+    /// Names a chunk-wide rename must not take in this module.
+    forbidden_names: std.StringHashMap(void) = undefined,
+    imports_linked: bool = false,
 };
 
-var analyses: std.AutoHashMap(usize, *Analysis) = undefined;
 var pkg_side_effects_cache: std.StringHashMap(?PkgSideEffects) = undefined;
 
 const PkgSideEffects = struct {
@@ -4050,57 +4747,45 @@ fn topLevelStatementOf(
     }
 }
 
-fn getAnalysis(index: usize) BuildError!?*Analysis {
-    if (analyses.get(index)) |cached| return cached;
-    const analysis = (try computeAnalysis(index)) orelse return null;
-    try analyses.put(index, analysis);
-    return analysis;
+/// Analysis already computed for a module, if any. It may be
+/// the import-independent partial analysis from prepareModule
+/// (imports_linked == false); naming readers only use those
+/// fields, shake readers must go through getAnalysis.
+fn cachedAnalysis(index: usize) ?*Analysis {
+    if (modulePtr(index)) |module| {
+        if (module.analysis) |analysis| return analysis;
+    }
+    return null;
 }
 
-fn computeAnalysis(index: usize) BuildError!?*Analysis {
+/// Analysis with import-dependent maps filled. Shake
+/// precomputes every module before its parallel worklist
+/// (sequentially at threads=1), so concurrent callers only
+/// ever observe a linked analysis; the fill here covers
+/// sequential callers and modules precompute skipped.
+fn getAnalysis(index: usize) BuildError!?*Analysis {
     const module = modulePtr(index) orelse return null;
-    const tree = module.tree orelse return null;
-    const semantic = module.semantic orelse
-        analyzeSemantic(tree) catch |err| return oom(err);
+    if (module.tree == null) return null;
+    if (module.analysis) |analysis| {
+        if (!analysis.imports_linked) try fillAnalysisImports(index, analysis);
+        return analysis;
+    }
+    return computeAnalysis(index);
+}
+
+/// Import-dependent analysis maps, filled once linking has
+/// assigned module.imports (main thread / shake precompute).
+fn fillAnalysisImports(index: usize, analysis: *Analysis) BuildError!void {
+    const module = modulePtr(index).?;
+    const tree = module.tree.?;
+    const semantic = analysis.semantic;
     const records = module.records orelse
         parser.semantic.module_record.collect(tree, &semantic) catch |err| return oom(err);
-    const root_scope = semantic.scopeOf(tree.root);
-    const body = bodyOf(tree);
-    var body_set = std.AutoHashMap(NodeIndex, void).init(alloc());
-    for (body) |stmt| try body_set.put(stmt, {});
-
-    var binding_stmts_lists = std.AutoHashMap(SymbolId, std.ArrayList(NodeIndex)).init(alloc());
-    var stmt_refs_lists = std.AutoHashMap(NodeIndex, std.ArrayList(SymbolId)).init(alloc());
-    // Root bindings in first-declaration order (semantic.symbols
-    // order); bindings(scope) iteration is unordered.
-    for (semantic.symbols, 0..) |symbol, i| {
-        if (symbol.scope != root_scope) continue;
-        const id: SymbolId = @fromBackingInt(@intCast(i));
-        for (semantic.decls(id)) |decl| {
-            const stmt = topLevelStatementOf(tree, semantic, &body_set, decl) orelse continue;
-            const entry = try binding_stmts_lists.getOrPut(id);
-            if (!entry.found_existing) entry.value_ptr.* = .empty;
-            var exists = false;
-            for (entry.value_ptr.items) |existing| {
-                if (existing == stmt) exists = true;
-            }
-            if (!exists) try entry.value_ptr.append(alloc(), stmt);
-        }
-        for (semantic.uses(id)) |use_id| {
-            const reference = semantic.reference(use_id);
-            if (reference.flags.type_position) continue;
-            const stmt = topLevelStatementOf(tree, semantic, &body_set, reference.node) orelse continue;
-            const entry = try stmt_refs_lists.getOrPut(stmt);
-            if (!entry.found_existing) entry.value_ptr.* = .empty;
-            var exists = false;
-            for (entry.value_ptr.items) |existing| {
-                if (existing == id) exists = true;
-            }
-            if (!exists) try entry.value_ptr.append(alloc(), id);
-        }
-    }
-
+    const body = analysis.body;
+    const root_scope = analysis.root_scope;
+    const body_set = &analysis.body_set;
     var import_binding = std.AutoHashMap(SymbolId, usize).init(alloc());
+    try import_binding.ensureTotalCapacity(@intCast(@min(module.imports.len * 2, 1 << 20)));
     for (module.imports, 0..) |ref, ref_index| {
         for (ref.bindings) |binding| {
             if (semantic.binding(root_scope, binding.local)) |symbol| {
@@ -4112,8 +4797,11 @@ fn computeAnalysis(index: usize) BuildError!?*Analysis {
     // Match import declarations to static refs: source (original
     // specifier or graph key) plus distinct local names.
     var import_decl = std.AutoHashMap(usize, NodeIndex).init(alloc());
+    try import_decl.ensureTotalCapacity(@intCast(@min(module.imports.len, 1 << 20)));
     var decl_import = std.AutoHashMap(NodeIndex, usize).init(alloc());
+    try decl_import.ensureTotalCapacity(@intCast(@min(module.imports.len, 1 << 20)));
     var used_refs = std.AutoHashMap(usize, void).init(alloc());
+    try used_refs.ensureTotalCapacity(@intCast(@min(module.imports.len, 1 << 20)));
     for (body) |stmt| {
         const decl = switch (tree.data(stmt)) {
             .import_declaration => |d| d,
@@ -4121,6 +4809,7 @@ fn computeAnalysis(index: usize) BuildError!?*Analysis {
         };
         const source = nodeName(tree, decl.source);
         var locals: std.ArrayList([]const u8) = .empty;
+        try locals.ensureTotalCapacity(alloc(), tree.extra(decl.specifiers).len);
         for (tree.extra(decl.specifiers)) |spec_node| {
             const local_node = switch (tree.data(spec_node)) {
                 inline .import_specifier, .import_default_specifier, .import_namespace_specifier => |spec| spec.local,
@@ -4156,8 +4845,11 @@ fn computeAnalysis(index: usize) BuildError!?*Analysis {
 
     // Dynamic imports zip with dynamic refs by specifier, in order.
     var stmt_dynamics_lists = std.AutoHashMap(NodeIndex, std.ArrayList(NodeIndex)).init(alloc());
+    try stmt_dynamics_lists.ensureTotalCapacity(@intCast(@min(records.imports.len, 1 << 20)));
     var dynamic_target = std.AutoHashMap(NodeIndex, usize).init(alloc());
+    try dynamic_target.ensureTotalCapacity(@intCast(@min(records.imports.len, 1 << 20)));
     var dynamic_used = std.StringHashMap(usize).init(alloc());
+    try dynamic_used.ensureTotalCapacity(@intCast(@min(records.imports.len, 1 << 20)));
     for (records.imports) |record| {
         if (record.kind != .dynamic) continue;
         const specifier = tree.string(record.specifier);
@@ -4178,13 +4870,95 @@ fn computeAnalysis(index: usize) BuildError!?*Analysis {
             seen += 1;
         }
         const resolved_target = target orelse continue;
-        const stmt = topLevelStatementOf(tree, semantic, &body_set, record.node) orelse continue;
+        const stmt = topLevelStatementOf(tree, semantic, body_set, record.node) orelse continue;
         try dynamic_target.put(record.node, resolved_target);
         const entry = try stmt_dynamics_lists.getOrPut(stmt);
         if (!entry.found_existing) entry.value_ptr.* = .empty;
         try entry.value_ptr.append(alloc(), record.node);
     }
 
+    analysis.import_binding = import_binding;
+    analysis.import_decl = import_decl;
+    analysis.decl_import = decl_import;
+    analysis.stmt_dynamics = stmt_dynamics_lists;
+    analysis.dynamic_target = dynamic_target;
+    analysis.imports_linked = true;
+}
+
+fn computeAnalysis(index: usize) BuildError!?*Analysis {
+    const module = modulePtr(index) orelse return null;
+    const tree = module.tree orelse return null;
+    if (module.analysis) |partial| {
+        if (!partial.imports_linked) try fillAnalysisImports(index, partial);
+        return partial;
+    }
+    const semantic = module.semantic orelse
+        analyzeSemantic(tree) catch |err| return oom(err);
+    const analysis = try computePartialAnalysis(tree, semantic);
+    modulePtr(index).?.analysis = analysis;
+    try fillAnalysisImports(index, analysis);
+    return analysis;
+}
+
+/// Import-independent shake analysis: safe in prepareModule
+/// on discovery workers, before linking assigns import refs.
+fn computePartialAnalysis(tree: *ast.Tree, semantic: Semantic) BuildError!*Analysis {
+    const root_scope = semantic.scopeOf(tree.root);
+    const body = bodyOf(tree);
+    // Presize every map: geometric growth through the bump
+    // arena was several alloc calls per map, ~10 maps/module.
+    var body_set = std.AutoHashMap(NodeIndex, void).init(alloc());
+    try body_set.ensureTotalCapacity(@intCast(@min(body.len, 1 << 20)));
+    for (body) |stmt| body_set.putAssumeCapacity(stmt, {});
+
+    var binding_stmts_lists = std.AutoHashMap(SymbolId, std.ArrayList(NodeIndex)).init(alloc());
+    try binding_stmts_lists.ensureTotalCapacity(@intCast(@min(semantic.symbols.len, 1 << 20)));
+    var stmt_refs_lists = std.AutoHashMap(NodeIndex, std.ArrayList(SymbolId)).init(alloc());
+    try stmt_refs_lists.ensureTotalCapacity(@intCast(@min(body.len, 1 << 20)));
+    // Root bindings in first-declaration order (semantic.symbols
+    // order); bindings(scope) iteration is unordered.
+    for (semantic.symbols, 0..) |symbol, i| {
+        if (symbol.scope != root_scope) continue;
+        const id: SymbolId = @fromBackingInt(@intCast(i));
+        for (semantic.decls(id)) |decl| {
+            const stmt = topLevelStatementOf(tree, semantic, &body_set, decl) orelse continue;
+            const entry = try binding_stmts_lists.getOrPut(id);
+            if (!entry.found_existing) entry.value_ptr.* = .empty;
+            var exists = false;
+            for (entry.value_ptr.items) |existing| {
+                if (existing == stmt) exists = true;
+            }
+            if (!exists) try entry.value_ptr.append(alloc(), stmt);
+        }
+        for (semantic.uses(id)) |use_id| {
+            const reference = semantic.reference(use_id);
+            if (reference.flags.type_position) continue;
+            const stmt = topLevelStatementOf(tree, semantic, &body_set, reference.node) orelse continue;
+            const entry = try stmt_refs_lists.getOrPut(stmt);
+            if (!entry.found_existing) entry.value_ptr.* = .empty;
+            var exists = false;
+            for (entry.value_ptr.items) |existing| {
+                if (existing == id) exists = true;
+            }
+            if (!exists) try entry.value_ptr.append(alloc(), id);
+        }
+    }
+
+    var root_symbols: std.ArrayList(SymbolId) = .empty;
+    for (semantic.symbols, 0..) |symbol, i| {
+        if (symbol.scope == root_scope)
+            try root_symbols.append(alloc(), @fromBackingInt(@intCast(i)));
+    }
+    var forbidden_names = std.StringHashMap(void).init(alloc());
+    for (semantic.symbols) |symbol| {
+        if (symbol.scope == root_scope) continue;
+        try forbidden_names.put(tree.string(symbol.name), {});
+    }
+    for (semantic.references) |reference| {
+        if (reference.symbol == .none and !reference.flags.type_position) {
+            try forbidden_names.put(tree.string(reference.name), {});
+        }
+    }
     var default_export_stmt: ?NodeIndex = null;
     for (body) |stmt| {
         if (tree.data(stmt) == .export_default_declaration) {
@@ -4201,14 +4975,17 @@ fn computeAnalysis(index: usize) BuildError!?*Analysis {
         .semantic = semantic,
         .root_scope = root_scope,
         .body = body,
+        .body_set = body_set,
         .stmt_refs = stmt_refs_lists,
         .binding_stmts = binding_stmts_lists,
-        .import_binding = import_binding,
-        .import_decl = import_decl,
-        .decl_import = decl_import,
-        .stmt_dynamics = stmt_dynamics_lists,
-        .dynamic_target = dynamic_target,
+        .import_binding = std.AutoHashMap(SymbolId, usize).init(alloc()),
+        .import_decl = std.AutoHashMap(usize, NodeIndex).init(alloc()),
+        .decl_import = std.AutoHashMap(NodeIndex, usize).init(alloc()),
+        .stmt_dynamics = std.AutoHashMap(NodeIndex, std.ArrayList(NodeIndex)).init(alloc()),
+        .dynamic_target = std.AutoHashMap(NodeIndex, usize).init(alloc()),
         .default_export_stmt = default_export_stmt,
+        .root_symbols = root_symbols.items,
+        .forbidden_names = forbidden_names,
     };
     return analysis;
 }
@@ -4722,16 +5499,265 @@ fn dynamicImportExports(
     }
 }
 
+// --- Lock-free concurrent sets -------------------------------------
+// Open-addressing sets with CAS slot publication and an
+// overflow chain instead of growth/rehash (which would need
+// coordination): presized generously, overflow tables double
+// when a table fills. Used for shake liveness sets and chunk
+// name claiming, replacing per-module / global mutexes.
+
+const ConcurrentStringSet = struct {
+    const SetEntry = struct {
+        key: []const u8,
+        /// Stored hash: probes compare it before touching
+        /// the key bytes (overflow/full-table scans were
+        /// string-compare storms at 20k discovery keys).
+        hash: u64,
+        removed: std.atomic.Value(bool) = .init(false),
+    };
+    slots: []std.atomic.Value(?*SetEntry),
+    count_: std.atomic.Value(usize) = .init(0),
+    overflow: std.atomic.Value(?*ConcurrentStringSet) = .init(null),
+
+    fn init(capacity_hint: usize) BuildError!*ConcurrentStringSet {
+        var cap: usize = 16;
+        while (cap < capacity_hint * 2) cap *= 2;
+        const self = try alloc().create(ConcurrentStringSet);
+        const slots = try alloc().alloc(std.atomic.Value(?*SetEntry), cap);
+        for (slots) |*slot| slot.* = .init(null);
+        self.* = .{ .slots = slots };
+        return self;
+    }
+    fn contains(self: *ConcurrentStringSet, key: []const u8) bool {
+        const hash = std.hash.Wyhash.hash(0, key);
+        const mask = self.slots.len - 1;
+        var i = @as(usize, @intCast(hash)) & mask;
+        for (0..self.slots.len) |_| {
+            const entry = self.slots[i].load(.acquire) orelse break;
+            if (entry.hash == hash and std.mem.eql(u8, entry.key, key) and
+                !entry.removed.load(.acquire)) return true;
+            i = (i + 1) & mask;
+        }
+        if (self.overflow.load(.acquire)) |next| return next.contains(key);
+        return false;
+    }
+    /// Returns true when the key was already present.
+    fn insert(self: *ConcurrentStringSet, key: []const u8) BuildError!bool {
+        // Single probe pass (no contains pre-check): the
+        // probe sequence is hash-determined, so an existing
+        // entry is met before any empty slot past it, and
+        // overflow exists only once this table is full.
+        const hash = std.hash.Wyhash.hash(0, key);
+        const mask = self.slots.len - 1;
+        var i = @as(usize, @intCast(hash)) & mask;
+        // Probe budget counts slots examined, not CAS
+        // retries: a lost race retries the same slot for
+        // free, or contention could spend the whole budget
+        // and report a present key absent (duplicate insert).
+        var probed: usize = 0;
+        while (probed < self.slots.len) {
+            const slot = &self.slots[i];
+            if (slot.load(.acquire)) |entry| {
+                if (entry.hash == hash and std.mem.eql(u8, entry.key, key)) {
+                    if (!entry.removed.load(.acquire)) return true;
+                    // Resurrect a tombstone.
+                    if (entry.removed.cmpxchgStrong(true, false, .acq_rel, .acquire) == null) {
+                        _ = self.count_.fetchAdd(1, .monotonic);
+                        return false;
+                    }
+                    return true;
+                }
+            } else {
+                const entry = try alloc().create(SetEntry);
+                entry.* = .{ .key = key, .hash = hash };
+                if (slot.cmpxchgStrong(null, entry, .acq_rel, .acquire) == null) {
+                    _ = self.count_.fetchAdd(1, .monotonic);
+                    return false;
+                }
+                continue;
+            }
+            i = (i + 1) & mask;
+            probed += 1;
+        }
+        // Table full: overflow chain (quadruple capacity,
+        // so a second overflow scan is unlikely).
+        const next = self.overflow.load(.acquire) orelse blk: {
+            const created = try ConcurrentStringSet.init(self.slots.len * 2);
+            if (self.overflow.cmpxchgStrong(null, created, .acq_rel, .acquire)) |winner| {
+                break :blk winner.?;
+            }
+            break :blk created;
+        };
+        return next.insert(key);
+    }
+    fn remove(self: *ConcurrentStringSet, key: []const u8) void {
+        const hash = std.hash.Wyhash.hash(0, key);
+        const mask = self.slots.len - 1;
+        var i = @as(usize, @intCast(hash)) & mask;
+        for (0..self.slots.len) |_| {
+            const entry = self.slots[i].load(.acquire) orelse break;
+            if (entry.hash == hash and std.mem.eql(u8, entry.key, key)) {
+                if (!entry.removed.swap(true, .acq_rel)) {
+                    _ = self.count_.fetchSub(1, .monotonic);
+                }
+                return;
+            }
+            i = (i + 1) & mask;
+        }
+        if (self.overflow.load(.acquire)) |next| next.remove(key);
+    }
+    fn count(self: *ConcurrentStringSet) usize {
+        var total = self.count_.load(.monotonic);
+        if (self.overflow.load(.acquire)) |next| total += next.count();
+        return total;
+    }
+};
+
+const ConcurrentNodeSet = struct {
+    slots: []std.atomic.Value(u32),
+    overflow: std.atomic.Value(?*ConcurrentNodeSet) = .init(null),
+    const empty: u32 = std.math.maxInt(u32);
+
+    fn init(capacity_hint: usize) BuildError!*ConcurrentNodeSet {
+        var cap: usize = 16;
+        while (cap < capacity_hint * 2) cap *= 2;
+        const self = try alloc().create(ConcurrentNodeSet);
+        const slots = try alloc().alloc(std.atomic.Value(u32), cap);
+        for (slots) |*slot| slot.* = .init(empty);
+        self.* = .{ .slots = slots };
+        return self;
+    }
+    fn contains(self: *ConcurrentNodeSet, node: NodeIndex) bool {
+        const value: u32 = @backingInt(node);
+        const mask = self.slots.len - 1;
+        var i = @as(usize, @intCast(std.hash.Wyhash.hash(0, std.mem.asBytes(&value)))) & mask;
+        for (0..self.slots.len) |_| {
+            const slot_value = self.slots[i].load(.acquire);
+            if (slot_value == empty) break;
+            if (slot_value == value) return true;
+            i = (i + 1) & mask;
+        }
+        if (self.overflow.load(.acquire)) |next| return next.contains(node);
+        return false;
+    }
+    fn insert(self: *ConcurrentNodeSet, node: NodeIndex) BuildError!bool {
+        const value: u32 = @backingInt(node);
+        const mask = self.slots.len - 1;
+        var i = @as(usize, @intCast(std.hash.Wyhash.hash(0, std.mem.asBytes(&value)))) & mask;
+        var probed: usize = 0; // slots examined; CAS retries are free
+        while (probed < self.slots.len) {
+            const slot = &self.slots[i];
+            const slot_value = slot.load(.acquire);
+            if (slot_value == value) return true;
+            if (slot_value == empty) {
+                if (slot.cmpxchgStrong(empty, value, .acq_rel, .acquire) == null) {
+                    return false;
+                }
+                continue;
+            }
+            i = (i + 1) & mask;
+            probed += 1;
+        }
+        const next = self.overflow.load(.acquire) orelse blk: {
+            const created = try ConcurrentNodeSet.init(self.slots.len * 2);
+            if (self.overflow.cmpxchgStrong(null, created, .acq_rel, .acquire)) |winner| {
+                break :blk winner.?;
+            }
+            break :blk created;
+        };
+        return next.insert(node);
+    }
+};
+
+/// Lock-free desired-name -> next suffix hint map for claim().
+const ConcurrentSuffixMap = struct {
+    const SuffixEntry = struct {
+        key: []const u8,
+        hash: u64,
+        value: std.atomic.Value(usize) = .init(1),
+    };
+    slots: []std.atomic.Value(?*SuffixEntry),
+    overflow: std.atomic.Value(?*ConcurrentSuffixMap) = .init(null),
+
+    fn init(capacity_hint: usize) BuildError!*ConcurrentSuffixMap {
+        var cap: usize = 16;
+        while (cap < capacity_hint * 2) cap *= 2;
+        const self = try alloc().create(ConcurrentSuffixMap);
+        const slots = try alloc().alloc(std.atomic.Value(?*SuffixEntry), cap);
+        for (slots) |*slot| slot.* = .init(null);
+        self.* = .{ .slots = slots };
+        return self;
+    }
+    fn getOrPut(self: *ConcurrentSuffixMap, key: []const u8) BuildError!*std.atomic.Value(usize) {
+        const hash = std.hash.Wyhash.hash(0, key);
+        const mask = self.slots.len - 1;
+        var i = @as(usize, @intCast(hash)) & mask;
+        var probed: usize = 0; // slots examined; CAS retries are free
+        while (probed < self.slots.len) {
+            const slot = &self.slots[i];
+            if (slot.load(.acquire)) |entry| {
+                if (entry.hash == hash and std.mem.eql(u8, entry.key, key)) return &entry.value;
+            } else {
+                const entry = try alloc().create(SuffixEntry);
+                entry.* = .{ .key = key, .hash = hash };
+                if (slot.cmpxchgStrong(null, entry, .acq_rel, .acquire) == null) {
+                    return &entry.value;
+                }
+                continue;
+            }
+            i = (i + 1) & mask;
+            probed += 1;
+        }
+        const next = self.overflow.load(.acquire) orelse blk: {
+            const created = try ConcurrentSuffixMap.init(self.slots.len * 2);
+            if (self.overflow.cmpxchgStrong(null, created, .acq_rel, .acquire)) |winner| {
+                break :blk winner.?;
+            }
+            break :blk created;
+        };
+        return next.getOrPut(key);
+    }
+};
+
 // --- Liveness ---------------------------------------------------------
 
+/// Per-thread spill stack for shake work that did not fit
+/// the MPMC ring (see Shake.pushWork). Owned by generation:
+/// leftovers from a stopped shake are dropped, never run
+/// against a later build's state. Backed by page_allocator:
+/// the list itself outlives builds, bump memory does not.
+threadlocal var shake_overflow: std.ArrayList(Shake.Work) = .empty;
+threadlocal var shake_overflow_owner: u64 = 0;
+var shake_generation: std.atomic.Value(u64) = .init(0);
+
 const Shake = struct {
-    live_modules: std.AutoHashMap(usize, void),
-    live_exports: std.AutoHashMap(usize, std.StringHashMap(void)),
-    live_all_exports: std.AutoHashMap(usize, void),
-    live_stmts: std.AutoHashMap(usize, std.AutoHashMap(NodeIndex, void)),
-    keep_modules: std.AutoHashMap(usize, void),
-    work: std.ArrayList(Work),
-    wi: usize = 0,
+    // Concurrent liveness state, fully lock-free: atomic flags
+    // per node, lock-free per-module export/stmt sets, and an
+    // MPMC ring work queue. Each (module, export, stmt) flips
+    // dead -> live at most once, so workers only ever add
+    // work; final live set is the least fixed point regardless
+    // of scheduling (deterministic output).
+    live_modules: []std.atomic.Value(bool),
+    live_exports: []std.atomic.Value(?*ConcurrentStringSet),
+    live_all_exports: []std.atomic.Value(bool),
+    live_stmts: []std.atomic.Value(?*ConcurrentNodeSet),
+    keep_modules: []std.atomic.Value(bool),
+    // Vyukov MPMC ring: slot sequence numbers publish items.
+    work_slots: []WorkSlot = &.{},
+    work_head: std.atomic.Value(usize) = .init(0),
+    work_tail: std.atomic.Value(usize) = .init(0),
+    /// Items pushed but not yet finished; zero means done.
+    /// Push increments before enqueue, finish decrements
+    /// after processing (which may push more), so zero is
+    /// only reached at the fixed point.
+    pending: std.atomic.Value(usize) = .init(0),
+    stopped: std.atomic.Value(bool) = .init(false),
+    /// Distinguishes this shake from a previous build's at
+    /// the same stack address (overflow owner check below).
+    generation: u64 = 0,
+    error_claimed: std.atomic.Value(bool) = .init(false),
+    first_error: ?BuildError = null,
+    first_message: []const u8 = "",
 
     const Work = union(enum) {
         module: usize,
@@ -4739,91 +5765,223 @@ const Shake = struct {
         all_exports: usize,
         stmt: struct { index: usize, stmt: NodeIndex },
     };
+    const WorkSlot = struct {
+        seq: std.atomic.Value(usize) = .init(0),
+        item: Work = .{ .module = 0 },
+    };
+
+    fn initWork(self: *Shake, node_count: usize) BuildError!void {
+        var cap: usize = 1024;
+        while (cap < node_count * 4) cap *= 2;
+        self.work_slots = try alloc().alloc(WorkSlot, cap);
+        for (self.work_slots, 0..) |*slot, i| {
+            slot.* = .{ .seq = .init(i) };
+        }
+    }
+
+    /// Non-blocking Vyukov enqueue; false when the ring is
+    /// full (the slot's previous cycle is unconsumed).
+    fn tryPushWork(self: *Shake, item: Work) bool {
+        const mask = self.work_slots.len - 1;
+        var pos = self.work_tail.load(.acquire);
+        while (true) {
+            const slot = &self.work_slots[pos & mask];
+            const seq = slot.seq.load(.acquire);
+            if (seq == pos) {
+                if (self.work_tail.cmpxchgWeak(pos, pos + 1, .acq_rel, .acquire)) |actual| {
+                    pos = actual;
+                    continue;
+                }
+                slot.item = item;
+                slot.seq.store(pos + 1, .release);
+                return true;
+            }
+            if (seq < pos) return false; // full
+            // Another producer claimed ahead of our snapshot.
+            pos = self.work_tail.load(.acquire);
+        }
+    }
+
+    fn pushWork(self: *Shake, item: Work) BuildError!void {
+        _ = self.pending.fetchAdd(1, .acq_rel);
+        if (self.tryPushWork(item)) return;
+        // Ring full: spill to this thread's local overflow
+        // stack instead of waiting for a slot. Waiting here
+        // deadlocks when every worker is a producer blocked
+        // on a full ring and nobody is left consuming (and
+        // on the error path, stopped consumers never drain).
+        // runWork drains its own overflow before popping, so
+        // pending still reaches zero exactly at the fixed
+        // point. Overflow from a stopped shake is abandoned
+        // (owner generation check in runWork).
+        if (shake_overflow_owner != self.generation) {
+            shake_overflow.clearRetainingCapacity();
+            shake_overflow_owner = self.generation;
+        }
+        shake_overflow.append(std.heap.page_allocator, item) catch |err| {
+            _ = self.pending.fetchSub(1, .acq_rel);
+            return oom(err);
+        };
+    }
+
+    fn popWork(self: *Shake) ?Work {
+        const mask = self.work_slots.len - 1;
+        while (true) {
+            const pos = self.work_head.load(.acquire);
+            const slot = &self.work_slots[pos & mask];
+            const seq = slot.seq.load(.acquire);
+            if (seq == pos + 1) {
+                if (self.work_head.cmpxchgWeak(pos, pos + 1, .acq_rel, .acquire) == null) {
+                    const item = slot.item;
+                    slot.seq.store(pos + self.work_slots.len, .release);
+                    return item;
+                }
+                continue;
+            }
+            if (seq < pos + 1) return null;
+            // Another consumer is ahead; retry.
+            std.atomic.spinLoopHint();
+        }
+    }
 
     fn markModule(self: *Shake, index: usize) BuildError!void {
         const target = followReference(index);
-        if (self.live_modules.contains(target)) return;
-        try self.live_modules.put(target, {});
-        try self.work.append(alloc(), .{ .module = target });
+        if (self.live_modules[target].swap(true, .acq_rel)) return;
+        try self.pushWork(.{ .module = target });
+    }
+
+    fn exportSet(self: *Shake, target: usize) BuildError!*ConcurrentStringSet {
+        if (self.live_exports[target].load(.acquire)) |set| return set;
+        const hint = if (modulePtr(target)) |module| module.exports.len else 0;
+        const created = try ConcurrentStringSet.init(hint + 4);
+        if (self.live_exports[target].cmpxchgStrong(null, created, .acq_rel, .acquire)) |winner| {
+            return winner.?;
+        }
+        return created;
     }
 
     fn markExport(self: *Shake, index: usize, name: []const u8) BuildError!void {
         const target = followReference(index);
         try self.markModule(target);
-        const entry = try self.live_exports.getOrPut(target);
-        if (!entry.found_existing) entry.value_ptr.* = std.StringHashMap(void).init(alloc());
-        if (entry.value_ptr.contains(name)) return;
-        try entry.value_ptr.put(name, {});
-        try self.work.append(alloc(), .{ .export_ = .{ .index = target, .name = name } });
+        const set = try self.exportSet(target);
+        if (try set.insert(name)) return;
+        try self.pushWork(.{ .export_ = .{ .index = target, .name = name } });
     }
 
     fn markAllExports(self: *Shake, index: usize) BuildError!void {
         const target = followReference(index);
         try self.markModule(target);
-        if (self.live_all_exports.contains(target)) return;
-        try self.live_all_exports.put(target, {});
-        try self.work.append(alloc(), .{ .all_exports = target });
+        if (self.live_all_exports[target].swap(true, .acq_rel)) return;
+        try self.pushWork(.{ .all_exports = target });
     }
 
     fn markStmt(self: *Shake, index: usize, stmt: NodeIndex) BuildError!void {
         const target = followReference(index);
-        const entry = try self.live_stmts.getOrPut(target);
-        if (!entry.found_existing) entry.value_ptr.* = std.AutoHashMap(NodeIndex, void).init(alloc());
-        if (entry.value_ptr.contains(stmt)) return;
-        try entry.value_ptr.put(stmt, {});
-        try self.work.append(alloc(), .{ .stmt = .{ .index = target, .stmt = stmt } });
+        const set = if (self.live_stmts[target].load(.acquire)) |existing|
+            existing
+        else blk: {
+            // Size from the module's body: live stmts are a
+            // subset of it, so the set never overflows.
+            const hint = if (modulePtr(target)) |module|
+                if (module.analysis) |analysis| analysis.body.len else 32
+            else
+                32;
+            const created = try ConcurrentNodeSet.init(hint);
+            if (self.live_stmts[target].cmpxchgStrong(null, created, .acq_rel, .acquire)) |winner| {
+                break :blk winner.?;
+            }
+            break :blk created;
+        };
+        if (try set.insert(stmt)) return;
+        try self.pushWork(.{ .stmt = .{ .index = target, .stmt = stmt } });
     }
 
     fn isLiveExport(self: *Shake, index: usize, name: ?[]const u8) bool {
         const export_name = name orelse return false;
-        if (self.live_all_exports.contains(index)) return true;
-        if (self.live_exports.get(index)) |names| return names.contains(export_name);
-        return false;
+        if (self.live_all_exports[index].load(.acquire)) return true;
+        const set = self.live_exports[index].load(.acquire) orelse return false;
+        return set.contains(export_name);
+    }
+
+    fn liveExportCount(self: *Shake, index: usize) usize {
+        const set = self.live_exports[index].load(.acquire) orelse return 0;
+        return set.count();
+    }
+
+    fn runWork(self: *Shake) void {
+        if (shake_overflow_owner != self.generation) {
+            shake_overflow.clearRetainingCapacity();
+            shake_overflow_owner = self.generation;
+        }
+        while (!self.stopped.load(.acquire)) {
+            const item = shake_overflow.pop() orelse self.popWork() orelse {
+                if (self.pending.load(.acquire) == 0) return;
+                std.Thread.yield() catch {};
+                continue;
+            };
+            const result = switch (item) {
+                .module => |index| processModule(self, index),
+                .export_ => |export_| processExport(self, export_.index, export_.name),
+                .all_exports => |index| processAllExports(self, index),
+                .stmt => |stmt| processStmt(self, stmt.index, stmt.stmt),
+            };
+            _ = self.pending.fetchSub(1, .acq_rel);
+            result catch |err| {
+                if (!self.error_claimed.swap(true, .acq_rel)) {
+                    self.first_error = err;
+                    self.first_message = last_error;
+                }
+                self.stopped.store(true, .release);
+                return;
+            };
+        }
     }
 };
 
 fn shake() BuildError!void {
-    // Precompute per-module analyses in parallel; the worklist
-    // itself stays sequential and deterministic.
-    if (workerCount() > 1) {
-        var indices: std.ArrayList(usize) = .empty;
-        for (nodes.items, 0..) |node, index| {
-            if (node.kind == .module and node.kind.module.tree != null) {
-                try indices.append(alloc(), index);
-            }
-        }
-        const slots = try alloc().alloc(?*Analysis, indices.items.len);
-        @memset(slots, null);
+    // Precompute per-module analyses before the worklist:
+    // parallel when workers exist, sequential at threads=1
+    // (parallelFor degenerates). Skipping this at threads=1
+    // left prepareModule's partial analyses unlinked, so
+    // shake read empty import maps. Results live on the
+    // module, so no serial collection brackets the stage.
+    {
         const Ctx = struct {
-            indices: []const usize,
-            slots: []?*Analysis,
-            fn run(ctx: @This(), i: usize) BuildError!void {
-                ctx.slots[i] = try computeAnalysis(ctx.indices[i]);
+            fn run(_: @This(), index: usize) BuildError!void {
+                const module = modulePtr(index) orelse return;
+                if (module.tree == null) return;
+                _ = try computeAnalysis(index);
             }
         };
-        try parallelFor(indices.items.len, Ctx{ .indices = indices.items, .slots = slots }, Ctx.run);
-        for (indices.items, slots) |index, slot| {
-            if (slot) |analysis| try analyses.put(index, analysis);
-        }
+        try parallelFor(nodes.items.len, Ctx{}, Ctx.run);
     }
+    const node_count = nodes.items.len;
     var state = Shake{
-        .live_modules = std.AutoHashMap(usize, void).init(alloc()),
-        .live_exports = std.AutoHashMap(usize, std.StringHashMap(void)).init(alloc()),
-        .live_all_exports = std.AutoHashMap(usize, void).init(alloc()),
-        .live_stmts = std.AutoHashMap(usize, std.AutoHashMap(NodeIndex, void)).init(alloc()),
-        .keep_modules = std.AutoHashMap(usize, void).init(alloc()),
-        .work = .empty,
+        .generation = shake_generation.fetchAdd(1, .monotonic) + 1,
+        .live_modules = try alloc().alloc(std.atomic.Value(bool), node_count),
+        .live_exports = try alloc().alloc(std.atomic.Value(?*ConcurrentStringSet), node_count),
+        .live_all_exports = try alloc().alloc(std.atomic.Value(bool), node_count),
+        .live_stmts = try alloc().alloc(std.atomic.Value(?*ConcurrentNodeSet), node_count),
+        .keep_modules = try alloc().alloc(std.atomic.Value(bool), node_count),
     };
+    for (0..node_count) |i| {
+        state.live_modules[i] = .init(false);
+        state.live_all_exports[i] = .init(false);
+        state.keep_modules[i] = .init(false);
+        state.live_exports[i] = .init(null);
+        state.live_stmts[i] = .init(null);
+    }
+    try state.initWork(node_count);
 
     // Seeds: bundle entries and server entries, all exports live.
     for (config.bundles) |*bundle| {
         for (bundle.entry_nodes.items) |entry| {
-            try state.keep_modules.put(followReference(entry), {});
+            state.keep_modules[followReference(entry)].store(true, .release);
             try state.markModule(entry);
             try state.markAllExports(entry);
         }
         for (bundle.server_entries.items) |entry| {
-            try state.keep_modules.put(followReference(entry), {});
+            state.keep_modules[followReference(entry)].store(true, .release);
             try state.markModule(entry);
             try state.markAllExports(entry);
         }
@@ -4837,19 +5995,28 @@ fn shake() BuildError!void {
             else => continue,
         };
         if (!module.split_point) continue;
-        try state.keep_modules.put(index, {});
+        state.keep_modules[index].store(true, .release);
         try state.markModule(index);
         try state.markAllExports(index);
     }
 
-    while (state.wi < state.work.items.len) {
-        const item = state.work.items[state.wi];
-        state.wi += 1;
-        switch (item) {
-            .module => |index| try processModule(&state, index),
-            .export_ => |export_| try processExport(&state, export_.index, export_.name),
-            .all_exports => |index| try processAllExports(&state, index),
-            .stmt => |stmt| try processStmt(&state, stmt.index, stmt.stmt),
+    {
+        const workers = workerCount();
+        if (workers <= 1) {
+            state.runWork();
+        } else {
+            const threads = try alloc().alloc(?std.Thread, workers - 1);
+            for (threads) |*slot| {
+                slot.* = std.Thread.spawn(.{}, Shake.runWork, .{&state}) catch null;
+            }
+            state.runWork();
+            for (threads) |thread| {
+                if (thread) |t| t.join();
+            }
+        }
+        if (state.first_error) |err| {
+            last_error = state.first_message;
+            return err;
         }
     }
 
@@ -4857,17 +6024,16 @@ fn shake() BuildError!void {
     // dropped modules in its own walk.
     for (nodes.items, 0..) |node, index| {
         if (node.kind != .module) continue;
-        if (state.keep_modules.contains(index)) continue;
-        if (!state.live_modules.contains(index)) {
+        if (state.keep_modules[index].load(.acquire)) continue;
+        if (!state.live_modules[index].load(.acquire)) {
             modulePtr(index).?.dropped = true;
             continue;
         }
         // Parse errors already failed the build with a location;
         // a module with remaining diagnostics is kept whole.
         if (modulePtr(index).?.tree.?.diagnostics.items.len > 0) continue;
-        const live = state.live_exports.get(index);
-        const no_live_exports = (live == null or live.?.count() == 0) and
-            !state.live_all_exports.contains(index);
+        const no_live_exports = state.liveExportCount(index) == 0 and
+            !state.live_all_exports[index].load(.acquire);
         if (no_live_exports and try isSideEffectFree(index)) {
             modulePtr(index).?.dropped = true;
         }
@@ -4875,10 +6041,11 @@ fn shake() BuildError!void {
 
     {
         var indices: std.ArrayList(usize) = .empty;
+        try indices.ensureTotalCapacity(alloc(), nodes.items.len);
         for (nodes.items, 0..) |node, index| {
             if (node.kind != .module) continue;
             if (modulePtr(index).?.dropped) continue;
-            if (!state.live_modules.contains(index) and !state.keep_modules.contains(index)) continue;
+            if (!state.live_modules[index].load(.acquire) and !state.keep_modules[index].load(.acquire)) continue;
             try indices.append(alloc(), index);
         }
         const deferred = try alloc().alloc([]const ImportRef, indices.items.len);
@@ -4895,9 +6062,37 @@ fn shake() BuildError!void {
             Ctx{ .state = &state, .indices = indices.items, .deferred = deferred },
             Ctx.run,
         );
-        // Dependents relink sequentially in node order.
+        // Batched dependents relink: per-module setImports scans
+        // and ordered-removes from each target's dependents list,
+        // quadratic for a target imported by most of the graph
+        // (react: 10k importers x 10k-long list). Filter changed
+        // sources out of every dependents list in parallel
+        // (disjoint per node, order preserved), then append the
+        // new edges in node order. Final order matches the old
+        // sequential unlink/relink: unchanged sources keep their
+        // relative order, changed sources follow in node order.
+        const changed = try alloc().alloc(bool, nodes.items.len);
+        @memset(changed, false);
+        for (indices.items) |index| changed[index] = true;
+        const FilterCtx = struct {
+            changed: []const bool,
+            fn run(ctx: @This(), node_index: usize) BuildError!void {
+                const node = &nodes.items[node_index];
+                inline for (.{ &node.dependents_static, &node.dependents_dynamic }) |list| {
+                    var write: usize = 0;
+                    for (list.items) |dependent| {
+                        if (ctx.changed[dependent]) continue;
+                        list.items[write] = dependent;
+                        write += 1;
+                    }
+                    list.shrinkRetainingCapacity(write);
+                }
+            }
+        };
+        try parallelFor(nodes.items.len, FilterCtx{ .changed = changed }, FilterCtx.run);
         for (indices.items, deferred) |index, imports| {
-            try setImports(index, imports);
+            modulePtr(index).?.imports = imports;
+            try linkDependents(index, imports);
         }
     }
 }
@@ -5039,7 +6234,7 @@ fn processStmt(state: *Shake, index: usize, stmt: NodeIndex) BuildError!void {
         const dynamics = dynamics_list.items;
         for (dynamics) |dyn| {
             const target = analysis.dynamic_target.get(dyn) orelse continue;
-            try state.keep_modules.put(followReference(target), {});
+            state.keep_modules[followReference(target)].store(true, .release);
             try state.markModule(target);
             if (try dynamicImportExports(tree, analysis.semantic, dyn)) |used| {
                 for (used) |name| try state.markExport(target, name);
@@ -5104,18 +6299,21 @@ fn eliminate(state: *Shake, index: usize, deferred_imports: ?*[]const ImportRef)
     const tree = module.tree.?;
     if (tree.diagnostics.items.len > 0) return;
     const analysis = (try getAnalysis(index)) orelse return;
-    const live_stmts = state.live_stmts.get(index);
-    var body_set = std.AutoHashMap(NodeIndex, void).init(alloc());
-    for (analysis.body) |body_stmt| try body_set.put(body_stmt, {});
+    const live_stmts = state.live_stmts[index].load(.acquire);
+    const body_set = &analysis.body_set;
     const isLiveStmt = struct {
-        fn check(live: ?std.AutoHashMap(NodeIndex, void), stmt: NodeIndex) bool {
-            return live != null and live.?.contains(stmt);
+        fn check(live: ?*ConcurrentNodeSet, stmt: NodeIndex) bool {
+            const set = live orelse return false;
+            return set.contains(stmt);
         }
     }.check;
 
     var new_body: std.ArrayList(NodeIndex) = .empty;
     var new_imports: std.ArrayList(ImportRef) = .empty;
     var new_exports: std.ArrayList(ExportRef) = .empty;
+    try new_body.ensureTotalCapacity(alloc(), analysis.body.len);
+    try new_imports.ensureTotalCapacity(alloc(), module.imports.len);
+    try new_exports.ensureTotalCapacity(alloc(), module.exports.len);
 
     for (analysis.body) |stmt| {
         switch (tree.data(stmt)) {
@@ -5165,7 +6363,7 @@ fn eliminate(state: *Shake, index: usize, deferred_imports: ?*[]const ImportRef)
                         const use_stmt = topLevelStatementOf(
                             tree,
                             analysis.semantic,
-                            &body_set,
+                            body_set,
                             reference.node,
                         ) orelse continue;
                         if (isLiveStmt(live_stmts, use_stmt)) used = true;
@@ -5264,13 +6462,11 @@ fn eliminate(state: *Shake, index: usize, deferred_imports: ?*[]const ImportRef)
                 if (matched) |ref| {
                     if (ref.from) |from| {
                         const target = followReference(from);
-                        if (state.live_all_exports.contains(target)) target_live = true;
-                        if (state.live_exports.get(target)) |names| {
-                            if (names.count() > 0) target_live = true;
-                        }
+                        if (state.live_all_exports[target].load(.acquire)) target_live = true;
+                        if (state.liveExportCount(target) > 0) target_live = true;
                     }
                 }
-                if (!state.live_all_exports.contains(index) and !target_live) continue;
+                if (!state.live_all_exports[index].load(.acquire) and !target_live) continue;
                 if (matched) |ref| try new_exports.append(alloc(), ref);
                 try new_body.append(alloc(), stmt);
             },
@@ -6003,14 +7199,42 @@ fn collectExportNamesOf(
 // ---------------------------------------------------------------------
 
 const BindingKey = struct { module: usize, symbol: SymbolId };
+/// Emit-time namespace-object property import claimed in
+/// assign (see assignChunkNames phase 4).
+const NamespaceKey = struct {
+    module: usize,
+    local: []const u8,
+    export_name: []const u8,
+};
+const NamespaceKeyContext = struct {
+    pub fn hash(_: NamespaceKeyContext, key: NamespaceKey) u64 {
+        var hasher = std.hash.Wyhash.init(0);
+        hasher.update(std.mem.asBytes(&key.module));
+        hasher.update(key.local);
+        hasher.update(&.{0});
+        hasher.update(key.export_name);
+        return hasher.final();
+    }
+    pub fn eql(_: NamespaceKeyContext, a: NamespaceKey, b: NamespaceKey) bool {
+        return a.module == b.module and
+            std.mem.eql(u8, a.local, b.local) and
+            std.mem.eql(u8, a.export_name, b.export_name);
+    }
+};
 
 const ChunkNames = struct {
     chunk_index: usize,
-    claimed: std.StringHashMap(void),
+    claimed: *ConcurrentStringSet,
     by_binding: std.AutoHashMap(BindingKey, []const u8),
     by_name: std.AutoHashMap(usize, std.StringHashMap([]const u8)),
     default_names: std.AutoHashMap(usize, []const u8),
     import_by_local: std.AutoHashMap(usize, std.StringHashMap(usize)),
+    namespace_names: std.HashMap(
+        NamespaceKey,
+        []const u8,
+        NamespaceKeyContext,
+        std.hash_map.default_max_load_percentage,
+    ),
     in_chunk: std.AutoHashMap(usize, void),
     /// Names a rename must not take in each module: nested binding
     /// names and unresolved reference names.
@@ -6022,59 +7246,106 @@ const ChunkNames = struct {
     /// exactly the name a scan from 1 would. Without it, claiming
     /// the same desired name in N modules (e.g. `Component` in
     /// 10k generated components) rescans $2..$N for each module.
-    next_suffix: std.StringHashMap(usize),
-    /// Guards claim() during parallel emission (namespace
-    /// synthesis claims names); claimed/next_suffix buckets are
-    /// in the thread-safe bump arena.
-    claim_mutex: spin.Mutex = .init,
+    next_suffix: *ConcurrentSuffixMap,
+    last_record_module: ?usize = null,
+    last_record_map: ?*std.StringHashMap([]const u8) = null,
+
+    const AvoidSets = []const ?*const std.StringHashMap(void);
 
     fn claim(
         self: *ChunkNames,
         desired: []const u8,
         avoid_modules: []const usize,
     ) BuildError![]const u8 {
-        self.claim_mutex.lock();
-        defer self.claim_mutex.unlock();
-        var n: usize = self.next_suffix.get(desired) orelse 1;
+        // Rare path (emit-time namespace synthesis); assign
+        // phases pass precomputed sets via claimSets.
+        const sets = try alloc().alloc(?*const std.StringHashMap(void), avoid_modules.len);
+        for (avoid_modules, sets) |module_index, *set| {
+            set.* = self.forbidden.getPtr(module_index);
+        }
+        return self.claimSets(desired, sets);
+    }
+
+    fn claimSets(
+        self: *ChunkNames,
+        desired: []const u8,
+        avoid_sets: AvoidSets,
+    ) BuildError![]const u8 {
+        // Lock-free: candidate uniqueness is the claimed
+        // set's CAS insert; the suffix hint is an atomic
+        // counter per desired name. All assign phases claim
+        // sequentially in chunk order, so names are identical
+        // regardless of scheduling; the lock-free set only
+        // keeps the emit fallback claim safe.
+        const hint = try self.next_suffix.getOrPut(desired);
+        var n: usize = hint.load(.acquire);
         // Smallest candidate seen in this scan that is not claimed
         // (it was skipped only for being forbidden in an avoid
         // module, so a later claim with different avoid modules
         // may still take it; the hint must not pass it).
         var first_unclaimed: ?usize = null;
+        var candidate_buf: [256]u8 = undefined;
         const name = while (true) {
+            // Format suffixed candidates on the stack; only the
+            // claimed name is allocated (scanning claimed/forbidden
+            // sets previously allocated every rejected candidate).
+            var on_stack = false;
             const candidate = if (n == 1)
                 desired
-            else
-                try std.fmt.allocPrint(alloc(), "{s}${d}", .{ desired, n });
+            else if (std.fmt.bufPrint(&candidate_buf, "{s}${d}", .{ desired, n })) |text| blk: {
+                on_stack = true;
+                break :blk text;
+            } else |_| try std.fmt.allocPrint(alloc(), "{s}${d}", .{ desired, n });
             if (self.claimed.contains(candidate)) {
                 n += 1;
                 continue;
             }
             if (first_unclaimed == null) first_unclaimed = n;
             var blocked = false;
-            for (avoid_modules) |module_index| {
-                if (self.forbidden.get(module_index)) |set| {
+            for (avoid_sets) |maybe_set| {
+                if (maybe_set) |set| {
                     if (set.contains(candidate)) {
                         blocked = true;
                         break;
                     }
                 }
             }
-            if (!blocked) break candidate;
-            n += 1;
+            if (blocked) {
+                n += 1;
+                continue;
+            }
+            const owned = if (!on_stack) candidate else try alloc().dupe(u8, candidate);
+            if (try self.claimed.insert(owned)) {
+                // Lost a race for this candidate; try the next.
+                n += 1;
+                continue;
+            }
+            break owned;
         };
-        try self.claimed.put(name, {});
         // Candidates below first_unclaimed are claimed; when the
         // claimed candidate is first_unclaimed itself, the hint
         // advances past it, otherwise it stays at the gap.
-        const hint = if (first_unclaimed.? == n) n + 1 else first_unclaimed.?;
-        try self.next_suffix.put(desired, hint);
+        const new_hint = if (first_unclaimed.? == n) n + 1 else first_unclaimed.?;
+        var current_hint = hint.load(.acquire);
+        while (current_hint < new_hint) {
+            if (hint.cmpxchgWeak(current_hint, new_hint, .acq_rel, .acquire)) |actual| {
+                current_hint = actual;
+            } else break;
+        }
         return name;
     }
 
     fn record(self: *ChunkNames, module_index: usize, original: []const u8, wide: []const u8) BuildError!void {
+        if (self.last_record_module == module_index) {
+            if (self.last_record_map) |map| {
+                try map.put(original, wide);
+                return;
+            }
+        }
         const entry = try self.by_name.getOrPut(module_index);
         if (!entry.found_existing) entry.value_ptr.* = std.StringHashMap([]const u8).init(alloc());
+        self.last_record_module = module_index;
+        self.last_record_map = entry.value_ptr;
         try entry.value_ptr.put(original, wide);
     }
 
@@ -6083,12 +7354,13 @@ const ChunkNames = struct {
         module_index: usize,
         symbol: SymbolId,
         desired: []const u8,
-        avoid_modules: []const usize,
+        avoid_sets: AvoidSets,
     ) BuildError!void {
         const key: BindingKey = .{ .module = module_index, .symbol = symbol };
-        if (self.by_binding.contains(key)) return;
-        const wide = try self.claim(desired, avoid_modules);
-        try self.by_binding.put(key, wide);
+        const entry = try self.by_binding.getOrPut(key);
+        if (entry.found_existing) return;
+        const wide = try self.claimSets(desired, avoid_sets);
+        entry.value_ptr.* = wide;
         const semantic = moduleSemantic(module_index).?;
         const original = modulePtr(module_index).?.tree.?.string(
             semantic.symbols[@backingInt(symbol)].name,
@@ -6125,6 +7397,7 @@ const ChunkNames = struct {
 var chunk_names: []*ChunkNames = &.{};
 var emit_semantics: []?Semantic = &.{};
 var emit_root_scopes: []?ScopeId = &.{};
+var emit_root_symbols: []?[]const SymbolId = &.{};
 
 /// Semantic model for naming/renaming. Reuses the shake analysis
 /// when present (node indices are stable under elimination; stale
@@ -6139,7 +7412,7 @@ fn ensureSemantic(index: usize) BuildError!Semantic {
     if (emit_semantics[index]) |semantic| return semantic;
     const module = modulePtr(index).?;
     const tree = module.tree.?;
-    const semantic = if (analyses.get(index)) |analysis|
+    const semantic = if (cachedAnalysis(index)) |analysis|
         analysis.semantic
     else if (module.semantic) |cached|
         cached
@@ -6151,13 +7424,27 @@ fn ensureSemantic(index: usize) BuildError!Semantic {
 }
 
 fn rootSymbols(index: usize, semantic: Semantic) BuildError![]const SymbolId {
+    if (index < emit_root_symbols.len) {
+        if (emit_root_symbols[index]) |cached| return cached;
+        if (cachedAnalysis(index)) |analysis| {
+            emit_root_symbols[index] = analysis.root_symbols;
+            return analysis.root_symbols;
+        }
+    }
     const root_scope = emit_root_scopes[index].?;
-    var symbols: std.ArrayList(SymbolId) = .empty;
+    var count: usize = 0;
+    for (semantic.symbols) |symbol| {
+        if (symbol.scope == root_scope) count += 1;
+    }
+    const symbols = try alloc().alloc(SymbolId, count);
+    var at: usize = 0;
     for (semantic.symbols, 0..) |symbol, i| {
         if (symbol.scope != root_scope) continue;
-        try symbols.append(alloc(), @fromBackingInt(@intCast(i)));
+        symbols[at] = @fromBackingInt(@intCast(i));
+        at += 1;
     }
-    return symbols.items;
+    if (index < emit_root_symbols.len) emit_root_symbols[index] = symbols;
+    return symbols;
 }
 
 fn assignChunkNames(chunk_index: usize) BuildError!void {
@@ -6165,38 +7452,97 @@ fn assignChunkNames(chunk_index: usize) BuildError!void {
     const names = try alloc().create(ChunkNames);
     names.* = .{
         .chunk_index = chunk_index,
-        .claimed = std.StringHashMap(void).init(alloc()),
+        // Resized from the real root-binding count after prep.
+        .claimed = try ConcurrentStringSet.init(16),
         .by_binding = std.AutoHashMap(BindingKey, []const u8).init(alloc()),
         .by_name = std.AutoHashMap(usize, std.StringHashMap([]const u8)).init(alloc()),
         .default_names = std.AutoHashMap(usize, []const u8).init(alloc()),
         .import_by_local = std.AutoHashMap(usize, std.StringHashMap(usize)).init(alloc()),
         .in_chunk = std.AutoHashMap(usize, void).init(alloc()),
         .forbidden = std.AutoHashMap(usize, std.StringHashMap(void)).init(alloc()),
-        .next_suffix = std.StringHashMap(usize).init(alloc()),
+        .namespace_names = std.HashMap(
+            NamespaceKey,
+            []const u8,
+            NamespaceKeyContext,
+            std.hash_map.default_max_load_percentage,
+        ).init(alloc()),
+        .next_suffix = try ConcurrentSuffixMap.init(16),
     };
-    for (chunk.modules) |index| {
-        try names.in_chunk.put(index, {});
-        const semantic = try ensureSemantic(index);
-        const tree = modulePtr(index).?.tree.?;
-        const root_scope = emit_root_scopes[index].?;
-        var forbidden = std.StringHashMap(void).init(alloc());
-        for (semantic.symbols) |symbol| {
-            if (symbol.scope == root_scope) continue;
-            try forbidden.put(tree.string(symbol.name), {});
-        }
-        for (semantic.references) |reference| {
-            if (reference.symbol == .none and !reference.flags.type_position) {
-                try forbidden.put(tree.string(reference.name), {});
+    const module_cap: u32 = @intCast(@min(chunk.modules.len, 1 << 20));
+    try names.by_binding.ensureTotalCapacity(module_cap * 4);
+    try names.by_name.ensureTotalCapacity(module_cap);
+    try names.default_names.ensureTotalCapacity(module_cap);
+    try names.import_by_local.ensureTotalCapacity(module_cap);
+    try names.in_chunk.ensureTotalCapacity(module_cap);
+    try names.forbidden.ensureTotalCapacity(module_cap);
+    {
+        const Prep = struct {
+            forbidden: std.StringHashMap(void),
+            by_local: std.StringHashMap(usize),
+            by_name: std.StringHashMap([]const u8),
+            root_count: usize,
+        };
+        const slots = try alloc().alloc(Prep, chunk.modules.len);
+        const Ctx = struct {
+            modules: []const usize,
+            slots: []Prep,
+            fn run(ctx: @This(), slot: usize) BuildError!void {
+                const index = ctx.modules[slot];
+                const semantic = try ensureSemantic(index);
+                const tree = modulePtr(index).?.tree.?;
+                const forbidden = if (cachedAnalysis(index)) |analysis|
+                    analysis.forbidden_names
+                else blk: {
+                    const root_scope = emit_root_scopes[index].?;
+                    var set = std.StringHashMap(void).init(alloc());
+                    for (semantic.symbols) |symbol| {
+                        if (symbol.scope == root_scope) continue;
+                        try set.put(tree.string(symbol.name), {});
+                    }
+                    for (semantic.references) |reference| {
+                        if (reference.symbol == .none and !reference.flags.type_position) {
+                            try set.put(tree.string(reference.name), {});
+                        }
+                    }
+                    break :blk set;
+                };
+                var by_local = std.StringHashMap(usize).init(alloc());
+                for (modulePtr(index).?.imports, 0..) |ref, ref_index| {
+                    for (ref.bindings) |binding| {
+                        try by_local.put(binding.local, ref_index);
+                    }
+                }
+                const roots = try rootSymbols(index, semantic);
+                var by_name = std.StringHashMap([]const u8).init(alloc());
+                try by_name.ensureTotalCapacity(@intCast(@min(roots.len, 1 << 20)));
+                ctx.slots[slot] = .{
+                    .forbidden = forbidden,
+                    .by_local = by_local,
+                    .by_name = by_name,
+                    .root_count = roots.len,
+                };
             }
+        };
+        const ctx = Ctx{ .modules = chunk.modules, .slots = slots };
+        if (chunks.items.len == 1 and chunk.modules.len > 64) {
+            try parallelFor(chunk.modules.len, ctx, Ctx.run);
+        } else {
+            for (0..chunk.modules.len) |slot| try Ctx.run(ctx, slot);
         }
-        try names.forbidden.put(index, forbidden);
-        var by_local = std.StringHashMap(usize).init(alloc());
-        for (modulePtr(index).?.imports, 0..) |ref, ref_index| {
-            for (ref.bindings) |binding| {
-                try by_local.put(binding.local, ref_index);
-            }
+        var root_total: usize = 0;
+        for (chunk.modules, slots) |index, prep| {
+            root_total += prep.root_count;
+            names.in_chunk.putAssumeCapacity(index, {});
+            names.forbidden.putAssumeCapacity(index, prep.forbidden);
+            names.import_by_local.putAssumeCapacity(index, prep.by_local);
+            names.by_name.putAssumeCapacity(index, prep.by_name);
         }
-        try names.import_by_local.put(index, by_local);
+        // Size the lock-free claim structures from the real
+        // root-binding count (claims are a subset, plus
+        // defaults/namespace properties), not a per-module
+        // guess that overflows into chained scans.
+        names.claimed = try ConcurrentStringSet.init(root_total + chunk.modules.len);
+        names.next_suffix = try ConcurrentSuffixMap.init(root_total);
     }
     chunk_names[chunk_index] = names;
 
@@ -6208,7 +7554,13 @@ fn assignChunkNames(chunk_index: usize) BuildError!void {
     // target), so each list is in chunk order with no duplicates.
     // Deduping by scanning the target's list instead is quadratic
     // for a module imported by most of the chunk (react).
-    var importers_of = std.AutoHashMap(usize, std.ArrayList(usize)).init(alloc());
+    // Node-indexed arrays, not hash maps: this loop touches
+    // every import edge in the chunk on one thread.
+    const importers_of = try alloc().alloc(std.ArrayList(usize), nodes.items.len);
+    @memset(importers_of, .empty);
+    const in_chunk_flags = try alloc().alloc(bool, nodes.items.len);
+    @memset(in_chunk_flags, false);
+    for (chunk.modules) |index| in_chunk_flags[index] = true;
     const target_marks = try alloc().alloc(u32, nodes.items.len);
     @memset(target_marks, 0);
     var target_generation: u32 = 0;
@@ -6217,120 +7569,299 @@ fn assignChunkNames(chunk_index: usize) BuildError!void {
         for (modulePtr(index).?.imports) |ref| {
             if (ref.kind != .static) continue;
             const target = followReference(ref.target);
-            if (!names.in_chunk.contains(target)) continue;
+            if (!in_chunk_flags[target]) continue;
             if (target_marks[target] == target_generation) continue;
             target_marks[target] = target_generation;
-            const entry = try importers_of.getOrPut(target);
-            if (!entry.found_existing) entry.value_ptr.* = .empty;
-            try entry.value_ptr.append(alloc(), index);
+            try importers_of[target].append(alloc(), index);
         }
     }
+
+    // Claim requests are prepared per module in parallel
+    // (binding lookups, avoid-set collection, desired names);
+    // claim application stays sequential in chunk order, so
+    // assigned names are identical regardless of scheduling.
+    const ClaimReq = struct { symbol: SymbolId, original: []const u8 };
+    const parallel_prep = chunks.items.len == 1 and chunk.modules.len > 64;
 
     // 1. Export bindings, then expression defaults.
-    for (chunk.modules) |index| {
-        const module = modulePtr(index).?;
-        const semantic = moduleSemantic(index).?;
-        const root_scope = emit_root_scopes[index].?;
-        // The module itself, then its importers (already unique,
-        // in chunk order; the module may import itself).
-        var avoid: std.ArrayList(usize) = .empty;
-        if (importers_of.get(index)) |importers| {
-            try avoid.ensureTotalCapacity(alloc(), importers.items.len + 1);
-        }
-        try avoid.append(alloc(), index);
-        if (importers_of.get(index)) |importers| {
-            for (importers.items) |importer| {
-                if (importer != index) try avoid.append(alloc(), importer);
+    {
+        const Slot = struct {
+            requests: []const ClaimReq,
+            defaults: []const []const u8,
+            avoid_sets: ChunkNames.AvoidSets,
+        };
+        const slots = try alloc().alloc(Slot, chunk.modules.len);
+        const Ctx = struct {
+            names: *ChunkNames,
+            modules: []const usize,
+            importers_of: []const std.ArrayList(usize),
+            slots: []Slot,
+            fn run(ctx: @This(), slot: usize) BuildError!void {
+                const index = ctx.modules[slot];
+                const module = modulePtr(index).?;
+                const semantic = moduleSemantic(index).?;
+                const root_scope = emit_root_scopes[index].?;
+                // The module itself, then its importers (already
+                // unique, in chunk order; may import itself).
+                var avoid: std.ArrayList(?*const std.StringHashMap(void)) = .empty;
+                const importers = ctx.importers_of[index].items;
+                try avoid.ensureTotalCapacity(alloc(), importers.len + 1);
+                avoid.appendAssumeCapacity(ctx.names.forbidden.getPtr(index));
+                for (importers) |importer| {
+                    if (importer != index) {
+                        avoid.appendAssumeCapacity(ctx.names.forbidden.getPtr(importer));
+                    }
+                }
+                var requests: std.ArrayList(ClaimReq) = .empty;
+                var defaults: std.ArrayList([]const u8) = .empty;
+                for (module.exports) |ref| {
+                    if (ref.type_only) continue;
+                    const local = ref.local orelse continue;
+                    const symbol = semantic.binding(root_scope, local) orelse continue;
+                    const original = module.tree.?.string(semantic.symbols[@backingInt(symbol)].name);
+                    try requests.append(alloc(), .{ .symbol = symbol, .original = original });
+                }
+                for (module.exports) |ref| {
+                    if (ref.type_only) continue;
+                    if (ref.name == null or !std.mem.eql(u8, ref.name.?, "default")) continue;
+                    if (ref.local != null) continue;
+                    const base = try sanitizedBase(nodes.items[index].file);
+                    try defaults.append(alloc(), try std.fmt.allocPrint(alloc(), "{s}$default", .{base}));
+                }
+                ctx.slots[slot] = .{
+                    .requests = requests.items,
+                    .defaults = defaults.items,
+                    .avoid_sets = avoid.items,
+                };
             }
+        };
+        const ctx = Ctx{
+            .names = names,
+            .modules = chunk.modules,
+            .importers_of = importers_of,
+            .slots = slots,
+        };
+        if (parallel_prep) {
+            try parallelFor(chunk.modules.len, ctx, Ctx.run);
+        } else {
+            for (0..chunk.modules.len) |slot| try Ctx.run(ctx, slot);
         }
-        for (module.exports) |ref| {
-            if (ref.type_only) continue;
-            const local = ref.local orelse continue;
-            const symbol = semantic.binding(root_scope, local) orelse continue;
-            const original = module.tree.?.string(semantic.symbols[@backingInt(symbol)].name);
-            try names.assignBinding(index, symbol, original, avoid.items);
-        }
-        for (module.exports) |ref| {
-            if (ref.type_only) continue;
-            if (ref.name == null or !std.mem.eql(u8, ref.name.?, "default")) continue;
-            if (ref.local != null) continue;
-            const base = try sanitizedBase(nodes.items[index].file);
-            const desired = try std.fmt.allocPrint(alloc(), "{s}$default", .{base});
-            const wide = try names.claim(desired, avoid.items);
-            try names.default_names.put(index, wide);
+        for (chunk.modules, slots) |index, slot| {
+            for (slot.requests) |req| {
+                try names.assignBinding(index, req.symbol, req.original, slot.avoid_sets);
+            }
+            for (slot.defaults) |desired| {
+                const wide = try names.claimSets(desired, slot.avoid_sets);
+                try names.default_names.put(index, wide);
+            }
         }
     }
 
-    // 2. Import bindings.
-    for (chunk.modules) |index| {
-        const module = modulePtr(index).?;
-        const semantic = moduleSemantic(index).?;
-        const tree = module.tree.?;
-        for (try rootSymbols(index, semantic)) |symbol| {
-            const original = tree.string(semantic.symbols[@backingInt(symbol)].name);
-            const by_local = names.import_by_local.get(index) orelse continue;
-            const ref_index = by_local.get(original) orelse continue;
-            const ref = module.imports[ref_index];
-            var imported: ?Binding = null;
-            for (ref.bindings) |binding| {
-                if (std.mem.eql(u8, binding.local, original)) {
-                    imported = binding;
-                    break;
-                }
-            }
-            const binding = imported orelse continue;
-            if (binding.type_only) continue;
-            if (std.mem.eql(u8, binding.imported, "*")) {
-                try names.assignBinding(index, symbol, original, &.{index});
-                continue;
-            }
-            const target = followReference(ref.target);
-            if (module_chunk.get(target) == chunk_index) {
-                if (try names.wideForModuleExport(target, binding.imported)) |wide| {
-                    try names.by_binding.put(.{ .module = index, .symbol = symbol }, wide);
-                    try names.record(index, original, wide);
-                } else {
+    // 2. Import bindings. Prep (binding lookup, export
+    // resolution) in parallel; apply sequentially in chunk
+    // order so claims and errors match the sequential loop.
+    // Invariant: prep only reads phase 1's name tables
+    // (by_binding/by_name/default_names via
+    // wideForModuleExport) -- every write happens in apply,
+    // after prep joins. Do not add table writes to prep.
+    {
+        const ImportReq = struct {
+            symbol: SymbolId,
+            original: []const u8,
+            action: enum { claim, alias, unresolved, no_wide } = .claim,
+            wide: []const u8 = "",
+            imported: []const u8 = "",
+            target: usize = 0,
+            resolved_node: usize = 0,
+            decl_span: ast.Span = .{ .start = 0, .end = 0 },
+        };
+        const slots = try alloc().alloc([]const ImportReq, chunk.modules.len);
+        const Ctx = struct {
+            names: *ChunkNames,
+            chunk_index: usize,
+            modules: []const usize,
+            slots: [][]const ImportReq,
+            fn run(ctx: @This(), slot: usize) BuildError!void {
+                const index = ctx.modules[slot];
+                const module = modulePtr(index).?;
+                const semantic = moduleSemantic(index).?;
+                const tree = module.tree.?;
+                var requests: std.ArrayList(ImportReq) = .empty;
+                const by_local = ctx.names.import_by_local.get(index) orelse {
+                    ctx.slots[slot] = requests.items;
+                    return;
+                };
+                for (try rootSymbols(index, semantic)) |symbol| {
+                    const original = tree.string(semantic.symbols[@backingInt(symbol)].name);
+                    const ref_index = by_local.get(original) orelse continue;
+                    const ref = module.imports[ref_index];
+                    var imported: ?Binding = null;
+                    for (ref.bindings) |binding| {
+                        if (std.mem.eql(u8, binding.local, original)) {
+                            imported = binding;
+                            break;
+                        }
+                    }
+                    const binding = imported orelse continue;
+                    if (binding.type_only) continue;
+                    if (std.mem.eql(u8, binding.imported, "*")) {
+                        try requests.append(alloc(), .{ .symbol = symbol, .original = original });
+                        continue;
+                    }
+                    const target = followReference(ref.target);
+                    if (module_chunk.get(target) != ctx.chunk_index) {
+                        try requests.append(alloc(), .{ .symbol = symbol, .original = original });
+                        continue;
+                    }
+                    if (try ctx.names.wideForModuleExport(target, binding.imported)) |wide| {
+                        try requests.append(alloc(), .{
+                            .symbol = symbol,
+                            .original = original,
+                            .action = .alias,
+                            .wide = wide,
+                        });
+                        continue;
+                    }
                     const resolved = try resolveExport(target, binding.imported);
                     const decl_span = if (semantic.decls(symbol).len > 0)
                         tree.span(semantic.decls(symbol)[0])
                     else
                         ast.Span{ .start = 0, .end = 0 };
                     if (resolved == null) {
-                        return failAt(
-                            nodes.items[index].file,
-                            module.source,
-                            decl_span,
-                            "Cannot resolve export \"{s}\" of {s} imported by {s}",
-                            .{ binding.imported, nodes.items[target].key, nodes.items[index].key },
-                        );
+                        try requests.append(alloc(), .{
+                            .symbol = symbol,
+                            .original = original,
+                            .action = .unresolved,
+                            .imported = binding.imported,
+                            .target = target,
+                            .decl_span = decl_span,
+                        });
+                    } else if (ctx.names.in_chunk.contains(resolved.?.node)) {
+                        try requests.append(alloc(), .{
+                            .symbol = symbol,
+                            .original = original,
+                            .action = .no_wide,
+                            .imported = binding.imported,
+                            .target = target,
+                            .resolved_node = resolved.?.node,
+                            .decl_span = decl_span,
+                        });
+                    } else {
+                        try requests.append(alloc(), .{ .symbol = symbol, .original = original });
                     }
-                    if (names.in_chunk.contains(resolved.?.node)) {
-                        return failAt(
-                            nodes.items[index].file,
-                            module.source,
-                            decl_span,
-                            "Internal error: export \"{s}\" of {s} resolves to {s} in the same chunk but has no chunk-wide name",
-                            .{ binding.imported, nodes.items[target].key, nodes.items[resolved.?.node].key },
-                        );
-                    }
-                    try names.assignBinding(index, symbol, original, &.{index});
                 }
-            } else {
-                try names.assignBinding(index, symbol, original, &.{index});
+                ctx.slots[slot] = requests.items;
+            }
+        };
+        const ctx = Ctx{
+            .names = names,
+            .chunk_index = chunk_index,
+            .modules = chunk.modules,
+            .slots = slots,
+        };
+        if (parallel_prep) {
+            try parallelFor(chunk.modules.len, ctx, Ctx.run);
+        } else {
+            for (0..chunk.modules.len) |slot| try Ctx.run(ctx, slot);
+        }
+        for (chunk.modules, slots) |index, requests| {
+            const module = modulePtr(index).?;
+            const own_sets: ChunkNames.AvoidSets = &.{names.forbidden.getPtr(index)};
+            for (requests) |req| {
+                switch (req.action) {
+                    .claim => try names.assignBinding(index, req.symbol, req.original, own_sets),
+                    .alias => {
+                        try names.by_binding.put(.{ .module = index, .symbol = req.symbol }, req.wide);
+                        try names.record(index, req.original, req.wide);
+                    },
+                    .unresolved => return failAt(
+                        nodes.items[index].file,
+                        module.source,
+                        req.decl_span,
+                        "Cannot resolve export \"{s}\" of {s} imported by {s}",
+                        .{ req.imported, nodes.items[req.target].key, nodes.items[index].key },
+                    ),
+                    .no_wide => return failAt(
+                        nodes.items[index].file,
+                        module.source,
+                        req.decl_span,
+                        "Internal error: export \"{s}\" of {s} resolves to {s} in the same chunk but has no chunk-wide name",
+                        .{ req.imported, nodes.items[req.target].key, nodes.items[req.resolved_node].key },
+                    ),
+                }
             }
         }
     }
 
     // 3. Every other top-level value binding.
+    {
+        const slots = try alloc().alloc([]const ClaimReq, chunk.modules.len);
+        const Ctx = struct {
+            modules: []const usize,
+            slots: [][]const ClaimReq,
+            fn run(ctx: @This(), slot: usize) BuildError!void {
+                const index = ctx.modules[slot];
+                const semantic = moduleSemantic(index).?;
+                const tree = modulePtr(index).?.tree.?;
+                var requests: std.ArrayList(ClaimReq) = .empty;
+                for (try rootSymbols(index, semantic)) |symbol| {
+                    const flags = semantic.symbols[@backingInt(symbol)].flags;
+                    if (!flags.visibleIn(.value)) continue;
+                    const original = tree.string(semantic.symbols[@backingInt(symbol)].name);
+                    try requests.append(alloc(), .{ .symbol = symbol, .original = original });
+                }
+                ctx.slots[slot] = requests.items;
+            }
+        };
+        const ctx = Ctx{ .modules = chunk.modules, .slots = slots };
+        if (parallel_prep) {
+            try parallelFor(chunk.modules.len, ctx, Ctx.run);
+        } else {
+            for (0..chunk.modules.len) |slot| try Ctx.run(ctx, slot);
+        }
+        for (chunk.modules, slots) |index, requests| {
+            const own_sets: ChunkNames.AvoidSets = &.{names.forbidden.getPtr(index)};
+            for (requests) |req| {
+                try names.assignBinding(index, req.symbol, req.original, own_sets);
+            }
+        }
+    }
+
+    // 4. Namespace-object property imports, pre-claimed
+    // sequentially in chunk/import/export order. Emit
+    // synthesizes these while rewriting modules in parallel;
+    // claiming there raced on suffix choice, so identical
+    // input could emit different names run to run. This
+    // mirrors rewriteDeclarations' conditions: same-chunk
+    // namespace import whose export resolves outside the
+    // chunk (another chunk or an external).
     for (chunk.modules) |index| {
         const module = modulePtr(index).?;
-        const semantic = moduleSemantic(index).?;
-        const tree = module.tree.?;
-        for (try rootSymbols(index, semantic)) |symbol| {
-            const flags = semantic.symbols[@backingInt(symbol)].flags;
-            if (!flags.visibleIn(.value)) continue;
-            const original = tree.string(semantic.symbols[@backingInt(symbol)].name);
-            try names.assignBinding(index, symbol, original, &.{index});
+        for (module.imports) |ref| {
+            if (ref.kind != .static) continue;
+            const target = followReference(ref.target);
+            if (module_chunk.get(target) != chunk_index) continue;
+            for (ref.bindings) |binding| {
+                if (!std.mem.eql(u8, binding.imported, "*")) continue;
+                for (try exportNamesOf(target)) |name| {
+                    const resolved = (try resolveExport(target, name)) orelse continue;
+                    const def_chunk = module_chunk.get(resolved.node);
+                    if (def_chunk != null and def_chunk.? == chunk_index) continue;
+                    const key: NamespaceKey = .{
+                        .module = index,
+                        .local = binding.local,
+                        .export_name = name,
+                    };
+                    if (names.namespace_names.contains(key)) continue;
+                    const desired = try std.fmt.allocPrint(
+                        alloc(),
+                        "{s}${s}",
+                        .{ binding.local, try sanitizedBase(name) },
+                    );
+                    const claimed = try names.claim(desired, &.{index});
+                    try names.namespace_names.put(key, claimed);
+                }
+            }
         }
     }
 }
@@ -6386,13 +7917,23 @@ fn renameModule(names: *ChunkNames, index: usize) BuildError!void {
     const semantic = moduleSemantic(index).?;
     const root_scope = emit_root_scopes[index].?;
 
-    const Pending = struct { symbol: SymbolId, wide: []const u8, original: []const u8 };
+    const Pending = struct {
+        symbol: SymbolId,
+        wide: []const u8,
+        original: []const u8,
+        is_import: bool,
+    };
     var pending: std.ArrayList(Pending) = .empty;
     for (try rootSymbols(index, semantic)) |symbol| {
         const wide = names.by_binding.get(.{ .module = index, .symbol = symbol }) orelse continue;
         const original = tree.string(semantic.symbols[@backingInt(symbol)].name);
         if (std.mem.eql(u8, wide, original)) continue;
-        try pending.append(alloc(), .{ .symbol = symbol, .wide = wide, .original = original });
+        try pending.append(alloc(), .{
+            .symbol = symbol,
+            .wide = wide,
+            .original = original,
+            .is_import = entryIsImport(names, index, original),
+        });
     }
     if (pending.items.len == 0) return;
 
@@ -6400,12 +7941,12 @@ fn renameModule(names: *ChunkNames, index: usize) BuildError!void {
     // is an import aliasing one defining binding (jsx/jsxs).
     for (pending.items) |entry| {
         var duplicates = false;
-        var all_imports = entryIsImport(names, index, entry.original);
+        var all_imports = entry.is_import;
         for (pending.items) |other| {
             if (other.symbol == entry.symbol) continue;
             if (!std.mem.eql(u8, other.wide, entry.wide)) continue;
             duplicates = true;
-            if (!entryIsImport(names, index, other.original)) all_imports = false;
+            if (!other.is_import) all_imports = false;
         }
         if (duplicates and !all_imports) {
             return fail(
@@ -6425,7 +7966,7 @@ fn renameModule(names: *ChunkNames, index: usize) BuildError!void {
         if (is_pending) continue;
         for (pending.items) |entry| {
             if (!std.mem.eql(u8, entry.wide, original)) continue;
-            if (entryIsImport(names, index, entry.original)) continue;
+            if (entry.is_import) continue;
             return fail(
                 "Failed to rename {s} to {s} in {s}: renaming would redeclare '{s}'",
                 .{ entry.original, entry.wide, nodes.items[index].key, entry.wide },
@@ -6473,7 +8014,12 @@ fn renameModule(names: *ChunkNames, index: usize) BuildError!void {
             }
         }
         // Capture: an unresolved use of the wide name would
-        // become bound to the renamed declaration.
+        // become bound to the renamed declaration. The
+        // forbidden set contains every unresolved name, so
+        // absence there proves the scan would find nothing.
+        if (cachedAnalysis(index)) |analysis| {
+            if (!analysis.forbidden_names.contains(entry.wide)) continue;
+        }
         for (semantic.references) |reference| {
             if (reference.symbol != .none) continue;
             if (reference.flags.type_position) continue;
@@ -6805,15 +8351,16 @@ fn generateManifestModules() BuildError!void {
             module.tree = tree;
             module.source = body.items;
             module.semantic = null;
+            module.analysis = null;
             module.records = null;
             module.placeholders.clearRetainingCapacity();
             module.specifier_nodes.clearRetainingCapacity();
             try setImports(index, refs.items);
             // The shake analysis describes the placeholder stub;
             // naming must analyze the generated body.
-            _ = analyses.remove(index);
             emit_semantics[index] = null;
             emit_root_scopes[index] = null;
+            if (index < emit_root_symbols.len) emit_root_symbols[index] = null;
         }
     }
 }
@@ -7319,12 +8866,23 @@ fn rewriteDeclarations(chunk_index: usize, index: usize) BuildError!void {
                                     try properties.append(alloc(), .{ .name = name, .binding = w });
                                 }
                             } else {
-                                const desired = try std.fmt.allocPrint(
-                                    alloc(),
-                                    "{s}${s}",
-                                    .{ ns.local, try sanitizedBase(name) },
+                                // Pre-claimed sequentially in
+                                // assign (phase 4) so parallel
+                                // emit cannot race suffixes;
+                                // the claim fallback only covers
+                                // a condition assign missed.
+                                const local = names.namespace_names.get(.{
+                                    .module = index,
+                                    .local = ns.local,
+                                    .export_name = name,
+                                }) orelse try names.claim(
+                                    try std.fmt.allocPrint(
+                                        alloc(),
+                                        "{s}${s}",
+                                        .{ ns.local, try sanitizedBase(name) },
+                                    ),
+                                    &.{index},
                                 );
-                                const local = try names.claim(desired, &.{index});
                                 if (try synthesize(
                                     &synth_groups,
                                     chunk_index,
@@ -7636,13 +9194,115 @@ fn mergeSourceMaps(maps: []const MapEntry) BuildError!MergedMap {
     var sources_content: std.ArrayList(?[]const u8) = .empty;
     var names: std.ArrayList([]const u8) = .empty;
     var mappings: std.ArrayList(u8) = .empty;
+    {
+        var source_total: usize = 0;
+        var name_total: usize = 0;
+        var mapping_total: usize = 0;
+        for (maps) |entry| {
+            source_total += entry.map.sources.len;
+            name_total += entry.map.names.len;
+            mapping_total += entry.map.mappings.len + 1;
+        }
+        try sources.ensureTotalCapacity(alloc(), source_total);
+        try sources_content.ensureTotalCapacity(alloc(), source_total);
+        try names.ensureTotalCapacity(alloc(), name_total);
+        try mappings.ensureTotalCapacity(alloc(), mapping_total);
+    }
+
+    // Per-map segment scan (first mapped/named segment, final
+    // VLQ state, semicolon count) is independent per map; only
+    // the assembly below depends on running prev-state. Scan in
+    // parallel into slots, assemble sequentially.
+    const Segment = struct {
+        start: usize,
+        end: usize,
+        gen_delta: i64,
+        source_delta: i64,
+        line_delta: i64,
+        column_delta: i64,
+        source: i64,
+        line: i64,
+        column: i64,
+        name: ?i64,
+    };
+    const Scan = struct {
+        first_mapped: ?Segment = null,
+        first_named: ?Segment = null,
+        source: i64 = 0,
+        line: i64 = 0,
+        column: i64 = 0,
+        name_state: i64 = 0,
+        semicolons: i64 = 0,
+    };
+    const scans = try alloc().alloc(Scan, maps.len);
+    {
+        const Ctx = struct {
+            maps: []const MapEntry,
+            scans: []Scan,
+            fn run(ctx: @This(), slot: usize) BuildError!void {
+                const text = ctx.maps[slot].map.mappings;
+                var scan: Scan = .{};
+                var i: usize = 0;
+                while (i < text.len) {
+                    const c = text[i];
+                    if (c == ';') {
+                        scan.semicolons += 1;
+                        i += 1;
+                        continue;
+                    }
+                    if (c == ',') {
+                        i += 1;
+                        continue;
+                    }
+                    const seg_start = i;
+                    var fields: [5]i64 = .{ 0, 0, 0, 0, 0 };
+                    var field_count: usize = 0;
+                    while (i < text.len and text[i] != ',' and text[i] != ';') {
+                        const value = decodeVlq(text, &i);
+                        if (field_count < 5) fields[field_count] = value;
+                        field_count += 1;
+                    }
+                    if (field_count < 4) continue;
+                    scan.source += fields[1];
+                    scan.line += fields[2];
+                    scan.column += fields[3];
+                    const has_name = field_count >= 5;
+                    if (has_name) scan.name_state += fields[4];
+                    if (scan.first_mapped == null or (has_name and scan.first_named == null)) {
+                        const segment: Segment = .{
+                            .start = seg_start,
+                            .end = i,
+                            .gen_delta = fields[0],
+                            .source_delta = fields[1],
+                            .line_delta = fields[2],
+                            .column_delta = fields[3],
+                            .source = scan.source,
+                            .line = scan.line,
+                            .column = scan.column,
+                            .name = if (has_name) scan.name_state else null,
+                        };
+                        if (scan.first_mapped == null) scan.first_mapped = segment;
+                        if (has_name and scan.first_named == null) scan.first_named = segment;
+                    }
+                }
+                ctx.scans[slot] = scan;
+            }
+        };
+        const ctx = Ctx{ .maps = maps, .scans = scans };
+        if (chunks.items.len == 1 and maps.len > 64) {
+            try parallelFor(maps.len, ctx, Ctx.run);
+        } else {
+            for (0..maps.len) |slot| try Ctx.run(ctx, slot);
+        }
+    }
+
     var current_line: i64 = 0;
     var prev_source: i64 = 0;
     var prev_line: i64 = 0;
     var prev_column: i64 = 0;
     var prev_name: i64 = 0;
 
-    for (maps) |entry| {
+    for (maps, scans) |entry, scan| {
         const map = entry.map;
         const line_offset: i64 = @intCast(entry.line_offset);
         if (line_offset < current_line) {
@@ -7659,87 +9319,26 @@ fn mergeSourceMaps(maps: []const MapEntry) BuildError!MergedMap {
             }
         }
         const source_offset: i64 = @intCast(sources.items.len);
-        for (map.sources) |source| try sources.append(alloc(), source);
+        for (map.sources) |source| sources.appendAssumeCapacity(source);
         for (map.sources, 0..) |_, i| {
             const content: ?[]const u8 = if (map.sources_content) |sc|
                 if (i < sc.len) sc[i] else null
             else
                 null;
-            try sources_content.append(alloc(), content);
+            sources_content.appendAssumeCapacity(content);
         }
         const name_offset: i64 = @intCast(names.items.len);
-        for (map.names) |name| try names.append(alloc(), name);
+        for (map.names) |name| names.appendAssumeCapacity(name);
         if (map.mappings.len == 0) continue;
-
-        const Segment = struct {
-            start: usize,
-            end: usize,
-            gen_delta: i64,
-            source_delta: i64,
-            line_delta: i64,
-            column_delta: i64,
-            source: i64,
-            line: i64,
-            column: i64,
-            name: ?i64,
-        };
-        var first_mapped: ?Segment = null;
-        var first_named: ?Segment = null;
-        var source: i64 = 0;
-        var line: i64 = 0;
-        var column: i64 = 0;
-        var name_state: i64 = 0;
-        var semicolons: i64 = 0;
         const text = map.mappings;
-        var i: usize = 0;
-        while (i < text.len) {
-            const c = text[i];
-            if (c == ';') {
-                semicolons += 1;
-                i += 1;
-                continue;
-            }
-            if (c == ',') {
-                i += 1;
-                continue;
-            }
-            const start = i;
-            var fields: [5]i64 = .{ 0, 0, 0, 0, 0 };
-            var field_count: usize = 0;
-            while (i < text.len and text[i] != ',' and text[i] != ';') {
-                const value = decodeVlq(text, &i);
-                if (field_count < 5) fields[field_count] = value;
-                field_count += 1;
-            }
-            if (field_count < 4) continue;
-            source += fields[1];
-            line += fields[2];
-            column += fields[3];
-            const has_name = field_count >= 5;
-            if (has_name) name_state += fields[4];
-            if (first_mapped == null or (has_name and first_named == null)) {
-                const segment: Segment = .{
-                    .start = start,
-                    .end = i,
-                    .gen_delta = fields[0],
-                    .source_delta = fields[1],
-                    .line_delta = fields[2],
-                    .column_delta = fields[3],
-                    .source = source,
-                    .line = line,
-                    .column = column,
-                    .name = if (has_name) name_state else null,
-                };
-                if (first_mapped == null) first_mapped = segment;
-                if (has_name and first_named == null) first_named = segment;
-            }
-        }
+        const first_mapped = scan.first_mapped;
+        const first_named = scan.first_named;
 
-        var adjusted: std.ArrayList(u8) = .empty;
-        try adjusted.appendSlice(alloc(), text);
+        // Replacement segments for first mapped/named, applied
+        // by appending text slices directly into mappings below
+        // (no per-module adjusted copy of the whole mapping).
+        var replacements: std.ArrayList(struct { start: usize, end: usize, text: []const u8 }) = .empty;
         if (first_mapped) |first| {
-            const Replacement = struct { start: usize, end: usize, text: []const u8 };
-            var replacements: std.ArrayList(Replacement) = .empty;
             var first_text: std.ArrayList(u8) = .empty;
             try encodeVlq(&first_text, first.gen_delta);
             try encodeVlq(&first_text, first.source + source_offset - prev_source);
@@ -7768,22 +9367,10 @@ fn mergeSourceMaps(maps: []const MapEntry) BuildError!MergedMap {
                     });
                 }
             }
-            std.mem.sort(Replacement, replacements.items, {}, struct {
-                fn lessThan(_: void, a: Replacement, b: Replacement) bool {
-                    return a.start > b.start;
-                }
-            }.lessThan);
-            for (replacements.items) |replacement| {
-                var next: std.ArrayList(u8) = .empty;
-                try next.appendSlice(alloc(), adjusted.items[0..replacement.start]);
-                try next.appendSlice(alloc(), replacement.text);
-                try next.appendSlice(alloc(), adjusted.items[replacement.end..]);
-                adjusted = next;
-            }
-            prev_source = source + source_offset;
-            prev_line = line;
-            prev_column = column;
-            if (first_named != null) prev_name = name_state + name_offset;
+            prev_source = scan.source + source_offset;
+            prev_line = scan.line;
+            prev_column = scan.column;
+            if (first_named != null) prev_name = scan.name_state + name_offset;
         }
 
         if (line_offset > current_line) {
@@ -7792,13 +9379,21 @@ fn mergeSourceMaps(maps: []const MapEntry) BuildError!MergedMap {
             current_line = line_offset;
         } else if (mappings.items.len > 0 and
             mappings.items[mappings.items.len - 1] != ';' and
-            (adjusted.items.len == 0 or adjusted.items[0] != ';'))
+            (text.len == 0 or text[0] != ';'))
         {
             try mappings.append(alloc(), ';');
             current_line += 1;
         }
-        try mappings.appendSlice(alloc(), adjusted.items);
-        current_line += semicolons;
+        // Replacements are in start order (first mapped precedes
+        // first named unless identical, which is deduped above).
+        var cursor: usize = 0;
+        for (replacements.items) |replacement| {
+            try mappings.appendSlice(alloc(), text[cursor..replacement.start]);
+            try mappings.appendSlice(alloc(), replacement.text);
+            cursor = replacement.end;
+        }
+        try mappings.appendSlice(alloc(), text[cursor..]);
+        current_line += scan.semicolons;
     }
 
     return .{
@@ -7809,26 +9404,78 @@ fn mergeSourceMaps(maps: []const MapEntry) BuildError!MergedMap {
     };
 }
 
-fn sourceMapJson(chunk_name: []const u8, map: MergedMap) BuildError![]const u8 {
+/// JSON array body (no brackets) for nullable strings,
+/// escaped in parallel batches when this is the only chunk
+/// (19k sourcesContent entries escape serially otherwise).
+fn jsonArrayBody(entries: []const ?[]const u8) BuildError![]const u8 {
+    const batch_count = if (chunks.items.len == 1 and entries.len > 1024)
+        @min(workerCount() * 4, entries.len)
+    else
+        1;
+    const slots = try alloc().alloc([]const u8, batch_count);
+    const Ctx = struct {
+        entries: []const ?[]const u8,
+        slots: [][]const u8,
+        batch_count: usize,
+        fn run(ctx: @This(), batch: usize) BuildError!void {
+            const begin = ctx.entries.len * batch / ctx.batch_count;
+            const finish = ctx.entries.len * (batch + 1) / ctx.batch_count;
+            var out: std.ArrayList(u8) = .empty;
+            var estimate: usize = 0;
+            for (ctx.entries[begin..finish]) |entry| {
+                estimate += if (entry) |text| text.len + 8 else 5;
+            }
+            try out.ensureTotalCapacity(alloc(), estimate);
+            const writer = bufWriter(&out);
+            for (ctx.entries[begin..finish], 0..) |entry, i| {
+                if (i > 0) try writer.writeByte(',');
+                if (entry) |text| try jsonEscape(writer, text) else try writer.writeAll("null");
+            }
+            ctx.slots[batch] = out.items;
+        }
+    };
+    const ctx = Ctx{ .entries = entries, .slots = slots, .batch_count = batch_count };
+    if (batch_count > 1) {
+        try parallelFor(batch_count, ctx, Ctx.run);
+    } else {
+        try Ctx.run(ctx, 0);
+    }
+    var total: usize = 0;
+    for (slots) |slot| total += slot.len + 1;
     var out: std.ArrayList(u8) = .empty;
+    try out.ensureTotalCapacity(alloc(), total);
+    for (slots) |slot| {
+        if (slot.len == 0) continue;
+        if (out.items.len > 0) out.appendAssumeCapacity(',');
+        out.appendSliceAssumeCapacity(slot);
+    }
+    return out.items;
+}
+
+fn nullableStrings(entries: []const []const u8) BuildError![]const ?[]const u8 {
+    const out = try alloc().alloc(?[]const u8, entries.len);
+    for (entries, out) |entry, *slot| slot.* = entry;
+    return out;
+}
+
+fn sourceMapJson(chunk_name: []const u8, map: MergedMap) BuildError![]const u8 {
+    const sources = try jsonArrayBody(try nullableStrings(map.sources));
+    const contents = try jsonArrayBody(map.sources_content);
+    const names = try jsonArrayBody(try nullableStrings(map.names));
+    var out: std.ArrayList(u8) = .empty;
+    try out.ensureTotalCapacity(
+        alloc(),
+        map.mappings.len + sources.len + contents.len + names.len + 128,
+    );
     const writer = bufWriter(&out);
     try writer.writeAll("{\"version\":3,\"file\":");
     try jsonEscape(writer, chunk_name);
     try writer.writeAll(",\"sourceRoot\":null,\"sources\":[");
-    for (map.sources, 0..) |source, i| {
-        if (i > 0) try writer.writeByte(',');
-        try jsonEscape(writer, source);
-    }
+    try writer.writeAll(sources);
     try writer.writeAll("],\"sourcesContent\":[");
-    for (map.sources_content, 0..) |content, i| {
-        if (i > 0) try writer.writeByte(',');
-        if (content) |text| try jsonEscape(writer, text) else try writer.writeAll("null");
-    }
+    try writer.writeAll(contents);
     try writer.writeAll("],\"names\":[");
-    for (map.names, 0..) |name, i| {
-        if (i > 0) try writer.writeByte(',');
-        try jsonEscape(writer, name);
-    }
+    try writer.writeAll(names);
     try writer.writeAll("],\"mappings\":");
     try jsonEscape(writer, map.mappings);
     try writer.writeByte('}');
@@ -7848,7 +9495,7 @@ fn emitChunk(chunk_index: usize) BuildError!EmitResult {
     const bundle = &config.bundles[chunk.bundle];
     try applyRenames(chunk_index);
 
-    const Part = struct { code: []const u8, map: ?parser.codegen.SourceMap };
+    const Part = struct { code: []const u8, map: ?parser.codegen.SourceMap, lines: usize };
     // Modules emit in reverse chunk order (dependencies first).
     // Per-module rewrite/strip/codegen is disjoint (own tree;
     // name tables read-only except claim(), which locks), so a
@@ -7902,7 +9549,7 @@ fn emitChunk(chunk_index: usize) BuildError!EmitResult {
                     .{diag.message},
                 );
             }
-            ctx.slots[slot] = .{ .code = result.code, .map = result.map };
+            ctx.slots[slot] = .{ .code = result.code, .map = result.map, .lines = std.mem.count(u8, result.code, "\n") };
         }
     };
     const emit_ctx = EmitCtx{
@@ -7918,21 +9565,59 @@ fn emitChunk(chunk_index: usize) BuildError!EmitResult {
         for (0..chunk.modules.len) |slot| try EmitCtx.run(emit_ctx, slot);
     }
     var parts: std.ArrayList(Part) = .empty;
+    try parts.ensureTotalCapacity(alloc(), slots.len);
+    var total_code_len: usize = slots.len;
     for (slots) |slot| {
-        if (slot) |part| try parts.append(alloc(), part);
+        if (slot) |part| {
+            parts.appendAssumeCapacity(part);
+            total_code_len += part.code.len;
+        }
     }
 
+    // Join parts into one presized buffer: offsets and map line
+    // offsets are a cheap sequential prefix sum, the memcpy of
+    // each part is parallel into disjoint ranges. Slack past
+    // total_code_len covers facade/source-map suffix appends.
+    const code_buf = try alloc().alloc(u8, total_code_len + 4096);
     var code: std.ArrayList(u8) = .empty;
+    code.items = code_buf[0..0];
+    code.capacity = code_buf.len;
     const writer = bufWriter(&code);
     var maps: std.ArrayList(MapEntry) = .empty;
-    var line: usize = 0;
-    for (parts.items, 0..) |part, part_index| {
-        if (part_index > 0) try writer.writeByte('\n');
-        if (part.map) |map| {
-            try maps.append(alloc(), .{ .map = map, .line_offset = line });
+    try maps.ensureTotalCapacity(alloc(), parts.items.len);
+    const part_offsets = try alloc().alloc(usize, parts.items.len);
+    {
+        var offset: usize = 0;
+        var line: usize = 0;
+        for (parts.items, 0..) |part, part_index| {
+            if (part_index > 0) offset += 1;
+            part_offsets[part_index] = offset;
+            if (part.map) |map| {
+                maps.appendAssumeCapacity(.{ .map = map, .line_offset = line });
+            }
+            offset += part.code.len;
+            line += 1 + part.lines;
         }
-        try writer.writeAll(part.code);
-        line += 1 + std.mem.count(u8, part.code, "\n");
+        code.items = code_buf[0..offset];
+    }
+    {
+        const JoinCtx = struct {
+            parts: []const Part,
+            offsets: []const usize,
+            buf: []u8,
+            fn run(ctx: @This(), part_index: usize) BuildError!void {
+                const part = ctx.parts[part_index];
+                const offset = ctx.offsets[part_index];
+                if (part_index > 0) ctx.buf[offset - 1] = '\n';
+                @memcpy(ctx.buf[offset .. offset + part.code.len], part.code);
+            }
+        };
+        const join_ctx = JoinCtx{ .parts = parts.items, .offsets = part_offsets, .buf = code_buf };
+        if (chunks.items.len == 1 and parts.items.len > 64) {
+            try parallelFor(parts.items.len, join_ctx, JoinCtx.run);
+        } else {
+            for (0..parts.items.len) |part_index| try JoinCtx.run(join_ctx, part_index);
+        }
     }
 
     var facade_specifiers: std.ArrayList([]const u8) = .empty;
@@ -8102,21 +9787,29 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
     last_error = "";
     diag_context = null;
     nodes = .empty;
+    // Presize the main thread's graph tables: growth copies
+    // of the node array / key map are serial DFS work.
+    nodes.ensureTotalCapacity(alloc(), 16384) catch {};
     node_by_key = std.StringHashMap(usize).init(alloc());
+    node_by_key.ensureTotalCapacity(32768) catch {};
     client_entry_imports = std.AutoHashMap(usize, std.ArrayList(usize)).init(alloc());
     load_cache.reset();
     resolve_cache.reset();
-    prepared_cache = std.StringHashMap(Prepared).init(alloc());
-    discovery_seen = std.StringHashMap(void).init(alloc());
-    discovery_queue = .empty;
+    prepared_cache.reset();
+    // Sized for large graphs: an undersized seen set fills
+    // and every insert/contains scans the full table before
+    // reaching the overflow chain.
+    discovery_seen = try ConcurrentStringSet.init(32768);
+    discovery_queue = &.{};
     discovery_threads = .empty;
     discovery_queue_head = 0;
+    discovery_queue_count = 0;
     discovery_stopped = false;
     discovery_idle_workers = 0;
     discovery_await_key = null;
+    discovery_await_hash.store(0, .release);
     discovery_queue_len.store(0, .release);
     discovery_stopped_atomic.store(false, .release);
-    analyses = std.AutoHashMap(usize, *Analysis).init(alloc());
     pkg_side_effects_cache = std.StringHashMap(?PkgSideEffects).init(alloc());
     chunks = .empty;
     module_chunk = std.AutoHashMap(usize, usize).init(alloc());
@@ -8125,6 +9818,7 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
     facades = .empty;
     emit_semantics = &.{};
     emit_root_scopes = &.{};
+    emit_root_symbols = &.{};
 
     const core_start = profile.now();
     const parsed = std.json.parseFromSlice(Json, alloc(), config_json, .{}) catch
@@ -8148,11 +9842,13 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
         const start = profile.begin();
         defer profile.end(.config, start);
         config = try parseConfig(parsed.value);
+        host.setOpenConcurrency(config.open_concurrency);
         module_resolver = resolver_mod.Resolver.init(
             alloc(),
             config.root,
             config.node_path,
             config.tsconfig_paths,
+            config.cache_dir_listings,
         );
     }
 
@@ -8168,10 +9864,16 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
         try validateDefaultInterop();
         try validateSyntheticExports();
     }
+    // Export indexes before shake: resolveExport in the shake
+    // worklist otherwise scans barrel exports per import.
+    try buildExportIndexes();
     if (config.treeshake) {
         const start = profile.begin();
         defer profile.end(.shake, start);
         try shake();
+        // Elimination rebuilt export lists; ref indices in the
+        // early indexes are stale. Rebuilt after manifest gen.
+        export_indexes = &.{};
     }
     {
         const start = profile.begin();
@@ -8182,6 +9884,8 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
     @memset(emit_semantics, null);
     emit_root_scopes = try alloc().alloc(?ScopeId, nodes.items.len);
     @memset(emit_root_scopes, null);
+    emit_root_symbols = try alloc().alloc(?[]const SymbolId, nodes.items.len);
+    @memset(emit_root_symbols, null);
     {
         const start = profile.begin();
         defer profile.end(.manifest_modules, start);
@@ -8216,14 +9920,21 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
             }
         };
         try parallelFor(chunks.items.len, Ctx{ .results = emit_results }, Ctx.run);
-        // Native writes, in chunk order.
+        // Native writes in parallel (disjoint paths).
+        var flat: std.ArrayList(EmitFile) = .empty;
         for (emit_results) |result| {
-            for (result.files) |file| {
+            for (result.files) |file| try flat.append(alloc(), file);
+        }
+        const WriteCtx = struct {
+            files: []const EmitFile,
+            fn run(ctx: @This(), i: usize) BuildError!void {
+                const file = ctx.files[i];
                 if (host.writeFile(alloc(), config.root, file.path, file.contents)) |message| {
                     return fail("{s}", .{message});
                 }
             }
-        }
+        };
+        try parallelFor(flat.items.len, WriteCtx{ .files = flat.items }, WriteCtx.run);
     }
     const manifest_start = profile.begin();
     defer profile.end(.manifest_json, manifest_start);

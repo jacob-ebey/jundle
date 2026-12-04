@@ -30,6 +30,271 @@ fn io() std.Io {
     return std.Io.Threaded.global_single_threaded.io();
 }
 
+/// Hot file/dir operations bypass std.Io on POSIX: every call
+/// went through the global_single_threaded Io vtable (and its
+/// cancellation bookkeeping) from 8 discovery workers. Direct
+/// openat/read/close on the cached dir fd is the same syscall
+/// sequence with no vtable layer. Windows/WASI keep std.Io.
+/// Explicit allowlist: an unlisted target takes the std.Io
+/// path instead of failing to compile/link on POSIX calls
+/// it may not have.
+pub const is_posix = switch (@import("builtin").os.tag) {
+    .linux,
+    .macos,
+    .ios,
+    .tvos,
+    .watchos,
+    .visionos,
+    .driverkit,
+    .maccatalyst,
+    .freebsd,
+    .netbsd,
+    .openbsd,
+    .dragonfly,
+    .illumos,
+    => true,
+    else => false,
+};
+
+/// Plain O_RDONLY, no CLOEXEC/NOCTTY/DIRECTORY: file opens
+/// measured ~117us/call on macOS and every extra flag is a
+/// suspect kernel-side check. The core spawns no child
+/// processes, so CLOEXEC buys nothing; a non-directory opened
+/// as a dir fails at the next openat/getdirentries (ENOTDIR)
+/// instead of at open, same outcome for callers.
+const posix_flags: std.posix.O = .{ .ACCMODE = .RDONLY };
+
+/// Concurrent-openat limit (internal JUNDLE_OPEN_CONCURRENCY,
+/// default max(1, cpus/2), 0 = unlimited). The openat syscall itself
+/// measured ~114us/call on macOS with 8 discovery workers
+/// opening in the same directories -- kernel-side contention
+/// that no user-space lock explains (the timer brackets only
+/// the syscall). Capping how many opens are in flight at
+/// once trades a futex wait for that contention; the wait is
+/// timed separately (file_load_open_wait) so the experiment
+/// reads directly off the profile: if open us/call falls by
+/// more than the wait adds, the cap wins. Every host open
+/// (module file, dir handle, listing dir) takes a permit
+/// around the syscall only -- never nested, never held
+/// across read/close or a cache lock.
+var open_limit: usize = 4;
+var open_permits: std.atomic.Value(i32) align(std.atomic.cache_line) = .init(4);
+var open_waiters: std.atomic.Value(u32) = .init(0);
+var open_epoch: std.atomic.Value(u32) = .init(0);
+
+/// Set per build from config, before discovery workers
+/// start (no opener can be in flight). Also mirrored into
+/// the profile line so a profile always names its cap.
+pub fn setOpenConcurrency(limit: usize) void {
+    open_limit = limit;
+    open_permits.store(@intCast(@min(limit, 1024)), .release);
+    open_waiters.store(0, .release);
+    profile.setOpenConcurrency(limit);
+}
+
+fn tryAcquireOpen() bool {
+    var permits = open_permits.load(.monotonic);
+    while (permits > 0) {
+        if (open_permits.cmpxchgWeak(permits, permits - 1, .acquire, .monotonic)) |actual| {
+            permits = actual;
+        } else return true;
+    }
+    return false;
+}
+
+/// Permit acquisition is not fair: a new arrival can barge
+/// ahead of futex waiters. Builds are finite and opens are
+/// short, so this is tail latency only, not starvation.
+fn acquireOpen(profile_load: bool) void {
+    if (open_limit == 0) return;
+    const start = beginFileLoad(profile_load);
+    defer endFileLoad(.file_load_open_wait, start, profile_load);
+    if (tryAcquireOpen()) return;
+    // Futex sleep on the epoch word, same protocol as
+    // DiscoveryCond: register as a waiter, read the epoch,
+    // recheck permits (a post before registration is seen
+    // there), then sleep -- a post after that bumps the
+    // epoch, so the futex wait returns immediately instead
+    // of missing the wakeup.
+    while (true) {
+        _ = open_waiters.fetchAdd(1, .acq_rel);
+        const epoch = open_epoch.load(.acquire);
+        if (tryAcquireOpen()) {
+            _ = open_waiters.fetchSub(1, .acq_rel);
+            return;
+        }
+        io().futexWaitUncancelable(u32, &open_epoch.raw, epoch);
+        _ = open_waiters.fetchSub(1, .acq_rel);
+        if (tryAcquireOpen()) return;
+    }
+}
+
+fn releaseOpen() void {
+    if (open_limit == 0) return;
+    _ = open_permits.fetchAdd(1, .release);
+    if (open_waiters.load(.acquire) > 0) {
+        _ = open_epoch.fetchAdd(1, .release);
+        io().futexWake(u32, &open_epoch.raw, 1);
+    }
+}
+
+pub fn closeDir(dir: std.Io.Dir) void {
+    if (is_posix) {
+        _ = std.posix.system.close(dir.handle);
+    } else {
+        dir.close(io());
+    }
+}
+
+pub fn openDirAbsolute(path: []const u8) ?std.Io.Dir {
+    acquireOpen(false);
+    defer releaseOpen();
+    if (is_posix) {
+        const fd = std.posix.openat(std.posix.AT.FDCWD, path, posix_flags, 0) catch return null;
+        return .{ .handle = fd };
+    }
+    return std.Io.Dir.openDirAbsolute(io(), path, .{ .iterate = true }) catch null;
+}
+
+/// Kind of `sub_path` under `dir` (following symlinks), or
+/// null on any failure. Direct fstatat on POSIX.
+pub fn statKindAt(dir: std.Io.Dir, sub_path: []const u8) ?std.Io.File.Kind {
+    if (is_posix) {
+        var path_buf: [std.posix.PATH_MAX]u8 = undefined;
+        if (sub_path.len >= path_buf.len) return null;
+        @memcpy(path_buf[0..sub_path.len], sub_path);
+        path_buf[sub_path.len] = 0;
+        var stat: std.posix.Stat = undefined;
+        const rc = std.posix.system.fstatat(
+            dir.handle,
+            path_buf[0..sub_path.len :0],
+            &stat,
+            0,
+        );
+        if (std.posix.errno(rc) != .SUCCESS) return null;
+        return switch (stat.mode & std.posix.S.IFMT) {
+            std.posix.S.IFREG => .file,
+            std.posix.S.IFDIR => .directory,
+            std.posix.S.IFLNK => .sym_link,
+            else => .unknown,
+        };
+    }
+    const stat = dir.statFile(io(), sub_path, .{}) catch return null;
+    return stat.kind;
+}
+
+/// Canonical path via libc realpath on POSIX.
+pub fn realPathAlloc(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+    if (is_posix) {
+        var path_buf: [std.posix.PATH_MAX]u8 = undefined;
+        if (path.len >= path_buf.len) return error.NameTooLong;
+        @memcpy(path_buf[0..path.len], path);
+        path_buf[path.len] = 0;
+        var out_buf: [std.posix.PATH_MAX]u8 = undefined;
+        const resolved = std.posix.system.realpath(
+            path_buf[0..path.len :0],
+            &out_buf,
+        ) orelse return error.FileNotFound;
+        return allocator.dupe(u8, std.mem.sliceTo(resolved, 0));
+    }
+    return std.Io.Dir.realPathFileAbsoluteAlloc(io(), path, allocator);
+}
+
+/// Fill `entries` (name -> kind) by reading `dir` directly:
+/// getdents64 on Linux, getdirentries64 on Darwin, std.Io
+/// Reader elsewhere. Names are duped from `allocator`.
+pub fn readDirEntries(
+    allocator: std.mem.Allocator,
+    dir: std.Io.Dir,
+    entries: *std.StringHashMap(std.Io.File.Kind),
+) !void {
+    const os = @import("builtin").os.tag;
+    if (os == .linux) {
+        var buffer: [16 * 1024]u8 align(@alignOf(usize)) = undefined;
+        while (true) {
+            const rc = std.os.linux.getdents64(dir.handle, &buffer, buffer.len);
+            switch (std.posix.errno(rc)) {
+                .SUCCESS => {},
+                .INTR => continue,
+                else => return error.Unexpected,
+            }
+            if (rc == 0) break;
+            var index: usize = 0;
+            while (index < rc) {
+                const entry: *align(1) std.os.linux.dirent64 = @ptrCast(&buffer[index]);
+                // Kernel-trusted, but a zero/short reclen
+                // would loop forever or read past the record.
+                if (entry.reclen < @offsetOf(std.os.linux.dirent64, "name") or
+                    index + entry.reclen > rc) return error.Unexpected;
+                index += entry.reclen;
+                const name_ptr: [*]u8 = @ptrCast(&entry.name);
+                const padded = name_ptr[0 .. entry.reclen - @offsetOf(std.os.linux.dirent64, "name")];
+                const name = std.mem.sliceTo(padded, 0);
+                if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+                const kind: std.Io.File.Kind = switch (entry.type) {
+                    std.posix.DT.REG => .file,
+                    std.posix.DT.DIR => .directory,
+                    std.posix.DT.LNK => .sym_link,
+                    else => .unknown,
+                };
+                try entries.put(try allocator.dupe(u8, name), kind);
+            }
+        }
+        return;
+    }
+    if (os == .macos or os == .ios or os == .tvos or os == .watchos or os == .visionos) {
+        var buffer: [16 * 1024]u8 align(@alignOf(usize)) = undefined;
+        var seek: i64 = 0;
+        while (true) {
+            const rc = std.posix.system.getdirentries(dir.handle, &buffer, buffer.len, &seek);
+            switch (std.posix.errno(rc)) {
+                .SUCCESS => {},
+                .INTR => continue,
+                else => return error.Unexpected,
+            }
+            if (rc == 0) break;
+            var index: usize = 0;
+            const end: usize = @intCast(rc);
+            while (index < end) {
+                const entry = @as(*align(1) std.posix.system.dirent, @ptrCast(&buffer[index]));
+                if (entry.reclen < @offsetOf(std.posix.system.dirent, "name") or
+                    index + entry.reclen > end or
+                    entry.namlen > entry.reclen - @offsetOf(std.posix.system.dirent, "name"))
+                    return error.Unexpected;
+                index += entry.reclen;
+                if (entry.ino == 0) continue;
+                const name = @as([*]u8, @ptrCast(&entry.name))[0..entry.namlen];
+                if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+                const kind: std.Io.File.Kind = switch (entry.type) {
+                    std.posix.DT.REG => .file,
+                    std.posix.DT.DIR => .directory,
+                    std.posix.DT.LNK => .sym_link,
+                    else => .unknown,
+                };
+                try entries.put(try allocator.dupe(u8, name), kind);
+            }
+        }
+        return;
+    }
+    var buffer: [16 * 1024]u8 align(@alignOf(usize)) = undefined;
+    var dir_reader = std.Io.Dir.Reader.init(dir, &buffer);
+    dir_reader.state = .reading;
+    while (true) {
+        const entry = (try dir_reader.next(io())) orelse break;
+        try entries.put(try allocator.dupe(u8, entry.name), entry.kind);
+    }
+}
+
+pub fn openDirAt(dir: std.Io.Dir, sub_path: []const u8) ?std.Io.Dir {
+    acquireOpen(false);
+    defer releaseOpen();
+    if (is_posix) {
+        const fd = std.posix.openat(dir.handle, sub_path, posix_flags, 0) catch return null;
+        return .{ .handle = fd };
+    }
+    return dir.openDir(io(), sub_path, .{ .iterate = true }) catch null;
+}
+
 var stdin_file: ?std.Io.File = null;
 var stdout_file: ?std.Io.File = null;
 var read_buf: [8192]u8 = undefined;
@@ -278,43 +543,151 @@ fn lossyUtf8(allocator: std.mem.Allocator, data: []const u8) ![]const u8 {
 /// on Windows where allow_directory=false is free).
 /// `limit` (package.json) returns error.StreamTooLong past
 /// the cap, as the limited readFileAlloc did.
+/// `profile_load` splits module-load time into disjoint
+/// open/read/close/alloc submetrics; package.json reads pass
+/// false so they do not contaminate file_load attribution.
+fn beginFileLoad(profile_load: bool) i96 {
+    return if (profile_load) profile.begin() else 0;
+}
+
+fn endFileLoad(metric: profile.Metric, start: i96, profile_load: bool) void {
+    if (profile_load) profile.end(metric, start);
+}
+
+fn dupeFileLoad(
+    allocator: std.mem.Allocator,
+    data: []const u8,
+    profile_load: bool,
+) ![]u8 {
+    const start = beginFileLoad(profile_load);
+    defer endFileLoad(.file_load_alloc, start, profile_load);
+    return allocator.dupe(u8, data);
+}
+
+const OpenFile = if (is_posix) std.posix.fd_t else std.Io.File;
+
+/// The file_load_open timer brackets only the openat syscall:
+/// the NUL-terminated path copy happens before the timer
+/// starts, and no cache lock or lookup is inside it (dir
+/// resolution is timed separately as file_load_dir_cache).
+fn openFileAt(dir: std.Io.Dir, sub_path: []const u8, profile_load: bool) !OpenFile {
+    if (is_posix) {
+        var path_buf: [std.posix.PATH_MAX]u8 = undefined;
+        if (sub_path.len >= path_buf.len) return error.NameTooLong;
+        @memcpy(path_buf[0..sub_path.len], sub_path);
+        path_buf[sub_path.len] = 0;
+        acquireOpen(profile_load);
+        defer releaseOpen();
+        const start = beginFileLoad(profile_load);
+        const file = std.posix.openatZ(
+            dir.handle,
+            path_buf[0..sub_path.len :0],
+            posix_flags,
+            0,
+        ) catch |err| {
+            endFileLoad(.file_load_open, start, profile_load);
+            return err;
+        };
+        endFileLoad(.file_load_open, start, profile_load);
+        return file;
+    }
+    acquireOpen(profile_load);
+    defer releaseOpen();
+    const start = beginFileLoad(profile_load);
+    const file = dir.openFile(io(), sub_path, .{ .allow_directory = false }) catch |err| {
+        endFileLoad(.file_load_open, start, profile_load);
+        return err;
+    };
+    endFileLoad(.file_load_open, start, profile_load);
+    return file;
+}
+
+fn readFile(file: OpenFile, buf: []u8) !usize {
+    if (is_posix) {
+        const n = try std.posix.read(file, buf);
+        if (n == 0) return error.EndOfStream;
+        return n;
+    }
+    return file.readStreaming(io(), &.{buf});
+}
+
+fn closeFile(file: OpenFile) void {
+    if (is_posix) {
+        _ = std.posix.system.close(file);
+    } else {
+        file.close(io());
+    }
+}
+
 pub fn readFileAlloc(
     allocator: std.mem.Allocator,
     dir: std.Io.Dir,
     sub_path: []const u8,
     limit: ?usize,
+    profile_load: bool,
 ) ![]u8 {
-    const builtin = @import("builtin");
     profile.count(.file_open);
-    var file = try dir.openFile(io(), sub_path, .{
-        .allow_directory = builtin.os.tag != .windows,
-    });
+    const file = try openFileAt(dir, sub_path, profile_load);
     defer {
         profile.count(.file_close);
-        file.close(io());
+        const close_start = beginFileLoad(profile_load);
+        closeFile(file);
+        endFileLoad(.file_load_close, close_start, profile_load);
     }
     var stack_buf: [8192]u8 = undefined;
     profile.count(.file_read);
-    const first = file.readStreaming(io(), &.{&stack_buf}) catch |err| switch (err) {
-        error.EndOfStream => return allocator.dupe(u8, ""),
-        else => |e| return e,
+    const first_read_start = beginFileLoad(profile_load);
+    const first = readFile(file, &stack_buf) catch |err| switch (err) {
+        error.EndOfStream => {
+            endFileLoad(.file_load_read, first_read_start, profile_load);
+            return dupeFileLoad(allocator, "", profile_load);
+        },
+        else => |e| {
+            endFileLoad(.file_load_read, first_read_start, profile_load);
+            return e;
+        },
     };
+    endFileLoad(.file_load_read, first_read_start, profile_load);
+    if (profile_load) profile.addBytes(.file_load_read, first);
     if (limit) |cap| {
         if (first > cap) return error.StreamTooLong;
     }
     if (first < stack_buf.len) {
-        return allocator.dupe(u8, stack_buf[0..first]);
+        return dupeFileLoad(allocator, stack_buf[0..first], profile_load);
     }
     var list: std.ArrayList(u8) = .empty;
-    try list.appendSlice(allocator, &stack_buf);
+    {
+        const alloc_start = beginFileLoad(profile_load);
+        list.appendSlice(allocator, &stack_buf) catch |err| {
+            endFileLoad(.file_load_alloc, alloc_start, profile_load);
+            return err;
+        };
+        endFileLoad(.file_load_alloc, alloc_start, profile_load);
+    }
     while (true) {
-        try list.ensureUnusedCapacity(allocator, 8192);
+        {
+            const alloc_start = beginFileLoad(profile_load);
+            list.ensureUnusedCapacity(allocator, 8192) catch |err| {
+                endFileLoad(.file_load_alloc, alloc_start, profile_load);
+                return err;
+            };
+            endFileLoad(.file_load_alloc, alloc_start, profile_load);
+        }
         const spare = list.unusedCapacitySlice();
         profile.count(.file_read);
-        const n = file.readStreaming(io(), &.{spare}) catch |err| switch (err) {
-            error.EndOfStream => break,
-            else => |e| return e,
+        const read_start = beginFileLoad(profile_load);
+        const n = readFile(file, spare) catch |err| switch (err) {
+            error.EndOfStream => {
+                endFileLoad(.file_load_read, read_start, profile_load);
+                break;
+            },
+            else => |e| {
+                endFileLoad(.file_load_read, read_start, profile_load);
+                return e;
+            },
         };
+        endFileLoad(.file_load_read, read_start, profile_load);
+        if (profile_load) profile.addBytes(.file_load_read, n);
         list.items.len += n;
         if (limit) |cap| {
             if (list.items.len > cap) return error.StreamTooLong;
@@ -343,13 +716,14 @@ fn rootDir(root: []const u8) ?std.Io.Dir {
     if (root_dir_cached) |dir| {
         if (std.mem.eql(u8, root_dir_root_buf[0..root_dir_root_len], root)) return dir;
         profile.count(.dir_close);
-        dir.close(io());
+        closeDir(dir);
         root_dir_cached = null;
         root_dir_root_len = 0;
     }
     if (root.len > root_dir_root_buf.len) return null;
     profile.count(.dir_open);
-    const dir = std.Io.Dir.openDirAbsolute(io(), root, .{}) catch return null;
+    profile.count(.dir_open_root);
+    const dir = openDirAbsolute(root) orelse return null;
     @memcpy(root_dir_root_buf[0..root.len], root);
     root_dir_root_len = root.len;
     root_dir_cached = dir;
@@ -364,9 +738,10 @@ fn rootDir(root: []const u8) ?std.Io.Dir {
 /// Other failures return null with takeError() set. Scheme/bare
 /// virtual ids still probe the filesystem, exactly as the host
 /// did: a real file by that name loads, a miss is null.
-/// Profiled under file_load: native open/read/close plus
-/// UTF-8 validation, cumulative across discovery threads (so
-/// it can exceed wall time; it is not host RPC).
+/// Profiled under file_load, split into disjoint
+/// dir_cache/open/read/close/alloc/utf8 submetrics plus
+/// residual path work, cumulative across discovery threads
+/// (so it can exceed wall time; it is not host RPC).
 pub fn loadFile(allocator: std.mem.Allocator, root: []const u8, path: []const u8) ?[]const u8 {
     const start = profile.begin();
     defer profile.end(.file_load, start);
@@ -383,8 +758,9 @@ pub fn loadFile(allocator: std.mem.Allocator, root: []const u8, path: []const u8
         };
     // Per-directory handle: openat(dir, basename) instead of
     // traversing every path component from the root per file.
-    // Thread-local 8-entry cache; module files cluster in few
-    // directories. Falls back to the root-relative path.
+    // Thread-local cache in front of the shared dir cache;
+    // module files cluster in few directories. Falls back
+    // to the root-relative path.
     const data = readViaDirCache(allocator, root, path, dir, sub_path) catch |err| switch (err) {
         error.FileNotFound, error.NotDir, error.IsDir => return null,
         error.OutOfMemory => {
@@ -401,6 +777,9 @@ pub fn loadFile(allocator: std.mem.Allocator, root: []const u8, path: []const u8
         },
     };
     profile.addBytes(.file_load, data.len);
+    profile.addBytes(.file_load_utf8, data.len);
+    const utf8_start = profile.begin();
+    defer profile.end(.file_load_utf8, utf8_start);
     return lossyUtf8(allocator, data) catch {
         pending_error = "out of memory";
         return null;
@@ -461,7 +840,7 @@ fn writeOnce(abs: []const u8, contents: []const u8, op: *[]const u8) !void {
 }
 
 // Per-directory handles: a thread-local cache in front of a
-// shared global cache. The TLS cache alone (128 hash-indexed
+// shared global cache. The TLS cache alone (512 hash-indexed
 // entries per thread) still thrashed at 19k modules: 8
 // workers each re-opened the same ~1k directories, and
 // collisions evicted handles that were about to be reused --
@@ -479,27 +858,29 @@ const DirCacheEntry = struct {
     handle: ?std.Io.Dir = null,
     shared: bool = false,
     generation: u64 = 0,
-    root_len: usize = 0,
     dir_len: usize = 0,
-    root_buf: [512]u8 = undefined,
     dir_buf: [1024]u8 = undefined,
 };
-threadlocal var dir_cache: [128]DirCacheEntry = @splat(.{});
+threadlocal var dir_cache: [512]DirCacheEntry = @splat(.{});
 
-const shared_dir_cap = 2048;
+const shared_dir_cap = 8192;
 var shared_dir_generation: std.atomic.Value(u64) = .init(1);
-var shared_dir_mutex: spin.RwMutex = .init;
-var shared_dir_map: ?std.HashMap(
-    []const u8,
-    std.Io.Dir,
-    SharedDirContext,
-    std.hash_map.default_max_load_percentage,
-) = null;
-
-const SharedDirKey = struct {
-    root: []const u8,
-    dir: []const u8,
+/// 32-way sharded shared dir cache: one RW mutex for the
+/// whole cache put every worker's dir lookup on one lock word.
+const SharedDirShard = struct {
+    mutex: spin.RwMutex = .init,
+    map: ?std.HashMap(
+        []const u8,
+        std.Io.Dir,
+        SharedDirContext,
+        std.hash_map.default_max_load_percentage,
+    ) = null,
 };
+var shared_dir_shards: [32]SharedDirShard = @splat(.{});
+
+fn sharedDirShard(abs_dir: []const u8) *SharedDirShard {
+    return &shared_dir_shards[@intCast(std.hash.Wyhash.hash(0, abs_dir) & 31)];
+}
 
 const SharedDirContext = struct {
     pub fn hash(_: SharedDirContext, key: []const u8) u64 {
@@ -510,30 +891,31 @@ const SharedDirContext = struct {
     }
 };
 
-const SharedDirAdaptedContext = struct {
-    pub fn hash(_: SharedDirAdaptedContext, key: SharedDirKey) u64 {
-        var hasher = std.hash.Wyhash.init(0);
-        hasher.update(key.root);
-        hasher.update(&.{0});
-        hasher.update(key.dir);
-        return hasher.final();
-    }
-    pub fn eql(_: SharedDirAdaptedContext, key: SharedDirKey, stored: []const u8) bool {
-        return stored.len == key.root.len + 1 + key.dir.len and
-            std.mem.startsWith(u8, stored, key.root) and
-            stored[key.root.len] == 0 and
-            std.mem.eql(u8, stored[key.root.len + 1 ..], key.dir);
-    }
-};
+fn sharedDirGet(abs_dir: []const u8) ?std.Io.Dir {
+    const shard = sharedDirShard(abs_dir);
+    shard.mutex.lockRead();
+    defer shard.mutex.unlockRead();
+    const map = &(shard.map orelse return null);
+    return map.get(abs_dir);
+}
 
-fn sharedDirGet(root: []const u8, dir_path: []const u8) ?std.Io.Dir {
-    shared_dir_mutex.lockRead();
-    defer shared_dir_mutex.unlockRead();
-    const map = &(shared_dir_map orelse return null);
-    return map.getAdapted(
-        SharedDirKey{ .root = root, .dir = dir_path },
-        SharedDirAdaptedContext{},
-    );
+/// Shared handle for an absolute directory, opening and
+/// caching it on first use. Resolver probes (package.json,
+/// stat, listings' parent) reuse the same handles module
+/// loading uses, so a directory is opened once per build
+/// across both. Null past the cap or on open failure;
+/// callers fall back to path-based operations.
+pub fn sharedDirHandle(allocator: std.mem.Allocator, abs_dir: []const u8) ?std.Io.Dir {
+    if (!std.fs.path.isAbsolute(abs_dir)) {
+        profile.count(.dir_cache_shared_bypass);
+        return null;
+    }
+    const resolved = sharedDirOpen(allocator, abs_dir, .shared) orelse return null;
+    return if (resolved.shared) resolved.handle else blk: {
+        profile.count(.dir_close);
+        closeDir(resolved.handle);
+        break :blk null;
+    };
 }
 
 /// Insert `handle` if absent and under the cap. Returns the
@@ -541,109 +923,240 @@ fn sharedDirGet(root: []const u8, dir_path: []const u8) ?std.Io.Dir {
 /// race the existing handle wins and the caller closes its
 /// duplicate. Past the cap the caller owns the handle.
 const DirHandle = struct { handle: std.Io.Dir, shared: bool };
+const DirOpenOrigin = enum { shared, load };
+
+fn countDirOpenDuplicate(origin: DirOpenOrigin) void {
+    profile.count(switch (origin) {
+        .shared => .dir_open_shared_duplicate,
+        .load => .dir_open_load_duplicate,
+    });
+}
+
+fn countDirOpenUncached(origin: DirOpenOrigin) void {
+    profile.count(switch (origin) {
+        .shared => .dir_open_shared_uncached,
+        .load => .dir_open_load_uncached,
+    });
+}
 
 fn sharedDirPut(
     allocator: std.mem.Allocator,
-    root: []const u8,
-    dir_path: []const u8,
+    abs_dir: []const u8,
     handle: std.Io.Dir,
+    origin: DirOpenOrigin,
 ) DirHandle {
-    shared_dir_mutex.lock();
-    defer shared_dir_mutex.unlock();
-    if (shared_dir_map == null) {
-        shared_dir_map = std.HashMap(
-            []const u8,
-            std.Io.Dir,
-            SharedDirContext,
-            std.hash_map.default_max_load_percentage,
-        ).init(bump.allocator());
-    }
-    const map = &shared_dir_map.?;
-    if (map.getAdapted(
-        SharedDirKey{ .root = root, .dir = dir_path },
-        SharedDirAdaptedContext{},
-    )) |existing| {
+    // Dupe the key before locking; close a duplicate handle
+    // after unlocking. No allocation or syscall under the
+    // write lock beyond the map insert itself.
+    const key = allocator.dupe(u8, abs_dir) catch null;
+    var duplicate: ?std.Io.Dir = null;
+    const shard = sharedDirShard(abs_dir);
+    const result: DirHandle = blk: {
+        shard.mutex.lock();
+        defer shard.mutex.unlock();
+        if (shard.map == null) {
+            shard.map = std.HashMap(
+                []const u8,
+                std.Io.Dir,
+                SharedDirContext,
+                std.hash_map.default_max_load_percentage,
+            ).init(bump.allocator());
+            // Presize so inserts do not rehash under the lock.
+            shard.map.?.ensureTotalCapacity(64) catch {};
+        }
+        const map = &shard.map.?;
+        if (map.get(abs_dir)) |existing| {
+            countDirOpenDuplicate(origin);
+            duplicate = handle;
+            break :blk .{ .handle = existing, .shared = true };
+        }
+        if (map.count() >= shared_dir_cap / 32 or key == null) {
+            countDirOpenUncached(origin);
+            break :blk .{ .handle = handle, .shared = false };
+        }
+        map.put(key.?, handle) catch {
+            countDirOpenUncached(origin);
+            break :blk .{ .handle = handle, .shared = false };
+        };
+        break :blk .{ .handle = handle, .shared = true };
+    };
+    if (duplicate) |dup| {
         profile.count(.dir_close);
-        handle.close(io());
-        return .{ .handle = existing, .shared = true };
+        closeDir(dup);
     }
-    if (map.count() >= shared_dir_cap) {
-        return .{ .handle = handle, .shared = false };
+    return result;
+}
+
+/// Shared directory open, double-checked insert: no lock
+/// across openDirAbsolute. A striped single-flight lock
+/// here made unrelated directories sharing a stripe wait
+/// out a whole open (~100us on macOS) spinning/yielding.
+/// Racing opens of one directory both open; sharedDirPut
+/// keeps the first and closes the duplicate outside its
+/// lock. Opens by absolute path; callers then
+/// openat(handle, basename) -- one component, no traversal.
+fn sharedDirOpen(
+    allocator: std.mem.Allocator,
+    abs_dir: []const u8,
+    origin: DirOpenOrigin,
+) ?DirHandle {
+    if (sharedDirGet(abs_dir)) |handle| {
+        profile.count(switch (origin) {
+            .shared => .dir_cache_shared_hit,
+            .load => .dir_cache_load_shared_hit,
+        });
+        return .{ .handle = handle, .shared = true };
     }
-    const key = allocator.alloc(u8, root.len + 1 + dir_path.len) catch
-        return .{ .handle = handle, .shared = false };
-    @memcpy(key[0..root.len], root);
-    key[root.len] = 0;
-    @memcpy(key[root.len + 1 ..], dir_path);
-    map.put(key, handle) catch
-        return .{ .handle = handle, .shared = false };
-    return .{ .handle = handle, .shared = true };
+    profile.count(switch (origin) {
+        .shared => .dir_cache_shared_miss,
+        .load => .dir_cache_load_shared_miss,
+    });
+    profile.count(.dir_open);
+    profile.count(switch (origin) {
+        .shared => .dir_open_shared,
+        .load => .dir_open_load,
+    });
+    const opened = openDirAbsolute(abs_dir) orelse return null;
+    return sharedDirPut(allocator, abs_dir, opened, origin);
+}
+
+/// Lexically clean an absolute path in place into `buf`:
+/// collapse empty and `.` components so the same directory
+/// shares one cache entry and one open. `..` components are
+/// KEPT, never collapsed: collapsing `root/src/../lib` to
+/// `root/lib` loads the wrong file when `src` is a symlink
+/// (the kernel resolves `..` from the symlink target's
+/// parent). Keeping `..` costs a separate cache entry for
+/// that spelling; openat traversal resolves it correctly.
+/// Returns null on overflow or a form we do not clean
+/// (UNC, drive-relative), and the caller falls back to the
+/// uncleaned path.
+fn cleanAbsPath(buf: []u8, path: []const u8) ?[]const u8 {
+    const sep = std.fs.path.sep;
+    var rest = path;
+    var out_len: usize = 0;
+    if (sep == '\\') {
+        // Windows: keep a drive prefix (`C:`) verbatim;
+        // UNC (`\\server\share`) and drive-relative
+        // (`C:foo`) forms fall back uncleaned.
+        if (rest.len >= 2 and rest[1] == ':') {
+            if (rest.len < 3 or (rest[2] != '\\' and rest[2] != '/')) return null;
+            if (buf.len < 2) return null;
+            @memcpy(buf[0..2], rest[0..2]);
+            out_len = 2;
+            rest = rest[2..];
+        } else if (rest.len >= 2 and
+            (rest[0] == '\\' or rest[0] == '/') and
+            (rest[1] == '\\' or rest[1] == '/')) return null;
+    }
+    var i: usize = 0;
+    while (i < rest.len) {
+        var j = i;
+        while (j < rest.len and rest[j] != '/' and (sep == '/' or rest[j] != '\\')) j += 1;
+        const part = rest[i..j];
+        i = j + 1;
+        if (part.len == 0 or std.mem.eql(u8, part, ".")) continue;
+        if (out_len + 1 + part.len > buf.len) return null;
+        buf[out_len] = sep;
+        @memcpy(buf[out_len + 1 ..][0..part.len], part);
+        out_len += 1 + part.len;
+    }
+    if (out_len == 0 or (sep == '\\' and out_len == 2)) {
+        // Filesystem root (or drive root).
+        if (out_len + 1 > buf.len) return null;
+        buf[out_len] = sep;
+        out_len += 1;
+    }
+    return buf[0..out_len];
 }
 
 /// Close shared directory handles between builds. Call only
 /// when no worker is loading (graph.build, after discovery
 /// joins, before bump.reset unmaps the map buckets/keys).
+/// Known limitation: uncached TLS handles from a prior
+/// generation are not closed here (only their owning thread
+/// may touch them, and it may be gone); they leak one fd
+/// per evicted slot per build in a long-lived process. The
+/// core is one build per process today.
 pub fn resetDirCache() void {
     _ = shared_dir_generation.fetchAdd(1, .release);
-    shared_dir_mutex.lock();
-    defer shared_dir_mutex.unlock();
-    if (shared_dir_map) |*map| {
-        var it = map.valueIterator();
-        while (it.next()) |handle| {
-            profile.count(.dir_close);
-            handle.close(io());
+    for (&shared_dir_shards) |*shard| {
+        shard.mutex.lock();
+        defer shard.mutex.unlock();
+        if (shard.map) |*map| {
+            var it = map.valueIterator();
+            while (it.next()) |handle| {
+                profile.count(.dir_close);
+                closeDir(handle.*);
+            }
+            shard.map = null;
         }
-        shared_dir_map = null;
     }
 }
 
-fn readViaDirCache(
+const LoadDir = struct {
+    handle: std.Io.Dir,
+    /// Open basename(path) under handle; otherwise the
+    /// caller's fallback sub_path under the fallback dir.
+    use_basename: bool,
+};
+
+/// Directory resolution for one module load, timed as
+/// file_load_dir_cache by the caller: path cleaning, TLS
+/// probe, shared-cache shard lock waits, and the dir open
+/// on a shared miss. Split from the read so this metric and
+/// file_load_open (the openat syscall only) are disjoint.
+fn resolveDirForLoad(
     allocator: std.mem.Allocator,
     root: []const u8,
     path: []const u8,
     fallback_dir: std.Io.Dir,
-    sub_path: []const u8,
-) ![]u8 {
-    if (std.fs.path.isAbsolute(path)) {
-        return readFileAlloc(allocator, fallback_dir, sub_path, null);
+) LoadDir {
+    // Resolve the module's directory to a cleaned absolute
+    // path, then openat(cached_dir_fd, basename): exactly one
+    // path component per file open, no traversal, for both
+    // root-relative and absolute module paths.
+    const fallback: LoadDir = .{ .handle = fallback_dir, .use_basename = false };
+    const dir_part = std.fs.path.dirname(path) orelse {
+        profile.count(.dir_cache_load_bypass);
+        return fallback;
+    };
+    var join_buf: [2048]u8 = undefined;
+    const joined: []const u8 = if (std.fs.path.isAbsolute(path))
+        dir_part
+    else blk: {
+        const root_trimmed = std.mem.trimEnd(u8, root, "/\\");
+        if (root_trimmed.len + 1 + dir_part.len > join_buf.len) {
+            profile.count(.dir_cache_load_bypass);
+            return fallback;
+        }
+        @memcpy(join_buf[0..root_trimmed.len], root_trimmed);
+        join_buf[root_trimmed.len] = std.fs.path.sep;
+        @memcpy(join_buf[root_trimmed.len + 1 ..][0..dir_part.len], dir_part);
+        break :blk join_buf[0 .. root_trimmed.len + 1 + dir_part.len];
+    };
+    var clean_buf: [2048]u8 = undefined;
+    const abs_dir = cleanAbsPath(&clean_buf, joined) orelse {
+        profile.count(.dir_cache_load_bypass);
+        return fallback;
+    };
+    if (abs_dir.len > 1024) {
+        profile.count(.dir_cache_load_bypass);
+        return fallback;
     }
-    const dir_path = std.fs.path.dirname(path) orelse
-        return readFileAlloc(allocator, fallback_dir, sub_path, null);
-    if (root.len > 512 or dir_path.len > 1024) {
-        return readFileAlloc(allocator, fallback_dir, sub_path, null);
-    }
-    const base = std.fs.path.basename(path);
-    var hasher = std.hash.Wyhash.init(0);
-    hasher.update(root);
-    hasher.update(&.{0});
-    hasher.update(dir_path);
-    const home = @as(usize, @intCast(hasher.final() & (dir_cache.len - 1)));
+    const home = @as(usize, @intCast(std.hash.Wyhash.hash(0, abs_dir) & (dir_cache.len - 1)));
     const generation = shared_dir_generation.load(.acquire);
     var probe: usize = 0;
     while (probe < 8) : (probe += 1) {
         const entry = &dir_cache[(home + probe) & (dir_cache.len - 1)];
         if (entry.handle == null or entry.generation != generation) break;
-        if (std.mem.eql(u8, entry.root_buf[0..entry.root_len], root) and
-            std.mem.eql(u8, entry.dir_buf[0..entry.dir_len], dir_path))
-        {
-            return readFileAlloc(allocator, entry.handle.?, base, null);
+        if (std.mem.eql(u8, entry.dir_buf[0..entry.dir_len], abs_dir)) {
+            profile.count(.dir_cache_load_tls_hit);
+            return .{ .handle = entry.handle.?, .use_basename = true };
         }
     }
-    // TLS miss: the shared cache usually has it (another
-    // worker opened this directory); only a shared miss pays
-    // the openDir syscall, once per directory per build.
-    const resolved: DirHandle =
-        if (sharedDirGet(root, dir_path)) |shared|
-            .{ .handle = shared, .shared = true }
-        else blk: {
-            profile.count(.dir_open);
-            const opened = fallback_dir.openDir(io(), dir_path, .{}) catch
-                return readFileAlloc(allocator, fallback_dir, sub_path, null);
-            break :blk sharedDirPut(allocator, root, dir_path, opened);
-        };
-    // Insert at the first empty/stale probe slot, else evict
-    // home. Shared handles are not closed on eviction; the
-    // shared cache owns them until resetDirCache.
+    const resolved = sharedDirOpen(allocator, abs_dir, .load) orelse
+        return fallback;
     var slot = &dir_cache[home];
     probe = 0;
     while (probe < 8) : (probe += 1) {
@@ -656,15 +1169,30 @@ fn readViaDirCache(
     if (slot.handle) |old| {
         if (!slot.shared and slot.generation == generation) {
             profile.count(.dir_close);
-            old.close(io());
+            closeDir(old);
         }
     }
-    @memcpy(slot.root_buf[0..root.len], root);
-    @memcpy(slot.dir_buf[0..dir_path.len], dir_path);
-    slot.root_len = root.len;
-    slot.dir_len = dir_path.len;
+    @memcpy(slot.dir_buf[0..abs_dir.len], abs_dir);
+    slot.dir_len = abs_dir.len;
     slot.handle = resolved.handle;
     slot.shared = resolved.shared;
     slot.generation = generation;
-    return readFileAlloc(allocator, resolved.handle, base, null);
+    return .{ .handle = resolved.handle, .use_basename = true };
+}
+
+fn readViaDirCache(
+    allocator: std.mem.Allocator,
+    root: []const u8,
+    path: []const u8,
+    fallback_dir: std.Io.Dir,
+    sub_path: []const u8,
+) ![]u8 {
+    const dir_start = profile.begin();
+    const resolved = resolveDirForLoad(allocator, root, path, fallback_dir);
+    profile.end(.file_load_dir_cache, dir_start);
+    const open_path = if (resolved.use_basename)
+        std.fs.path.basename(path)
+    else
+        sub_path;
+    return readFileAlloc(allocator, resolved.handle, open_path, null, true);
 }
