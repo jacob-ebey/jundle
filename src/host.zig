@@ -283,11 +283,16 @@ pub fn readFileAlloc(
     limit: ?usize,
 ) ![]u8 {
     const builtin = @import("builtin");
+    profile.count(.file_open);
     var file = try dir.openFile(io(), sub_path, .{
         .allow_directory = builtin.os.tag != .windows,
     });
-    defer file.close(io());
+    defer {
+        profile.count(.file_close);
+        file.close(io());
+    }
     var stack_buf: [8192]u8 = undefined;
+    profile.count(.file_read);
     const first = file.readStreaming(io(), &.{&stack_buf}) catch |err| switch (err) {
         error.EndOfStream => return allocator.dupe(u8, ""),
         else => |e| return e,
@@ -303,6 +308,7 @@ pub fn readFileAlloc(
     while (true) {
         try list.ensureUnusedCapacity(allocator, 8192);
         const spare = list.unusedCapacitySlice();
+        profile.count(.file_read);
         const n = file.readStreaming(io(), &.{spare}) catch |err| switch (err) {
             error.EndOfStream => break,
             else => |e| return e,
@@ -334,11 +340,13 @@ threadlocal var root_dir_root_len: usize = 0;
 fn rootDir(root: []const u8) ?std.Io.Dir {
     if (root_dir_cached) |dir| {
         if (std.mem.eql(u8, root_dir_root_buf[0..root_dir_root_len], root)) return dir;
+        profile.count(.dir_close);
         dir.close(io());
         root_dir_cached = null;
         root_dir_root_len = 0;
     }
     if (root.len > root_dir_root_buf.len) return null;
+    profile.count(.dir_open);
     const dir = std.Io.Dir.openDirAbsolute(io(), root, .{}) catch return null;
     @memcpy(root_dir_root_buf[0..root.len], root);
     root_dir_root_len = root.len;
@@ -436,9 +444,17 @@ pub fn writeFile(
 }
 
 fn writeOnce(abs: []const u8, contents: []const u8, op: *[]const u8) !void {
+    profile.count(.file_write_open);
     var file = try std.Io.Dir.cwd().createFile(io(), abs, .{});
-    defer file.close(io());
+    defer {
+        profile.count(.file_write_close);
+        file.close(io());
+    }
     op.* = "write";
+    // writeStreamingAll may loop internally for partial writes;
+    // this counts write operations at the call level, not each
+    // underlying write syscall.
+    profile.count(.file_write_call);
     try file.writeStreamingAll(io(), contents);
 }
 
@@ -494,6 +510,7 @@ fn readViaDirCache(
     }
     // Open the directory relative to the root handle when the
     // fallback is that handle (sub_path == path then).
+    profile.count(.dir_open);
     const handle = fallback_dir.openDir(io(), dir_path, .{}) catch
         return readFileAlloc(allocator, fallback_dir, sub_path, null);
     // Insert at the first empty probe slot, else evict home.
@@ -506,7 +523,10 @@ fn readViaDirCache(
             break;
         }
     }
-    if (slot.handle) |old| old.close(io());
+    if (slot.handle) |old| {
+        profile.count(.dir_close);
+        old.close(io());
+    }
     @memcpy(slot.root_buf[0..root.len], root);
     @memcpy(slot.dir_buf[0..dir_path.len], dir_path);
     slot.root_len = root.len;

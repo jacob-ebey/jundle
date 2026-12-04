@@ -58,6 +58,7 @@
 const std = @import("std");
 const spin = @import("spin.zig");
 const host_mod = @import("host.zig");
+const profile = @import("profile.zig");
 
 const Allocator = std.mem.Allocator;
 const Json = std.json.Value;
@@ -699,6 +700,7 @@ pub const Resolver = struct {
                 return cachePutFirst(&self.stat_mutex, &self.stat_cache, path, @as(StatKind, .missing));
             }
         }
+        profile.count(.stat);
         const stat = std.Io.Dir.cwd().statFile(io(), path, .{}) catch {
             return cachePutFirst(&self.stat_mutex, &self.stat_cache, path, @as(StatKind, .missing));
         };
@@ -774,6 +776,7 @@ pub const Resolver = struct {
         if (try self.canonicalViaDir(path)) |real| {
             return cachePutFirst(&self.realpath_mutex, &self.realpath_cache, path, real);
         }
+        profile.count(.realpath);
         const real = std.Io.Dir.realPathFileAbsoluteAlloc(io(), path, self.alloc()) catch
             return path;
         return cachePutFirst(&self.realpath_mutex, &self.realpath_cache, path, @as([]const u8, real));
@@ -900,6 +903,7 @@ pub const Resolver = struct {
     fn canonicalDir(self: *Resolver, dir: []const u8) Error!?[]const u8 {
         if (cacheGet(&self.realpath_mutex, &self.realpath_cache, dir)) |cached| return cached;
         if (cacheContains(&self.missing_dir_mutex, &self.missing_dir_cache, dir)) return null;
+        profile.count(.realpath);
         const real = std.Io.Dir.realPathFileAbsoluteAlloc(io(), dir, self.alloc()) catch {
             cachePutFirst(&self.missing_dir_mutex, &self.missing_dir_cache, dir, {});
             return null;
@@ -918,9 +922,14 @@ pub const Resolver = struct {
 
     fn readDirListing(self: *Resolver, real_dir: []const u8) ?*DirListing {
         if (!std.fs.path.isAbsolute(real_dir)) return null;
+        profile.count(.dir_listing);
+        profile.count(.dir_open);
         var dir = std.Io.Dir.openDirAbsolute(io(), real_dir, .{ .iterate = true }) catch
             return null;
-        defer dir.close(io());
+        defer {
+            profile.count(.dir_close);
+            dir.close(io());
+        }
         const listing = self.alloc().create(DirListing) catch return null;
         listing.* = .{ .entries = std.StringHashMap(std.Io.File.Kind).init(self.alloc()) };
         // `Dir.iterate` uses a 2KB buffer and rewinds first

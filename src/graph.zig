@@ -1404,6 +1404,7 @@ fn resolveSpecifier(
     // forms from colliding. Failures are not cached, so error
     // diagnostics still name the exact importer.
     if (config.plugin_hooks.resolve) {
+        profile.count(.resolve_cache_bypass);
         return resolveSpecifierUncached(bundle, env, spec, importer, attrs);
     }
     const importer_base = std.fs.path.basename(importer);
@@ -1444,7 +1445,11 @@ fn resolveSpecifier(
         }
         break :blk out;
     };
-    if (resolve_cache.get(key)) |cached| return cached;
+    if (resolve_cache.get(key)) |cached| {
+        profile.count(.resolve_cache_hit);
+        return cached;
+    }
+    profile.count(.resolve_cache_miss);
     const resolved = try resolveSpecifierUncached(bundle, env, spec, importer, attrs);
     return resolve_cache.putIfAbsent(key, resolved);
 }

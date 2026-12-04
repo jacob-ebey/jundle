@@ -456,6 +456,9 @@ export async function build(
 ): Promise<{ manifest: BuildManifest }> {
   const profileEnabled = Boolean(process.env.JUNDLE_PROFILE);
   const profileStart = performance.now();
+  // JS host CPU only (the core reports its own user/system);
+  // resourceUsage values are microseconds.
+  const profileCpuStart = profileEnabled ? process.resourceUsage() : null;
   const rpcStats = new Map<string, { count: number; ms: number }>();
   let serializeMs = 0;
   let spawnMs = 0;
@@ -779,10 +782,19 @@ export async function build(
     const rpc = [...rpcStats.entries()]
       .map(([tag, stat]) => `rpc_${tag}_ms=${stat.ms.toFixed(3)} rpc_${tag}_count=${stat.count}`)
       .join(" ");
+    const cpu = process.resourceUsage();
+    const userMs = profileCpuStart
+      ? (cpu.userCPUTime - profileCpuStart.userCPUTime) / 1000
+      : 0;
+    const systemMs = profileCpuStart
+      ? (cpu.systemCPUTime - profileCpuStart.systemCPUTime) / 1000
+      : 0;
     console.error(
       `jundle-profile host total_ms=${(performance.now() - profileStart).toFixed(3)} ` +
         `config_ms=${serializeMs.toFixed(3)} spawn_ms=${spawnMs.toFixed(3)} ` +
-        `spawn_to_first_frame_ms=${firstFrameMs.toFixed(3)}${rpc ? ` ${rpc}` : ""}`,
+        `spawn_to_first_frame_ms=${firstFrameMs.toFixed(3)} ` +
+        `user_ms=${userMs.toFixed(3)} system_ms=${systemMs.toFixed(3)}` +
+        `${rpc ? ` ${rpc}` : ""}`,
     );
   }
   return { manifest: result };
