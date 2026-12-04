@@ -537,6 +537,7 @@ export async function build(
         const args = JSON.parse(payload) as {
           request: string;
           importer?: string;
+          attributes?: Record<string, string>;
         };
         for (const plugin of userPlugins) {
           let pluginResult;
@@ -546,6 +547,7 @@ export async function build(
               args.importer
                 ? coreIdToHook(root, args.importer, virtualIds)
                 : undefined,
+              args.attributes ?? {},
             );
           } catch (error) {
             throw new Error(

@@ -495,6 +495,9 @@ const Module = struct {
     /// Converted from CommonJS by the cjs plugin (for interop
     /// diagnostics on missing default exports).
     was_commonjs: bool = false,
+    /// JSON/text synthetic module (import attribute type, or a
+    /// plugin-declared json/text module type): default export only.
+    synthetic_type: ?ModuleType = null,
     /// Dynamic-import / require specifier literal node -> target node,
     /// recorded at link time so emission can rewrite the literal to
     /// the target chunk's path without re-matching records.
@@ -513,6 +516,10 @@ const Node = struct {
     bundle: ?usize,
     env: ?[]const u8,
     file: []const u8,
+    /// Import-attribute type variant ("json"/"text"): the same file
+    /// imported as JSON and as text is two distinct modules, as in
+    /// the proposals (module identity includes attributes).
+    variant: ?[]const u8 = null,
     kind: union(enum) {
         module: Module,
         external,
@@ -530,13 +537,26 @@ var load_cache: std.StringHashMap([]const u8) = undefined;
 var resolver_cache: std.StringHashMap(u32) = undefined;
 
 fn keyOf(bundle: ?usize, env: ?[]const u8, file: []const u8) BuildError![]const u8 {
-    if (bundle == null) return std.fmt.allocPrint(alloc(), "external:{s}", .{file});
-    const name = config.bundles[bundle.?].name;
-    if (env) |e| return std.fmt.allocPrint(alloc(), "{s}:{s}::{s}", .{ name, e, file });
-    return std.fmt.allocPrint(alloc(), "{s}::{s}", .{ name, file });
+    return keyOfVariant(bundle, env, file, null);
 }
 
-const ParsedKey = struct { bundle: ?usize, env: ?[]const u8, file: []const u8, external: bool };
+fn keyOfVariant(
+    bundle: ?usize,
+    env: ?[]const u8,
+    file: []const u8,
+    variant: ?[]const u8,
+) BuildError![]const u8 {
+    if (bundle == null) return std.fmt.allocPrint(alloc(), "external:{s}", .{file});
+    const name = config.bundles[bundle.?].name;
+    const suffix = if (variant) |v|
+        try std.fmt.allocPrint(alloc(), "?type={s}", .{v})
+    else
+        "";
+    if (env) |e| return std.fmt.allocPrint(alloc(), "{s}:{s}::{s}{s}", .{ name, e, file, suffix });
+    return std.fmt.allocPrint(alloc(), "{s}::{s}{s}", .{ name, file, suffix });
+}
+
+const ParsedKey = struct { bundle: ?usize, env: ?[]const u8, file: []const u8, external: bool, variant: ?[]const u8 = null };
 
 fn parseKey(specifier: []const u8) ?ParsedKey {
     if (std.mem.startsWith(u8, specifier, "external:")) {
@@ -546,7 +566,15 @@ fn parseKey(specifier: []const u8) ?ParsedKey {
     }
     const sep = std.mem.indexOf(u8, specifier, "::") orelse return null;
     const head = specifier[0..sep];
-    const file = specifier[sep + 2 ..];
+    var file = specifier[sep + 2 ..];
+    var variant: ?[]const u8 = null;
+    if (std.mem.indexOf(u8, file, "?type=")) |q| {
+        const value = file[q + "?type=".len ..];
+        if (std.mem.eql(u8, value, "json") or std.mem.eql(u8, value, "text")) {
+            variant = value;
+            file = file[0..q];
+        }
+    }
     if (head.len == 0 or file.len == 0) return null;
     if (std.mem.indexOfScalar(u8, head, '/') != null) return null;
     if (std.mem.indexOfScalar(u8, head, ':')) |colon| {
@@ -554,13 +582,22 @@ fn parseKey(specifier: []const u8) ?ParsedKey {
         const env = head[colon + 1 ..];
         if (bundle_name.len == 0 or env.len == 0) return null;
         if (std.mem.indexOfScalar(u8, env, ':') != null) return null;
-        return .{ .bundle = bundleIndex(bundle_name) orelse return null, .env = env, .file = file, .external = false };
+        return .{ .bundle = bundleIndex(bundle_name) orelse return null, .env = env, .file = file, .external = false, .variant = variant };
     }
-    return .{ .bundle = bundleIndex(head) orelse return null, .env = null, .file = file, .external = false };
+    return .{ .bundle = bundleIndex(head) orelse return null, .env = null, .file = file, .external = false, .variant = variant };
 }
 
 fn getOrCreateNode(bundle: ?usize, env: ?[]const u8, file: []const u8) BuildError!usize {
-    const key = try keyOf(bundle, env, file);
+    return getOrCreateNodeVariant(bundle, env, file, null);
+}
+
+fn getOrCreateNodeVariant(
+    bundle: ?usize,
+    env: ?[]const u8,
+    file: []const u8,
+    variant: ?[]const u8,
+) BuildError!usize {
+    const key = try keyOfVariant(bundle, env, file, variant);
     if (node_by_key.get(key)) |index| return index;
     const index = nodes.items.len;
     try nodes.append(alloc(), .{
@@ -568,6 +605,7 @@ fn getOrCreateNode(bundle: ?usize, env: ?[]const u8, file: []const u8) BuildErro
         .bundle = bundle,
         .env = env,
         .file = file,
+        .variant = variant,
         .kind = if (bundle == null) .external else .{ .module = .{
             .placeholders = std.AutoHashMap(NodeIndex, Placeholder).init(alloc()),
             .specifier_nodes = std.AutoHashMap(NodeIndex, usize).init(alloc()),
@@ -778,6 +816,74 @@ fn validateDefaultInterop() BuildError!void {
     }
 }
 
+/// JSON/text synthetic modules export only `default` (both
+/// proposals). Named imports/re-exports from them are errors,
+/// checked before shaking so the diagnostic names the import.
+fn validateSyntheticExports() BuildError!void {
+    for (nodes.items, 0..) |_, index| {
+        const module = modulePtr(index) orelse continue;
+        if (module.tree == null) continue;
+        for (module.imports) |ref| {
+            if (ref.kind != .static) continue;
+            const target = followReference(ref.target);
+            const synthetic = syntheticTypeOf(target) orelse continue;
+            for (ref.bindings) |binding| {
+                if (binding.type_only) continue;
+                if (std.mem.eql(u8, binding.imported, "default") or
+                    std.mem.eql(u8, binding.imported, "*")) continue;
+                const span = importBindingSpan(module, binding.local) orelse
+                    ast.Span{ .start = 0, .end = 0 };
+                return failAt(
+                    nodes.items[index].file,
+                    module.source,
+                    span,
+                    "Cannot resolve export \"{s}\" of {s} imported by {s}: " ++
+                        "{s} modules have only a default export ({s}). " ++
+                        "Import the default and read the property from it.",
+                    .{
+                        binding.imported,
+                        nodes.items[target].key,
+                        nodes.items[index].key,
+                        @tagName(synthetic),
+                        if (synthetic == .json) "the parsed JSON value" else "the file contents as a string",
+                    },
+                );
+            }
+        }
+        for (module.exports) |ref| {
+            if (ref.type_only or ref.kind != .re_export) continue;
+            const from_name = ref.from_name orelse continue;
+            if (std.mem.eql(u8, from_name, "default")) continue;
+            const from = ref.from orelse continue;
+            const target = followReference(from);
+            const synthetic = syntheticTypeOf(target) orelse continue;
+            const span = importBindingSpan(module, null) orelse
+                ast.Span{ .start = 0, .end = 0 };
+            return failAt(
+                nodes.items[index].file,
+                module.source,
+                span,
+                "Cannot resolve export \"{s}\" of {s} re-exported by {s}: " ++
+                    "{s} modules have only a default export ({s}). " ++
+                    "Re-export the default instead.",
+                .{
+                    from_name,
+                    nodes.items[target].key,
+                    nodes.items[index].key,
+                    @tagName(synthetic),
+                    if (synthetic == .json) "the parsed JSON value" else "the file contents as a string",
+                },
+            );
+        }
+    }
+}
+
+fn syntheticTypeOf(target: usize) ?ModuleType {
+    if (nodes.items[target].kind == .external) return null;
+    const module = modulePtr(target) orelse return null;
+    return module.synthetic_type;
+}
+
 fn isCommonjsWithoutDefault(target: usize) bool {
     if (nodes.items[target].kind == .external) return false;
     const module = modulePtr(target) orelse return false;
@@ -901,6 +1007,20 @@ const Resolved = struct {
     external: bool,
     id: []const u8,
     module_type: ModuleType,
+    /// Resolved by a plugin hook: a plugin-declared json/text
+    /// module type is explicit typing, unlike a bare .json file.
+    from_plugin: bool = false,
+};
+
+/// Import attributes jundle understands: `env` (per-import
+/// environment) and `type` ("json" / "text", per the TC39 JSON
+/// modules and import-text proposals). Unknown attribute keys are
+/// ignored, matching import-attributes host behavior; an unknown
+/// `type` value is an error (see validateTypeAttr).
+const ImportAttrs = struct {
+    env: ?[]const u8 = null,
+    type_: ?[]const u8 = null,
+    type_span: ast.Span = .{ .start = 0, .end = 0 },
 };
 
 /// Plugin virtual id: `\0`-prefixed or scheme (`virtual:thing`).
@@ -998,6 +1118,7 @@ fn resolveSpecifier(
     env: ?[]const u8,
     spec: []const u8,
     importer: []const u8,
+    attrs: ImportAttrs,
 ) BuildError!Resolved {
     const resolution = resolutionFor(bundle, env);
     if (try isExternal(resolution, spec)) {
@@ -1014,7 +1135,19 @@ fn resolveSpecifier(
         try jsonEscape(writer, spec);
         try writer.writeAll(",\"importer\":");
         try jsonEscape(writer, importer);
-        try writer.writeByte('}');
+        try writer.writeAll(",\"attributes\":{");
+        var first_attr = true;
+        if (attrs.type_) |type_value| {
+            try writer.writeAll("\"type\":");
+            try jsonEscape(writer, type_value);
+            first_attr = false;
+        }
+        if (attrs.env) |env_value| {
+            if (!first_attr) try writer.writeByte(',');
+            try writer.writeAll("\"env\":");
+            try jsonEscape(writer, env_value);
+        }
+        try writer.writeAll("}}");
         if (try hostPlugin("resolve", payload.items)) |result| {
             const parsed = std.json.parseFromSlice(Json, alloc(), result, .{}) catch
                 return fail("plugin resolve hook returned invalid JSON", .{});
@@ -1026,6 +1159,7 @@ fn resolveSpecifier(
                 .external = external,
                 .id = id,
                 .module_type = std.meta.stringToEnum(ModuleType, type_name) orelse .module,
+                .from_plugin = true,
             };
         }
     }
@@ -1194,17 +1328,56 @@ fn analyzeRecords(tree: *ast.Tree) BuildError!parser.semantic.module_record.Reco
     return parser.semantic.module_record.collect(tree, &semantic) catch |err| return oom(err);
 }
 
+/// Validate JSON module source (ParseJSONModule is JSON.parse):
+/// duplicate keys keep the last value, as JSON.parse does. On
+/// error, rescan to locate the failure for a path:line:column
+/// diagnostic.
+fn validateJsonModule(file: []const u8, source: []const u8) BuildError!void {
+    _ = std.json.parseFromSliceLeaky(Json, alloc(), source, .{
+        .duplicate_field_behavior = .use_last,
+    }) catch {
+        var scanner = std.json.Scanner.initCompleteInput(alloc(), source);
+        var diagnostics = std.json.Diagnostics{};
+        scanner.enableDiagnostics(&diagnostics);
+        while (true) {
+            const token = scanner.next() catch {
+                return fail(
+                    "{s}:{d}:{d}: invalid JSON module: the file contents are not valid JSON " ++
+                        "(JSON modules are parsed with JSON.parse semantics).",
+                    .{ file, diagnostics.getLine(), diagnostics.getColumn() },
+                );
+            };
+            if (token == .end_of_document) break;
+        }
+        return fail("{s}: invalid JSON module: the file contents are not valid JSON.", .{file});
+    };
+}
+
 /// Load (or return the in-flight/done node for) a module. Sequential
 /// DFS; cycles return the placeholder node (back-edge).
+/// `type_attr` is the import attribute `type` ("json"/"text") when
+/// present: it is authoritative over the resolved module type and
+/// the file extension, per the proposals — the host must parse the
+/// contents as that type. Without it, a bare .json file is an error
+/// (browser behavior), while plugin-declared json/text types are
+/// explicit typing and load as synthetic modules.
 fn loadAndTransform(
     bundle: usize,
     env: ?[]const u8,
     file: []const u8,
     module_type: ModuleType,
     chain: []const usize,
+    type_attr: ?[]const u8,
 ) BuildError!usize {
+    // A plugin-declared json/text type (module_type) and an import
+    // attribute type are the same synthetic-module variant.
+    const variant: ?[]const u8 = type_attr orelse switch (module_type) {
+        .json => "json",
+        .text => "text",
+        else => null,
+    };
     diag_context = null;
-    const index = try getOrCreateNode(bundle, env, file);
+    const index = try getOrCreateNodeVariant(bundle, env, file, variant);
     for (chain) |ancestor| {
         if (ancestor == index) return index;
     }
@@ -1213,6 +1386,25 @@ fn loadAndTransform(
         module.state = .building;
     } else {
         return index; // bare reference node already installed
+    }
+
+    if (type_attr != null and isManifestSpecifier(file)) {
+        return fail(
+            "\"{s}\" is a jundle manifest module and cannot be imported " ++
+                "with {{ type: \"{s}\" }}; remove the type attribute.",
+            .{ file, type_attr.? },
+        );
+    }
+    if (type_attr == null and module_type == .json) {
+        // Reached only for resolver-typed .json files: plugin
+        // resolution rewrites module_type before calling here (see
+        // resolveAndLoad), so this is the bare-import case.
+        return fail(
+            "\"{s}\" is a JSON module and must be imported with a type attribute: " ++
+                "import data from \"{s}\" with {{ type: \"json\" }}. " ++
+                "JSON modules have only a default export, the parsed JSON value.",
+            .{ file, file },
+        );
     }
 
     // Load source.
@@ -1230,14 +1422,16 @@ fn loadAndTransform(
             try writer.writeAll("{\"id\":");
             try jsonEscape(writer, file);
             try writer.writeAll(",\"moduleType\":");
-            try jsonEscape(writer, @tagName(module_type));
+            try jsonEscape(writer, variant orelse @tagName(module_type));
             try writer.writeByte('}');
             if (try hostPlugin("load", payload.items)) |result| {
                 const parsed = std.json.parseFromSlice(Json, alloc(), result, .{}) catch
                     return fail("plugin load hook returned invalid JSON", .{});
                 loaded = jsonString(jsonGet(parsed.value, "content"));
-                if (jsonString(jsonGet(parsed.value, "moduleType"))) |type_name| {
-                    effective_type = std.meta.stringToEnum(ModuleType, type_name) orelse .module;
+                if (type_attr == null) {
+                    if (jsonString(jsonGet(parsed.value, "moduleType"))) |type_name| {
+                        effective_type = std.meta.stringToEnum(ModuleType, type_name) orelse .module;
+                    }
                 }
             }
         }
@@ -1253,12 +1447,34 @@ fn loadAndTransform(
         };
     }
 
-    // Non-JS module types get a synthesized ESM wrapper.
-    if (effective_type == .json) {
-        source = try std.fmt.allocPrint(alloc(), "export default {s};\n", .{source});
-        effective_type = .module;
-    } else if (effective_type == .text) {
-        source = try std.fmt.allocPrint(alloc(), "export default {s};\n", .{try jsonStringLiteral(source)});
+    // JSON/text synthetic modules: default export only. The type
+    // attribute wins over extension and resolved type; a plugin
+    // load hook may also declare json/text. JSON goes through
+    // JSON.parse at runtime so semantics match ParseJSONModule
+    // exactly (e.g. "__proto__" is an own property, not a
+    // prototype mutation, as an object literal would do).
+    const synthetic: ?ModuleType = if (variant) |v|
+        std.meta.stringToEnum(ModuleType, v)
+    else if (effective_type == .json or effective_type == .text)
+        effective_type
+    else
+        null;
+    if (synthetic) |synthetic_type| {
+        if (modulePtr(index)) |module| module.synthetic_type = synthetic_type;
+        if (synthetic_type == .json) {
+            try validateJsonModule(file, source);
+            source = try std.fmt.allocPrint(
+                alloc(),
+                "export default JSON.parse({s});\n",
+                .{try jsonStringLiteral(source)},
+            );
+        } else {
+            source = try std.fmt.allocPrint(
+                alloc(),
+                "export default {s};\n",
+                .{try jsonStringLiteral(source)},
+            );
+        }
         effective_type = .module;
     } else if (std.mem.endsWith(u8, file, ".css")) {
         // Matches jundle-js today: CSS parses to an empty program.
@@ -1269,7 +1485,7 @@ fn loadAndTransform(
 
     const tree = try alloc().create(ast.Tree);
     tree.* = parser.parse(alloc(), source, .{
-        .lang = .fromPath(file),
+        .lang = if (synthetic != null) .js else .fromPath(file),
         .source_type = .module,
         .preserve_parens = false,
     }) catch |err| return oom(err);
@@ -1358,25 +1574,48 @@ fn resolveAndLoad(
     spec: []const u8,
     importer: []const u8,
     chain: []const usize,
+    attrs: ImportAttrs,
 ) BuildError!usize {
     // Graph-ID fast path.
     if (parseKey(spec)) |parsed| {
-        const key = try keyOf(parsed.bundle, parsed.env, parsed.file);
+        const key = try keyOfVariant(parsed.bundle, parsed.env, parsed.file, parsed.variant);
         if (node_by_key.get(key)) |existing| {
             if (nodes.items[existing].kind == .module and
                 modulePtr(existing).?.state == .building and
                 modulePtr(existing).?.tree == null)
             {
-                return loadAndTransform(parsed.bundle.?, parsed.env, parsed.file, .module, chain);
+                return loadAndTransform(
+                    parsed.bundle.?,
+                    parsed.env,
+                    parsed.file,
+                    .module,
+                    chain,
+                    parsed.variant,
+                );
             }
             return existing;
         }
     }
-    const resolved = try resolveSpecifier(bundle, env, spec, importer);
+    const resolved = try resolveSpecifier(bundle, env, spec, importer, attrs);
     if (resolved.external) {
         return getOrCreateNode(null, null, resolved.id);
     }
-    return loadAndTransform(bundle, env, resolved.id, resolved.module_type, chain);
+    // Plugin-declared json/text is explicit typing: load it as that
+    // synthetic variant even without a type attribute. A bare .json
+    // file (resolver-typed, no attribute) errors in loadAndTransform.
+    if (attrs.type_ == null and resolved.from_plugin and
+        (resolved.module_type == .json or resolved.module_type == .text))
+    {
+        return loadAndTransform(
+            bundle,
+            env,
+            resolved.id,
+            .module,
+            chain,
+            @tagName(resolved.module_type),
+        );
+    }
+    return loadAndTransform(bundle, env, resolved.id, resolved.module_type, chain, attrs.type_);
 }
 
 fn manifestGate(spec: []const u8, bundle: usize, env: ?[]const u8) BuildError!void {
@@ -1409,27 +1648,170 @@ fn manifestGate(spec: []const u8, bundle: usize, env: ?[]const u8) BuildError!vo
     }
 }
 
-fn importAttributes(tree: *ast.Tree, decl_node: NodeIndex) ?[]const u8 {
+fn importAttributes(tree: *ast.Tree, decl_node: NodeIndex) ImportAttrs {
     const decl = switch (tree.data(decl_node)) {
         .import_declaration => |d| d,
         .export_named_declaration => |d| return importAttributesFrom(tree, d.attributes),
         .export_all_declaration => |d| return importAttributesFrom(tree, d.attributes),
-        else => return null,
+        else => return .{},
     };
     return importAttributesFrom(tree, decl.attributes);
 }
 
-fn importAttributesFrom(tree: *ast.Tree, attributes: ast.IndexRange) ?[]const u8 {
+fn importAttributesFrom(tree: *ast.Tree, attributes: ast.IndexRange) ImportAttrs {
+    var attrs: ImportAttrs = .{};
     for (tree.extra(attributes)) |attr_node| {
         const attr = switch (tree.data(attr_node)) {
             .import_attribute => |a| a,
             else => continue,
         };
-        if (std.mem.eql(u8, nodeName(tree, attr.key), "env")) {
-            return nodeName(tree, attr.value);
+        const key = nodeName(tree, attr.key);
+        if (std.mem.eql(u8, key, "env")) {
+            attrs.env = nodeName(tree, attr.value);
+        } else if (std.mem.eql(u8, key, "type")) {
+            attrs.type_ = nodeName(tree, attr.value);
+            attrs.type_span = tree.span(attr.value);
         }
     }
-    return null;
+    return attrs;
+}
+
+/// Only "json" and "text" type attributes are supported (the TC39
+/// JSON modules and import-text proposals). Anything else is a
+/// detailed error at the attribute value, as hosts reject unknown
+/// type values rather than ignoring them.
+fn validateTypeAttr(attrs: ImportAttrs, file: []const u8, source: []const u8) BuildError!void {
+    const type_value = attrs.type_ orelse return;
+    if (std.mem.eql(u8, type_value, "json") or std.mem.eql(u8, type_value, "text")) return;
+    return failAt(
+        file,
+        source,
+        attrs.type_span,
+        "unsupported import attribute type \"{s}\": supported types are \"json\" " ++
+            "(JSON modules) and \"text\" (import text). Remove the type attribute " ++
+            "to import the module as JavaScript.",
+        .{type_value},
+    );
+}
+
+/// Attributes of a dynamic import's options argument:
+/// import(spec, { with: { type: "json", env: "..." } }). The
+/// options must be statically analyzable object literals — the
+/// bundler has to know the module type at build time.
+fn dynamicImportAttrs(
+    tree: *ast.Tree,
+    expr: ast.ImportExpression,
+    file: []const u8,
+    source: []const u8,
+) BuildError!ImportAttrs {
+    if (expr.options == .null) return .{};
+    const options = switch (tree.data(expr.options)) {
+        .object_expression => |o| o,
+        else => return failAt(
+            file,
+            source,
+            tree.span(expr.options),
+            "dynamic import options must be an object literal so import " ++
+                "attributes (with: {{ type: \"json\" }}) are known at build time.",
+            .{},
+        ),
+    };
+    var attrs: ImportAttrs = .{};
+    for (tree.extra(options.properties)) |prop_node| {
+        const prop = switch (tree.data(prop_node)) {
+            .object_property => |prop| prop,
+            else => return failAt(
+                file,
+                source,
+                tree.span(prop_node),
+                "dynamic import options must be a plain object literal " ++
+                    "(no spread) so import attributes are known at build time.",
+                .{},
+            ),
+        };
+        if (prop.computed or !std.mem.eql(u8, nodeName(tree, prop.key), "with")) continue;
+        const with_object = switch (tree.data(prop.value)) {
+            .object_expression => |o| o,
+            else => return failAt(
+                file,
+                source,
+                tree.span(prop.value),
+                "dynamic import \"with\" attributes must be an object literal " ++
+                    "with string values, e.g. {{ with: {{ type: \"json\" }} }}.",
+                .{},
+            ),
+        };
+        for (tree.extra(with_object.properties)) |attr_node| {
+            const attr = switch (tree.data(attr_node)) {
+                .object_property => |a| a,
+                else => return failAt(
+                    file,
+                    source,
+                    tree.span(attr_node),
+                    "dynamic import \"with\" attributes must be plain " ++
+                        "key/value pairs with string values.",
+                    .{},
+                ),
+            };
+            if (attr.computed) continue;
+            const key = nodeName(tree, attr.key);
+            const is_env = std.mem.eql(u8, key, "env");
+            const is_type = std.mem.eql(u8, key, "type");
+            if (!is_env and !is_type) continue;
+            if (tree.data(attr.value) != .string_literal) {
+                return failAt(
+                    file,
+                    source,
+                    tree.span(attr.value),
+                    "import attribute \"{s}\" must be a string literal.",
+                    .{key},
+                );
+            }
+            if (is_env) {
+                attrs.env = nodeName(tree, attr.value);
+            } else {
+                attrs.type_ = nodeName(tree, attr.value);
+                attrs.type_span = tree.span(attr.value);
+            }
+        }
+    }
+    return attrs;
+}
+
+/// Remove the `with` property from a dynamic import's options once
+/// the target is bundled internally: the emitted chunk is plain
+/// JavaScript, so a leftover type attribute would fail at runtime.
+fn stripDynamicImportAttrs(tree: *ast.Tree, expr_node: NodeIndex) BuildError!void {
+    const expr = switch (tree.data(expr_node)) {
+        .import_expression => |e| e,
+        else => return,
+    };
+    if (expr.options == .null) return;
+    const options = switch (tree.data(expr.options)) {
+        .object_expression => |o| o,
+        else => return,
+    };
+    var kept: std.ArrayList(NodeIndex) = .empty;
+    for (tree.extra(options.properties)) |prop_node| {
+        const prop = switch (tree.data(prop_node)) {
+            .object_property => |prop| prop,
+            else => {
+                try kept.append(alloc(), prop_node);
+                continue;
+            },
+        };
+        if (!prop.computed and std.mem.eql(u8, nodeName(tree, prop.key), "with")) continue;
+        try kept.append(alloc(), prop_node);
+    }
+    if (kept.items.len == 0) {
+        var updated = expr;
+        updated.options = .null;
+        tree.setData(expr_node, .{ .import_expression = updated });
+    } else {
+        tree.setData(expr.options, .{ .object_expression = .{
+            .properties = try tree.addExtra(kept.items),
+        } });
+    }
 }
 
 /// Namespace re-export desugar: `export * as ns from "m"` ->
@@ -1559,7 +1941,7 @@ fn buildParsedModule(
                 if (!std.mem.eql(u8, config.bundles[bundle].name, config.client_bundle)) {
                     const client_bundle = bundleIndex(config.client_bundle) orelse
                         return fail("No client bundle \"{s}\" configured.", .{config.client_bundle});
-                    const target = try loadAndTransform(client_bundle, null, file, .module, chain);
+                    const target = try loadAndTransform(client_bundle, null, file, .module, chain, null);
                     try addToBundleList(&config.bundles[client_bundle].entry_nodes, target);
                     // Install bare client-entry reference here.
                     nodes.items[index].kind = .{ .client_entry = target };
@@ -1818,14 +2200,14 @@ fn routeCrossContext(
         .{ target_context, if (is_client_directive) "use client" else "use server", file },
     );
 
-    const split = try loadAndTransform(tb, target_env, file, .module, chain);
+    const split = try loadAndTransform(tb, target_env, file, .module, chain, null);
     try markSplitPoint(split);
 
     // Canonical copy (client asset / server copy).
     if (tb != canonical or target_env != null) {
         if (contextFor(canonical, null)) |ctx| {
             if (std.mem.eql(u8, ctx, target_context)) {
-                const canonical_copy = try loadAndTransform(canonical, null, file, .module, chain);
+                const canonical_copy = try loadAndTransform(canonical, null, file, .module, chain, null);
                 try markSplitPoint(canonical_copy);
             }
         }
@@ -2391,10 +2773,12 @@ fn linkModule(
             try strip.put(stmt, {});
             continue;
         }
-        const effective_env = importAttributes(tree, stmt) orelse env;
+        const attrs = importAttributes(tree, stmt);
+        try validateTypeAttr(attrs, file, modulePtr(index).?.source);
+        const effective_env = attrs.env orelse env;
         diag_context = .{ .file = file, .source = modulePtr(index).?.source, .span = tree.span(decl.source) };
         try manifestGate(spec, bundle, effective_env);
-        const target = try resolveAndLoad(bundle, effective_env, spec, file, chain);
+        const target = try resolveAndLoad(bundle, effective_env, spec, file, chain, attrs);
         diag_context = null;
         // Side-effect client-entry erasure (non-client bundle).
         if (bindings.items.len == 0 and
@@ -2427,8 +2811,21 @@ fn linkModule(
     for (records.imports) |record| {
         if (record.kind != .dynamic and record.kind != .require) continue;
         const spec = tree.string(record.specifier);
+        const attrs: ImportAttrs = if (record.kind == .dynamic)
+            switch (tree.data(record.node)) {
+                .import_expression => |expr| try dynamicImportAttrs(
+                    tree,
+                    expr,
+                    file,
+                    modulePtr(index).?.source,
+                ),
+                else => .{},
+            }
+        else
+            .{};
+        try validateTypeAttr(attrs, file, modulePtr(index).?.source);
         diag_context = .{ .file = file, .source = modulePtr(index).?.source, .span = tree.span(record.node) };
-        const target = try resolveAndLoad(bundle, env, spec, file, chain);
+        const target = try resolveAndLoad(bundle, attrs.env orelse env, spec, file, chain, attrs);
         diag_context = null;
         // Record the specifier literal for emission rewriting, and
         // rewrite it to the graph key unless external.
@@ -2438,6 +2835,7 @@ fn linkModule(
                     try modulePtr(index).?.specifier_nodes.put(expr.source, target);
                     if (nodes.items[target].kind != .external) {
                         try setStringLiteral(tree, expr.source, nodes.items[target].key);
+                        try stripDynamicImportAttrs(tree, record.node);
                     }
                 }
             },
@@ -2485,8 +2883,37 @@ fn linkModule(
             .type_only = record.type_only,
         };
         if (!record.type_only and specifier.len > 0) {
+            // Attributes live on the containing declaration; the
+            // record node is the declaration (star/namespace) or one
+            // of its specifiers (named re-export).
+            var attrs: ImportAttrs = .{};
+            var decl_stmt: ?NodeIndex = null;
+            for (bodyOf(tree)) |stmt| {
+                const contains = stmt == record.node or blk: {
+                    const specifiers = switch (tree.data(stmt)) {
+                        .export_named_declaration => |decl| decl.specifiers,
+                        else => break :blk false,
+                    };
+                    for (tree.extra(specifiers)) |spec_node| {
+                        if (spec_node == record.node) break :blk true;
+                    }
+                    break :blk false;
+                };
+                if (!contains) continue;
+                decl_stmt = stmt;
+                attrs = importAttributes(tree, stmt);
+                break;
+            }
+            try validateTypeAttr(attrs, file, modulePtr(index).?.source);
             diag_context = .{ .file = file, .source = modulePtr(index).?.source, .span = tree.span(record.node) };
-            const target = try resolveAndLoad(bundle, env, specifier, file, chain);
+            const target = try resolveAndLoad(
+                bundle,
+                attrs.env orelse env,
+                specifier,
+                file,
+                chain,
+                attrs,
+            );
             diag_context = null;
             ref.from = target;
             try refs.append(alloc(), .{
@@ -2496,19 +2923,15 @@ fn linkModule(
             });
             // Rewrite declaration source unless external.
             if (nodes.items[target].kind != .external) {
-                for (bodyOf(tree)) |stmt| {
+                if (decl_stmt) |stmt| {
                     switch (tree.data(stmt)) {
                         .export_named_declaration => |decl| {
-                            if (decl.source != .null and
-                                std.mem.eql(u8, nodeName(tree, decl.source), specifier))
-                            {
+                            if (decl.source != .null) {
                                 try setStringLiteral(tree, decl.source, nodes.items[target].key);
                             }
                         },
                         .export_all_declaration => |decl| {
-                            if (std.mem.eql(u8, nodeName(tree, decl.source), specifier)) {
-                                try setStringLiteral(tree, decl.source, nodes.items[target].key);
-                            }
+                            try setStringLiteral(tree, decl.source, nodes.items[target].key);
                         },
                         else => {},
                     }
@@ -5624,7 +6047,7 @@ fn rewriteDeclarations(chunk_index: usize, index: usize) BuildError!void {
                     // Unmatched: keep, but never emit a graph key.
                     const source = nodeName(tree, decl.source);
                     if (parseKey(source)) |parsed| {
-                        const key = try keyOf(parsed.bundle, parsed.env, parsed.file);
+                        const key = try keyOfVariant(parsed.bundle, parsed.env, parsed.file, parsed.variant);
                         if (node_by_key.get(key)) |target_node| {
                             const target = followReference(target_node);
                             if (module_chunk.get(target)) |target_chunk| {
@@ -6456,7 +6879,7 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
     // PORT.md §10.1).
     for (config.bundles, 0..) |*bundle, bundle_idx| {
         for (bundle.entries) |entry| {
-            const resolved = try resolveSpecifier(bundle_idx, entry.environment, entry.request, "");
+            const resolved = try resolveSpecifier(bundle_idx, entry.environment, entry.request, "", .{});
             if (resolved.external) {
                 return fail(
                     "Entry \"{s}\" in bundle \"{s}\" must not resolve to an external module.",
@@ -6469,12 +6892,14 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
                 resolved.id,
                 resolved.module_type,
                 &.{},
+                null,
             );
             try addToBundleList(&config.bundles[bundle_idx].entry_nodes, followReference(index));
         }
     }
 
     try validateDefaultInterop();
+    try validateSyntheticExports();
     if (config.treeshake) try shake();
     try chunkAll();
     try generateManifestModules();

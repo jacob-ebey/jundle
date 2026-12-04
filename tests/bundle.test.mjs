@@ -488,3 +488,265 @@ test("CommonJS without the cjs plugin fails with a hint to add it", async (t) =>
       "to bundle CommonJS modules, or mark it external.",
   });
 });
+
+test("JSON import attribute gives the parsed value as default export", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js":
+      'import data from "./data.json" with { type: "json" };\nexport const out = data;\n',
+    "src/data.json": '{"name":"jundle","count":3,"nested":[true,null]}',
+  });
+
+  // Act
+  const result = await buildMain(root);
+  const entry = await importEntry(root, result);
+
+  // Assert
+  assert.deepEqual(entry.out, { name: "jundle", count: 3, nested: [true, null] });
+});
+
+test("JSON module keeps __proto__ as an own property like JSON.parse", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js":
+      'import data from "./data.json" with { type: "json" };\n' +
+      "export const own = Object.prototype.hasOwnProperty.call(data, '__proto__');\n" +
+      "export const value = data.__proto__.polluted;\n",
+    "src/data.json": '{"__proto__":{"polluted":"no"}}',
+  });
+
+  // Act
+  const result = await buildMain(root);
+  const entry = await importEntry(root, result);
+
+  // Assert
+  assert.equal(entry.own, true);
+  assert.equal(entry.value, "no");
+  assert.equal({}.polluted, undefined);
+});
+
+test("JSON type attribute parses contents regardless of extension", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js":
+      'import data from "./data.js" with { type: "json" };\nexport const out = data.answer;\n',
+    "src/data.js": '{"answer":42}',
+  });
+
+  // Act
+  const result = await buildMain(root);
+  const entry = await importEntry(root, result);
+
+  // Assert
+  assert.equal(entry.out, 42);
+});
+
+test("importing JSON without the type attribute fails with a hint", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js": 'import data from "./data.json";\nexport const out = data;\n',
+    "src/data.json": '{"answer":42}',
+  });
+
+  // Act / Assert
+  await assert.rejects(buildMain(root), {
+    message:
+      '"src/data.json" is a JSON module and must be imported with a type attribute: ' +
+      'import data from "src/data.json" with { type: "json" }. ' +
+      "JSON modules have only a default export, the parsed JSON value.",
+  });
+});
+
+test("invalid JSON fails with a located error", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js":
+      'import data from "./data.json" with { type: "json" };\nexport const out = data;\n',
+    "src/data.json": '{\n  "answer": 42,\n}',
+  });
+
+  // Act / Assert
+  await assert.rejects(buildMain(root), {
+    message:
+      "src/data.json:3:1: invalid JSON module: the file contents are not valid JSON " +
+      "(JSON modules are parsed with JSON.parse semantics).",
+  });
+});
+
+test("named import from a JSON module fails because only default exists", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js":
+      'import { answer } from "./data.json" with { type: "json" };\nexport const out = answer;\n',
+    "src/data.json": '{"answer":42}',
+  });
+
+  // Act / Assert
+  await assert.rejects(buildMain(root), {
+    message:
+      'src/index.js:1:10: Cannot resolve export "answer" of main::src/data.json?type=json ' +
+      "imported by main::src/index.js: json modules have only a default export " +
+      "(the parsed JSON value). Import the default and read the property from it.",
+  });
+});
+
+test("text import attribute gives the file contents as default export", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js":
+      'import text from "./note.txt" with { type: "text" };\nexport const out = text;\n',
+    "src/note.txt": "hello\n\"quoted\" \\ text\n",
+  });
+
+  // Act
+  const result = await buildMain(root);
+  const entry = await importEntry(root, result);
+
+  // Assert
+  assert.equal(entry.out, "hello\n\"quoted\" \\ text\n");
+});
+
+test("same file imported as JSON and as text is two modules", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js":
+      'import data from "./data.json" with { type: "json" };\n' +
+      'import text from "./data.json" with { type: "text" };\n' +
+      "export const out = [data.answer, text];\n",
+    "src/data.json": '{"answer":42}',
+  });
+
+  // Act
+  const result = await buildMain(root);
+  const entry = await importEntry(root, result);
+
+  // Assert
+  assert.deepEqual(entry.out, [42, '{"answer":42}']);
+  assert.deepEqual(entryChunk(result).modules, [
+    "main::src/index.js",
+    "main::src/data.json?type=text",
+    "main::src/data.json?type=json",
+  ]);
+});
+
+test("unknown import attribute type fails with a located error", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js":
+      'import data from "./data.json" with { type: "yaml" };\nexport const out = data;\n',
+    "src/data.json": '{"answer":42}',
+  });
+
+  // Act / Assert
+  await assert.rejects(buildMain(root), {
+    message:
+      'src/index.js:1:45: unsupported import attribute type "yaml": supported types ' +
+      'are "json" (JSON modules) and "text" (import text). Remove the type ' +
+      "attribute to import the module as JavaScript.",
+  });
+});
+
+test("re-exporting a JSON default export works with the type attribute", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js": 'export { default as data } from "./data.json" with { type: "json" };\n',
+    "src/data.json": '{"answer":42}',
+  });
+
+  // Act
+  const result = await buildMain(root);
+  const entry = await importEntry(root, result);
+
+  // Assert
+  assert.deepEqual(entry.data, { answer: 42 });
+});
+
+test("dynamic import with JSON type attribute resolves to the parsed value", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js":
+      'export const load = () => import("./data.json", { with: { type: "json" } });\n',
+    "src/data.json": '{"answer":42}',
+  });
+
+  // Act
+  const result = await buildMain(root);
+  const entry = await importEntry(root, result);
+  const loaded = await entry.load();
+
+  // Assert
+  assert.deepEqual(loaded.default, { answer: 42 });
+});
+
+test("dynamic import with text type attribute resolves to the contents", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js":
+      'export const load = () => import("./note.txt", { with: { type: "text" } });\n',
+    "src/note.txt": "dynamic text",
+  });
+
+  // Act
+  const result = await buildMain(root);
+  const entry = await importEntry(root, result);
+  const loaded = await entry.load();
+
+  // Assert
+  assert.equal(loaded.default, "dynamic text");
+});
+
+test("type and env import attributes coexist", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js":
+      'import data from "./data.json" with { type: "json", env: "alt" };\nexport const out = data.answer;\n',
+    "src/data.json": '{"answer":42}',
+  });
+
+  // Act
+  const result = await build({
+    root,
+    bundles: {
+      main: {
+        entries: ["./src/index.js"],
+        platform: "node",
+        graph: { environments: { alt: {} } },
+      },
+    },
+  });
+  const entry = await importEntry(root, result);
+
+  // Assert
+  assert.equal(entry.out, 42);
+  assert.deepEqual(entryChunk(result).modules, [
+    "main::src/index.js",
+    "main:alt::src/data.json?type=json",
+  ]);
+});
+
+test("external JSON import keeps its type attribute for the runtime", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js":
+      'import data from "pkg/data.json" with { type: "json" };\nexport const out = data.answer;\n',
+    "node_modules/pkg/package.json":
+      '{"name":"pkg","type":"module","exports":{"./data.json":"./data.json"}}',
+    "node_modules/pkg/data.json": '{"answer":42}',
+  });
+
+  // Act
+  const result = await build({
+    root,
+    bundles: {
+      main: {
+        entries: ["./src/index.js"],
+        platform: "node",
+        graph: { resolution: { externals: ["pkg"] } },
+      },
+    },
+  });
+  const entry = await importEntry(root, result);
+
+  // Assert
+  assert.equal(entry.out, 42);
+});
