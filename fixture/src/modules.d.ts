@@ -1,3 +1,9 @@
+declare module "*.module.css" {
+  export const button: string;
+  export const counter: string;
+  export const name: string;
+}
+
 declare module "*.css";
 
 declare module "*.json" {

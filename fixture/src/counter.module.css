@@ -1,0 +1,14 @@
+.counter {
+  display: grid;
+  gap: 0.5rem;
+  justify-items: start;
+}
+
+.button {
+  font: inherit;
+  padding: 0.25rem 0.75rem;
+}
+
+.name {
+  margin: 0;
+}
