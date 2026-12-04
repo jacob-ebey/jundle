@@ -263,6 +263,85 @@ fn lossyUtf8(allocator: std.mem.Allocator, data: []const u8) ![]const u8 {
     return out.items;
 }
 
+/// Read a whole file without `std.Io.Dir.readFileAlloc`'s
+/// fstat: that stats the opened file to size its buffer, one
+/// extra syscall per module (statx was ~1/module in strace,
+/// level with openat). Open + read loop instead: the first
+/// read lands in a stack buffer, so the common small module
+/// is open/read/close with an exact-size copy out, and only
+/// larger files grow a heap buffer. A short read is EOF, as
+/// it is for regular files (the only kind module/package
+/// loading reads; a directory still errors IsDir from the
+/// read, matching readFileAlloc on POSIX, and from the open
+/// on Windows where allow_directory=false is free).
+/// `limit` (package.json) returns error.StreamTooLong past
+/// the cap, as the limited readFileAlloc did.
+pub fn readFileAlloc(
+    allocator: std.mem.Allocator,
+    dir: std.Io.Dir,
+    sub_path: []const u8,
+    limit: ?usize,
+) ![]u8 {
+    const builtin = @import("builtin");
+    var file = try dir.openFile(io(), sub_path, .{
+        .allow_directory = builtin.os.tag != .windows,
+    });
+    defer file.close(io());
+    var stack_buf: [8192]u8 = undefined;
+    const first = file.readStreaming(io(), &.{&stack_buf}) catch |err| switch (err) {
+        error.EndOfStream => return allocator.dupe(u8, ""),
+        else => |e| return e,
+    };
+    if (limit) |cap| {
+        if (first > cap) return error.StreamTooLong;
+    }
+    if (first < stack_buf.len) {
+        return allocator.dupe(u8, stack_buf[0..first]);
+    }
+    var list: std.ArrayList(u8) = .empty;
+    try list.appendSlice(allocator, &stack_buf);
+    while (true) {
+        try list.ensureUnusedCapacity(allocator, 8192);
+        const spare = list.unusedCapacitySlice();
+        const n = file.readStreaming(io(), &.{spare}) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => |e| return e,
+        };
+        list.items.len += n;
+        if (limit) |cap| {
+            if (list.items.len > cap) return error.StreamTooLong;
+        }
+        if (n < spare.len) break;
+    }
+    return list.items;
+}
+
+/// Per-thread cached handle for the build root, so loading a
+/// module is an openat relative to the root instead of a full
+/// absolute-path traversal (and a path.resolve allocation)
+/// per file, with no lock on the hot path: the previous
+/// shared handle took a mutex per loadFile, contended by
+/// every discovery worker. Each thread opens its own handle
+/// once (the root is fixed within a build); a different root
+/// closes and reopens. Handles are left open at thread exit;
+/// the core is one build per process.
+threadlocal var root_dir_cached: ?std.Io.Dir = null;
+threadlocal var root_dir_root: []const u8 = "";
+
+fn rootDir(root: []const u8) ?std.Io.Dir {
+    if (root_dir_cached) |dir| {
+        if (std.mem.eql(u8, root_dir_root, root)) return dir;
+        dir.close(io());
+        root_dir_cached = null;
+        std.heap.smp_allocator.free(root_dir_root);
+        root_dir_root = "";
+    }
+    const dir = std.Io.Dir.openDirAbsolute(io(), root, .{}) catch return null;
+    root_dir_root = std.heap.smp_allocator.dupe(u8, root) catch "";
+    root_dir_cached = dir;
+    return dir;
+}
+
 /// Read `path` (root-relative, or absolute) natively. Null when
 /// the file does not exist / is not a file (ENOENT/ENOTDIR/EISDIR,
 /// as the host's loadFile returned null) or the id cannot be a
@@ -274,30 +353,6 @@ fn lossyUtf8(allocator: std.mem.Allocator, data: []const u8) ![]const u8 {
 /// Profiled under file_load: native open/read/close plus
 /// UTF-8 validation, cumulative across discovery threads (so
 /// it can exceed wall time; it is not host RPC).
-var root_dir_mutex: std.Io.Mutex = .init;
-var root_dir_cached: ?std.Io.Dir = null;
-var root_dir_root: []const u8 = "";
-
-/// Cached handle for the build root, so loading a module is an
-/// openat relative to the root instead of a full absolute-path
-/// traversal (and a path.resolve allocation) per file. The root
-/// is fixed within a build; a different root closes and
-/// reopens. The returned handle is used outside the lock —
-/// safe because the root cannot change while a build runs.
-fn rootDir(root: []const u8) ?std.Io.Dir {
-    root_dir_mutex.lockUncancelable(io());
-    defer root_dir_mutex.unlock(io());
-    if (root_dir_cached) |dir| {
-        if (std.mem.eql(u8, root_dir_root, root)) return dir;
-        dir.close(io());
-        root_dir_cached = null;
-    }
-    const dir = std.Io.Dir.openDirAbsolute(io(), root, .{}) catch return null;
-    root_dir_root = std.heap.smp_allocator.dupe(u8, root) catch "";
-    root_dir_cached = dir;
-    return dir;
-}
-
 pub fn loadFile(allocator: std.mem.Allocator, root: []const u8, path: []const u8) ?[]const u8 {
     const start = profile.begin();
     defer profile.end(.file_load, start);
@@ -312,7 +367,7 @@ pub fn loadFile(allocator: std.mem.Allocator, root: []const u8, path: []const u8
             pending_error = "out of memory";
             return null;
         };
-    const data = dir.readFileAlloc(io(), sub_path, allocator, .unlimited) catch |err| switch (err) {
+    const data = readFileAlloc(allocator, dir, sub_path, null) catch |err| switch (err) {
         error.FileNotFound, error.NotDir, error.IsDir => return null,
         error.OutOfMemory => {
             pending_error = "out of memory";

@@ -1,0 +1,57 @@
+//! Spinlock for short critical sections (cache map get/put,
+//! name claiming): sections that never wait, never do I/O, and
+//! hold for at most a hash-map operation.
+//!
+//! `std.Io.Mutex` is already futex-free when uncontended, but
+//! every contended acquisition is a futex wait/wake pair, and
+//! the resolver/graph caches are contended constantly at 10k+
+//! modules with a worker per core: futex was the dominant
+//! syscall in strace and system time exceeded user time on
+//! macOS. Spinning (then yielding) trades a bounded amount of
+//! user CPU for those syscalls; the holder is running on
+//! another core and releases within nanoseconds-to-microseconds,
+//! so the spin almost always wins before the first yield.
+//! Threads that block waiting for work (the discovery queue)
+//! sleep on a futex epoch word under this lock (DiscoveryCond
+//! in graph.zig), so only actual waiting is a syscall.
+//!
+//! The lock word is cache-line aligned so adjacent locks (the
+//! resolver's per-cache mutexes, graph cache shards) do not
+//! false-share a line: with every worker hammering different
+//! caches, a shared line would bounce between cores on every
+//! acquisition even without logical contention.
+
+const std = @import("std");
+
+pub const Mutex = struct {
+    inner: std.atomic.Mutex align(std.atomic.cache_line) = .unlocked,
+
+    pub const init: Mutex = .{};
+
+    pub fn lock(self: *Mutex) void {
+        if (self.inner.tryLock()) return;
+        // Test-and-test-and-set: spin on a plain load so
+        // waiters do not bounce the line with failed cmpxchgs,
+        // and only attempt acquisition once it looks free.
+        var spins: usize = 0;
+        while (true) {
+            while (@atomicLoad(std.atomic.Mutex, &self.inner, .monotonic) == .locked) {
+                if (spins < 128) {
+                    std.atomic.spinLoopHint();
+                    spins += 1;
+                } else {
+                    // The holder may have been preempted (more
+                    // workers than cores, or a map growth mmap
+                    // inside the section): yield instead of
+                    // burning a core it could run on.
+                    std.Thread.yield() catch {};
+                }
+            }
+            if (self.inner.tryLock()) return;
+        }
+    }
+
+    pub fn unlock(self: *Mutex) void {
+        self.inner.unlock();
+    }
+};

@@ -26,6 +26,7 @@ const transforms = @import("transforms.zig");
 const cjs = @import("cjs.zig");
 const regex = @import("regex.zig");
 const resolver_mod = @import("resolver.zig");
+const spin = @import("spin.zig");
 
 const Allocator = std.mem.Allocator;
 const NodeIndex = ast.NodeIndex;
@@ -45,16 +46,18 @@ threadlocal var last_error: []const u8 = "";
 /// so arenas are retained until the next build resets them.
 threadlocal var worker_arena: ?*std.heap.ArenaAllocator = null;
 var worker_arenas: std.ArrayList(*std.heap.ArenaAllocator) = .empty;
-var worker_arenas_mutex: std.atomic.Mutex = .unlocked;
+var worker_arenas_mutex: spin.Mutex = .init;
 
 fn alloc() Allocator {
     if (worker_arena) |arena| return arena.allocator();
     return arena_state.?.allocator();
 }
 
-/// Io handle for mutex/condition futex waits (same global the
-/// host file I/O uses; futex wake/wait is OS-level, so it works
-/// across the discovery worker threads).
+/// Io handle for the discovery queue's condition futex
+/// waits (the one place threads block waiting for work;
+/// critical sections use spin.Mutex). Same global the host
+/// file I/O uses; futex wake/wait is OS-level, so it works
+/// across the discovery worker threads.
 fn syncIo() std.Io {
     return std.Io.Threaded.global_single_threaded.io();
 }
@@ -90,7 +93,7 @@ fn parallelFor(
             const arena = std.heap.smp_allocator.create(std.heap.ArenaAllocator) catch return;
             arena.* = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
             {
-                while (!worker_arenas_mutex.tryLock()) std.Thread.yield() catch {};
+                worker_arenas_mutex.lock();
                 defer worker_arenas_mutex.unlock();
                 worker_arenas.append(std.heap.smp_allocator, arena) catch {};
             }
@@ -749,16 +752,17 @@ const Node = struct {
 var nodes: std.ArrayList(Node) = .empty;
 var node_by_key: std.StringHashMap(usize) = undefined;
 var client_entry_imports: std.AutoHashMap(usize, std.ArrayList(usize)) = undefined;
-/// Sharded string cache: 32 independently locked maps, so
-/// discovery workers contend only on same-shard keys and never
-/// hold a lock across file/resolver work. Map buckets use the
-/// thread-safe smp allocator; keys/values live in retained
+/// Sharded string cache: 32 independently spinlocked maps
+/// (see spin.zig), so discovery workers contend only on
+/// same-shard keys and never hold a lock across file/resolver
+/// work. Map buckets use the thread-safe smp allocator;
+/// keys/values live in retained
 /// per-thread arenas until the next build reset.
 fn ShardedCache(comptime V: type) type {
     return struct {
         const Self = @This();
         const Shard = struct {
-            mutex: std.Io.Mutex = .init,
+            mutex: spin.Mutex = .init,
             map: std.StringHashMap(V) = undefined,
         };
         shards: [32]Shard = @splat(.{}),
@@ -777,16 +781,16 @@ fn ShardedCache(comptime V: type) type {
         }
         fn get(self: *Self, key: []const u8) ?V {
             const shard = self.shardFor(key);
-            shard.mutex.lockUncancelable(syncIo());
-            defer shard.mutex.unlock(syncIo());
+            shard.mutex.lock();
+            defer shard.mutex.unlock();
             return shard.map.get(key);
         }
         /// Insert if absent; returns the stored value (an
         /// existing entry wins a race).
         fn putIfAbsent(self: *Self, key: []const u8, value: V) V {
             const shard = self.shardFor(key);
-            shard.mutex.lockUncancelable(syncIo());
-            defer shard.mutex.unlock(syncIo());
+            shard.mutex.lock();
+            defer shard.mutex.unlock();
             if (shard.map.get(key)) |existing| return existing;
             shard.map.put(key, value) catch {};
             return value;
@@ -1728,9 +1732,77 @@ const DiscoveryJob = struct {
 var discovery_queue: std.ArrayList(DiscoveryJob) = .empty;
 var discovery_queue_head: usize = 0;
 var discovery_seen: std.StringHashMap(void) = undefined;
-var discovery_mutex: std.Io.Mutex = .init;
-var discovery_work_cond: std.Io.Condition = .init;
-var discovery_done_cond: std.Io.Condition = .init;
+var discovery_mutex: spin.Mutex = .init;
+var discovery_work_cond: DiscoveryCond = .{};
+var discovery_done_cond: DiscoveryCond = .{};
+
+/// Condition variable on the discovery spinlock: futex sleep
+/// on an epoch word, woken by signalers holding the lock.
+/// `std.Io.Condition` requires `std.Io.Mutex`, whose
+/// contended acquisitions were the largest remaining futex
+/// source (every enqueue/pop/store/await locks it, ~100
+/// futex pairs per 1000 modules in strace); the critical
+/// sections are hash-map operations, so the lock spins and
+/// only actual waiting sleeps. Signaling under the lock
+/// makes the protocol simple: a waiter registers and reads
+/// the epoch under the lock, so a signal after it unlocks
+/// either wakes its futex sleep or changes the epoch first
+/// (futex wait then returns immediately), and a signal
+/// before it registers is not missed because the waiter
+/// rechecks its condition under the lock before waiting.
+const DiscoveryCond = struct {
+    epoch: std.atomic.Value(u32) = .init(0),
+    /// Under discovery_mutex.
+    waiters: usize = 0,
+
+    /// Bump the epoch under the lock; returns how many
+    /// waiters to wake after unlocking (the futex wake
+    /// syscall itself must not run inside the spinlock, or
+    /// contenders spin/yield for its duration). Waking after
+    /// unlock cannot miss: a waiter not yet asleep sees the
+    /// changed epoch and its futex wait returns immediately.
+    fn signalLocked(cond: *DiscoveryCond) u32 {
+        if (cond.waiters == 0) return 0;
+        _ = cond.epoch.fetchAdd(1, .release);
+        return 1;
+    }
+
+    fn broadcastLocked(cond: *DiscoveryCond) u32 {
+        if (cond.waiters == 0) return 0;
+        _ = cond.epoch.fetchAdd(1, .release);
+        return @intCast(@min(cond.waiters, std.math.maxInt(u32)));
+    }
+
+    fn wake(cond: *DiscoveryCond, max_waiters: u32) void {
+        if (max_waiters == 0) return;
+        syncIo().futexWake(u32, &cond.epoch.raw, max_waiters);
+    }
+
+    /// Caller holds discovery_mutex; returns holding it.
+    fn wait(cond: *DiscoveryCond) void {
+        cond.waiters += 1;
+        const epoch = cond.epoch.load(.acquire);
+        discovery_mutex.unlock();
+        syncIo().futexWaitUncancelable(u32, &cond.epoch.raw, epoch);
+        discovery_mutex.lock();
+        cond.waiters -= 1;
+    }
+};
+/// Workers currently waiting on discovery_work_cond, and the
+/// key the DFS is waiting on (null when it is not waiting),
+/// both under discovery_mutex. They make done-cond wakeups
+/// precise: signaling on every enqueue/store woke the DFS
+/// (a futex wake/wait pair) for modules it was not waiting
+/// for, and to help with queued jobs idle workers were
+/// already waking for.
+var discovery_idle_workers: usize = 0;
+var discovery_await_key: ?[]const u8 = null;
+/// Lock-free mirrors of queue length / stopped, updated
+/// under discovery_mutex, so an idle worker can spin briefly
+/// for the next job (jobs arrive in bursts as scans enqueue
+/// imports) instead of a futex sleep/wake pair per burst.
+var discovery_queue_len: std.atomic.Value(usize) = .init(0);
+var discovery_stopped_atomic: std.atomic.Value(bool) = .init(false);
 var discovery_threads: std.ArrayList(std.Thread) = .empty;
 var discovery_maps_initialized: bool = false;
 /// Set by the main thread before spawning workers and cleared
@@ -3283,8 +3355,14 @@ fn assetTransform(
 /// preparation (JSX runtime, asset transforms, reference
 /// modules); seen-dedup makes the overlap a cache hit.
 fn enqueueDiscovery(job: DiscoveryJob) void {
-    discovery_mutex.lockUncancelable(syncIo());
-    defer discovery_mutex.unlock(syncIo());
+    var wake_work: u32 = 0;
+    var wake_done: u32 = 0;
+    discovery_mutex.lock();
+    defer {
+        discovery_mutex.unlock();
+        discovery_work_cond.wake(wake_work);
+        discovery_done_cond.wake(wake_done);
+    }
     if (discovery_stopped) return;
     if (discovery_seen.contains(job.key)) return;
     // Reserve queue space before marking seen, so a seen key
@@ -3293,8 +3371,16 @@ fn enqueueDiscovery(job: DiscoveryJob) void {
     discovery_queue.ensureUnusedCapacity(std.heap.smp_allocator, 1) catch return;
     discovery_seen.put(job.key, {}) catch return;
     discovery_queue.appendAssumeCapacity(job);
-    discovery_work_cond.signal(syncIo());
-    discovery_done_cond.signal(syncIo());
+    discovery_queue_len.store(
+        discovery_queue.items.len - discovery_queue_head,
+        .release,
+    );
+    wake_work = discovery_work_cond.signalLocked();
+    // Wake the DFS to help only when no idle worker is
+    // already waking for this job.
+    if (discovery_idle_workers == 0) {
+        wake_done = discovery_done_cond.signalLocked();
+    }
 }
 
 /// Pop the oldest queued job. Caller holds discovery_mutex.
@@ -3317,18 +3403,35 @@ fn popDiscoveryLocked() ?DiscoveryJob {
         discovery_queue.shrinkRetainingCapacity(remaining);
         discovery_queue_head = 0;
     }
+    discovery_queue_len.store(
+        discovery_queue.items.len - discovery_queue_head,
+        .release,
+    );
     return job;
 }
 
 fn storeDiscoveryPrepared(key: []const u8, prepared: Prepared) void {
-    discovery_mutex.lockUncancelable(syncIo());
-    defer discovery_mutex.unlock(syncIo());
+    var wake_done: u32 = 0;
+    discovery_mutex.lock();
+    defer {
+        discovery_mutex.unlock();
+        discovery_done_cond.wake(wake_done);
+    }
     prepared_cache.put(key, prepared) catch {
         // Never leave a seen key with no Prepared behind it:
         // unmark it so the DFS loads the module itself.
         _ = discovery_seen.remove(key);
     };
-    discovery_done_cond.broadcast(syncIo());
+    // Wake the DFS only if this is the module it waits for,
+    // or queued jobs it could help with have appeared. The
+    // DFS is the only done-cond waiter, so signal suffices.
+    const awaited = if (discovery_await_key) |await_key|
+        std.mem.eql(u8, await_key, key)
+    else
+        false;
+    if (awaited or discovery_queue_head < discovery_queue.items.len) {
+        wake_done = discovery_done_cond.signalLocked();
+    }
 }
 
 /// DFS side of discovery: return the Prepared for `key`,
@@ -3339,38 +3442,40 @@ fn storeDiscoveryPrepared(key: []const u8, prepared: Prepared) void {
 /// thread is about to do itself.
 fn discoveryAwait(key: []const u8) BuildError!?Prepared {
     if (!discovery_enabled) return null;
-    discovery_mutex.lockUncancelable(syncIo());
+    discovery_mutex.lock();
     while (true) {
         if (prepared_cache.fetchRemove(key)) |entry| {
-            discovery_mutex.unlock(syncIo());
+            discovery_mutex.unlock();
             return entry.value;
         }
         if (!discovery_seen.contains(key)) {
             discovery_seen.put(key, {}) catch {
-                discovery_mutex.unlock(syncIo());
+                discovery_mutex.unlock();
                 last_error = "out of memory";
                 return error.OutOfMemory;
             };
-            discovery_mutex.unlock(syncIo());
+            discovery_mutex.unlock();
             return null;
         }
         if (popDiscoveryLocked()) |job| {
-            discovery_mutex.unlock(syncIo());
+            discovery_mutex.unlock();
             const saved_diag = diag_context;
             const saved_error = last_error;
             processDiscoveryJob(job);
             diag_context = saved_diag;
             last_error = saved_error;
-            discovery_mutex.lockUncancelable(syncIo());
+            discovery_mutex.lock();
             continue;
         }
         if (discovery_stopped) {
             // Workers are gone (stop raced graph loading): load
             // it on this thread rather than waiting forever.
-            discovery_mutex.unlock(syncIo());
+            discovery_mutex.unlock();
             return null;
         }
-        discovery_done_cond.waitUncancelable(syncIo(), &discovery_mutex);
+        discovery_await_key = key;
+        discovery_done_cond.wait();
+        discovery_await_key = null;
     }
 }
 
@@ -3558,25 +3663,46 @@ fn discoveryWorker() void {
     const arena = std.heap.smp_allocator.create(std.heap.ArenaAllocator) catch return;
     arena.* = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
     {
-        while (!worker_arenas_mutex.tryLock()) std.Thread.yield() catch {};
+        worker_arenas_mutex.lock();
         defer worker_arenas_mutex.unlock();
         worker_arenas.append(std.heap.smp_allocator, arena) catch {};
     }
     worker_arena = arena;
     defer worker_arena = null;
     while (true) {
-        discovery_mutex.lockUncancelable(syncIo());
+        discovery_mutex.lock();
         while (!discovery_stopped and
             discovery_queue_head >= discovery_queue.items.len)
         {
-            discovery_work_cond.waitUncancelable(syncIo(), &discovery_mutex);
+            // Spin briefly for the next burst before sleeping:
+            // counted idle while spinning, so enqueue does not
+            // wake the DFS to help with a job this worker is
+            // about to take, and its work-cond signal finds no
+            // waiter (no futex) when the spin wins.
+            discovery_idle_workers += 1;
+            discovery_mutex.unlock();
+            var spins: usize = 0;
+            while (spins < 512 and
+                discovery_queue_len.load(.acquire) == 0 and
+                !discovery_stopped_atomic.load(.acquire))
+            {
+                std.atomic.spinLoopHint();
+                spins += 1;
+            }
+            discovery_mutex.lock();
+            if (!discovery_stopped and
+                discovery_queue_head >= discovery_queue.items.len)
+            {
+                discovery_work_cond.wait();
+            }
+            discovery_idle_workers -= 1;
         }
         if (discovery_stopped) {
-            discovery_mutex.unlock(syncIo());
+            discovery_mutex.unlock();
             return;
         }
         const job = popDiscoveryLocked().?;
-        discovery_mutex.unlock(syncIo());
+        discovery_mutex.unlock();
         processDiscoveryJob(job);
     }
 }
@@ -3593,6 +3719,7 @@ fn startDiscovery() void {
         workerCount() - 1,
     ) catch return;
     discovery_stopped = false;
+    discovery_stopped_atomic.store(false, .release);
     discovery_enabled = true;
     for (0..workerCount() - 1) |_| {
         const thread = std.Thread.spawn(.{}, discoveryWorker, .{}) catch continue;
@@ -3606,11 +3733,14 @@ fn startDiscovery() void {
 /// never started.
 fn stopDiscovery() void {
     if (!discovery_enabled and discovery_threads.items.len == 0) return;
-    discovery_mutex.lockUncancelable(syncIo());
+    discovery_mutex.lock();
     discovery_stopped = true;
-    discovery_work_cond.broadcast(syncIo());
-    discovery_done_cond.broadcast(syncIo());
-    discovery_mutex.unlock(syncIo());
+    discovery_stopped_atomic.store(true, .release);
+    const wake_work = discovery_work_cond.broadcastLocked();
+    const wake_done = discovery_done_cond.broadcastLocked();
+    discovery_mutex.unlock();
+    discovery_work_cond.wake(wake_work);
+    discovery_done_cond.wake(wake_done);
     for (discovery_threads.items) |thread| thread.join();
     discovery_threads.clearRetainingCapacity();
     discovery_enabled = false;
@@ -5906,15 +6036,15 @@ const ChunkNames = struct {
     /// synthesis claims names); claimed/next_suffix buckets use
     /// the smp allocator so growth under the lock cannot race
     /// the owning arena.
-    claim_mutex: std.Io.Mutex = .init,
+    claim_mutex: spin.Mutex = .init,
 
     fn claim(
         self: *ChunkNames,
         desired: []const u8,
         avoid_modules: []const usize,
     ) BuildError![]const u8 {
-        self.claim_mutex.lockUncancelable(syncIo());
-        defer self.claim_mutex.unlock(syncIo());
+        self.claim_mutex.lock();
+        defer self.claim_mutex.unlock();
         var n: usize = self.next_suffix.get(desired) orelse 1;
         // Smallest candidate seen in this scan that is not claimed
         // (it was skipped only for being forbidden in an avoid
@@ -7930,9 +8060,17 @@ fn visitClientChunk(
     }
 }
 
+var cpu_count_cached: std.atomic.Value(usize) = .init(0);
+
 fn workerCount() usize {
     if (config.threads > 0) return config.threads;
-    return @min(std.Thread.getCpuCount() catch 1, 16);
+    // getCpuCount is a sched_getaffinity syscall; workerCount
+    // is consulted per parallel stage.
+    const cached = cpu_count_cached.load(.monotonic);
+    if (cached != 0) return cached;
+    const count = @min(std.Thread.getCpuCount() catch 1, 16);
+    cpu_count_cached.store(count, .monotonic);
+    return count;
 }
 
 // ---------------------------------------------------------------------
@@ -7990,6 +8128,10 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
     discovery_queue.clearRetainingCapacity();
     discovery_queue_head = 0;
     discovery_stopped = false;
+    discovery_idle_workers = 0;
+    discovery_await_key = null;
+    discovery_queue_len.store(0, .release);
+    discovery_stopped_atomic.store(false, .release);
     analyses = std.AutoHashMap(usize, *Analysis).init(alloc());
     pkg_side_effects_cache = std.StringHashMap(?PkgSideEffects).init(alloc());
     chunks = .empty;

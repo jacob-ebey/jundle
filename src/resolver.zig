@@ -30,7 +30,9 @@
 //!   fall through to alias/node_modules.
 //!
 //! `resolve` is safe to call concurrently from multiple
-//! threads: each cache has its own mutex, held only for map
+//! threads: each cache has its own spinlock (see spin.zig;
+//! contended `std.Io.Mutex` acquisitions were a futex
+//! wait/wake pair per cache operation), held only for map
 //! get/put (never across filesystem work or recursive
 //! resolution), so duplicate concurrent computation is
 //! possible and the first insert wins where identity matters
@@ -55,6 +57,8 @@
 //! anything it does not handle exactly.
 
 const std = @import("std");
+const spin = @import("spin.zig");
+const host_mod = @import("host.zig");
 
 const Allocator = std.mem.Allocator;
 const Json = std.json.Value;
@@ -170,7 +174,7 @@ const SubpathIndex = struct {
     /// Guards the lazy `patterns`/`as_object` and each
     /// entry's lazy `parsed`; `entries`/`by_key` are
     /// immutable once the index is published via a cache.
-    mutex: std.Io.Mutex = .init,
+    mutex: spin.Mutex = .init,
 };
 
 const ExportsField = union(enum) {
@@ -213,7 +217,7 @@ const PackageJson = struct {
     /// Guards `exports_value`, the lazy parse of a raw
     /// non-object `exports`; every other field is immutable
     /// once the package.json is published through a cache.
-    exports_mutex: std.Io.Mutex = .init,
+    exports_mutex: spin.Mutex = .init,
     exports_value: ?Json = null,
 
     fn stringField(self: *PackageJson, field: []const u8) ?[]const u8 {
@@ -284,7 +288,7 @@ const PackageCandidate = struct {
     pkg_known: bool = false,
     /// Guards `pkg`/`pkg_known`; candidates are shared by
     /// every thread resolving through the walk cache.
-    mutex: std.Io.Mutex = .init,
+    mutex: spin.Mutex = .init,
 };
 
 const WalkKey = struct {
@@ -363,17 +367,17 @@ pub const Resolver = struct {
     // Per-cache mutexes, held only for map get/put, never
     // across filesystem work or recursive resolution.
     /// Guards `pkg_cache` and `pkg_error_cache` together.
-    pkg_mutex: std.Io.Mutex = .init,
-    stat_mutex: std.Io.Mutex = .init,
-    realpath_mutex: std.Io.Mutex = .init,
-    missing_dir_mutex: std.Io.Mutex = .init,
-    result_mutex: std.Io.Mutex = .init,
-    options_mutex: std.Io.Mutex = .init,
-    walk_mutex: std.Io.Mutex = .init,
-    dir_intern_mutex: std.Io.Mutex = .init,
-    scope_mutex: std.Io.Mutex = .init,
-    type_mutex: std.Io.Mutex = .init,
-    listing_mutex: std.Io.Mutex = .init,
+    pkg_mutex: spin.Mutex = .init,
+    stat_mutex: spin.Mutex = .init,
+    realpath_mutex: spin.Mutex = .init,
+    missing_dir_mutex: spin.Mutex = .init,
+    result_mutex: spin.Mutex = .init,
+    options_mutex: spin.Mutex = .init,
+    walk_mutex: spin.Mutex = .init,
+    dir_intern_mutex: spin.Mutex = .init,
+    scope_mutex: spin.Mutex = .init,
+    type_mutex: spin.Mutex = .init,
+    listing_mutex: spin.Mutex = .init,
 
     pub fn init(
         allocator: Allocator,
@@ -421,18 +425,18 @@ pub const Resolver = struct {
         return std.Io.Threaded.global_single_threaded.io();
     }
 
-    fn lock(mutex: *std.Io.Mutex) void {
-        mutex.lockUncancelable(io());
+    fn lock(mutex: *spin.Mutex) void {
+        mutex.lock();
     }
 
-    fn unlock(mutex: *std.Io.Mutex) void {
-        mutex.unlock(io());
+    fn unlock(mutex: *spin.Mutex) void {
+        mutex.unlock();
     }
 
     /// Map get under the cache's mutex. The lock is released
     /// before any computation the caller does on a miss.
     fn cacheGet(
-        mutex: *std.Io.Mutex,
+        mutex: *spin.Mutex,
         map: anytype,
         key: anytype,
     ) @TypeOf(map.get(key)) {
@@ -442,7 +446,7 @@ pub const Resolver = struct {
     }
 
     fn cacheContains(
-        mutex: *std.Io.Mutex,
+        mutex: *spin.Mutex,
         map: anytype,
         key: anytype,
     ) bool {
@@ -457,7 +461,7 @@ pub const Resolver = struct {
     /// pointer identity stays stable), or `value` uncached
     /// when the insert runs out of memory.
     fn cachePutFirst(
-        mutex: *std.Io.Mutex,
+        mutex: *spin.Mutex,
         map: anytype,
         key: anytype,
         value: anytype,
@@ -1059,9 +1063,15 @@ pub const Resolver = struct {
         defer dir.close(io());
         const listing = self.alloc().create(DirListing) catch return null;
         listing.* = .{ .entries = std.StringHashMap(std.Io.File.Kind).init(std.heap.smp_allocator) };
-        var it = dir.iterate();
+        // `Dir.iterate` uses a 2KB buffer and rewinds first
+        // (an lseek): a freshly opened directory needs no
+        // rewind, and a 16KB buffer cuts getdents refills on
+        // large directories (icon packages) ~8x.
+        var buffer: [16 * 1024]u8 align(@alignOf(usize)) = undefined;
+        var reader = std.Io.Dir.Reader.init(dir, &buffer);
+        reader.state = .reading;
         while (true) {
-            const entry = (it.next(io()) catch return null) orelse break;
+            const entry = (reader.next(io()) catch return null) orelse break;
             const name = self.alloc().dupe(u8, entry.name) catch return null;
             listing.entries.put(name, entry.kind) catch return null;
         }
@@ -1085,11 +1095,11 @@ pub const Resolver = struct {
             }
         }
         const path = try self.join(&.{ dir, "package.json" });
-        const text = std.Io.Dir.cwd().readFileAlloc(
-            io(),
-            path,
+        const text = host_mod.readFileAlloc(
             self.alloc(),
-            .limited(16 * 1024 * 1024),
+            std.Io.Dir.cwd(),
+            path,
+            16 * 1024 * 1024,
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return cachePutFirst(&self.pkg_mutex, &self.pkg_cache, dir, @as(?*PackageJson, null)),
