@@ -37,6 +37,37 @@ function binaryPath(): string {
   }
 }
 
+/**
+ * Canonicalize a path for root-relative module identity: resolve it
+ * absolute, then realpath the longest existing prefix (the path
+ * itself may be a plugin's virtual id that does not exist on disk).
+ * The resolver returns real paths, so relativizing against a
+ * non-canonical root (e.g. macOS /var -> /private/var temp dirs)
+ * would produce ../../.. module keys and diagnostic paths.
+ */
+function canonicalPath(file: string): string {
+  let absolute = path.resolve(file);
+  const suffix: string[] = [];
+  for (;;) {
+    try {
+      return path.join(fs.realpathSync(absolute), ...suffix);
+    } catch {
+      const parent = path.dirname(absolute);
+      if (parent === absolute) return path.resolve(file);
+      suffix.unshift(path.basename(absolute));
+      absolute = parent;
+    }
+  }
+}
+
+/** Root-relative, `/`-separated path for the Zig core. */
+function rootRelativePath(root: string, file: string): string {
+  return path
+    .relative(root, canonicalPath(file))
+    .split(path.sep)
+    .join("/");
+}
+
 type SerializedResolution = {
   conditions?: string[];
   externals?: (string | { regex: string; flags: string })[];
@@ -143,7 +174,11 @@ async function serializeConfig(config: JundleConfig): Promise<{
       options: (plugin as { options?: unknown }).options ?? {},
     })),
   });
-  return { json, plugins, root: resolved.root ?? process.cwd() };
+  return {
+    json,
+    plugins,
+    root: canonicalPath(resolved.root ?? process.cwd()),
+  };
 }
 
 function detectModuleType(file: string): string {
@@ -315,7 +350,9 @@ export async function build(
               const moduleType =
                 (resolved as { moduleType?: string }).moduleType ??
                 detectModuleType(resolved.path);
-              respond(`${moduleType}\t${path.relative(root, resolved.path)}`);
+              respond(
+                `${moduleType}\t${rootRelativePath(root, resolved.path)}`,
+              );
             }
           } catch (error) {
             respondError(error);
@@ -375,7 +412,7 @@ export async function build(
               ...pluginResult,
               id: pluginResult.external
                 ? pluginResult.id
-                : path.relative(root, pluginResult.id),
+                : rootRelativePath(root, pluginResult.id),
             });
           }
         }
