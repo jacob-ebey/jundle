@@ -5,10 +5,10 @@
   ],
   "include": ["./src"],
   "compilerOptions": {
+    "lib": ["DOM", "ES2024"],
     "declaration": true,
     "outDir": "./dist/node",
     "declarationDir": "./dist/types",
     "rootDir": "./src",
-    "lib": ["ES2024", "DOM"],
   },
 }

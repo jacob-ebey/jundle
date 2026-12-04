@@ -1,12 +1,15 @@
 {
-  "extends": ["@tsconfig/node26/tsconfig.json", "@tsconfig/node-ts/tsconfig.json"],
+  "extends": [
+    "@tsconfig/node26/tsconfig.json",
+    "@tsconfig/node-ts/tsconfig.json",
+  ],
   "include": ["./src"],
   "compilerOptions": {
-    "lib": ["DOM"],
+    "lib": ["DOM", "ES2024"],
     "jsx": "react-jsx",
     "declaration": true,
     "noEmit": false,
     "outDir": "./dist",
-    "rootDir": "./src"
-  }
+    "rootDir": "./src",
+  },
 }
