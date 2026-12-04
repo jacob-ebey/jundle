@@ -1,0 +1,356 @@
+// Behavior tests for the public build() API. Each test arranges a
+// fresh project in a temp dir, builds it, and asserts on the result
+// by executing the emitted bundle (or on the manifest / error the
+// build returns). Run with `pnpm test` from the repo root, which
+// builds the native core and host first.
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import { pathToFileURL } from "node:url";
+
+import { build } from "../packages/jundle/dist/node/mod.js";
+import { cjsToEsm } from "../packages/jundle/dist/node/plugins/cjs-to-esm.js";
+import { react } from "../packages/jundle/dist/node/plugins/react.js";
+
+// Arrange helper: write a project to a fresh temp dir.
+function makeProject(t, files) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "jundle-test-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(root, "package.json"), '{"type":"module"}');
+  for (const [file, contents] of Object.entries(files)) {
+    const dest = path.join(root, file);
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.writeFileSync(dest, contents);
+  }
+  return root;
+}
+
+function buildMain(root, extra = {}) {
+  return build({
+    root,
+    bundles: { main: { entries: ["./src/index.js"], platform: "node" } },
+    ...extra,
+  });
+}
+
+function entryChunk(result, bundle = "main") {
+  return result.manifest.bundles[bundle].chunks.find((chunk) => chunk.isEntry);
+}
+
+function importEntry(root, result, bundle = "main") {
+  const manifest = result.manifest.bundles[bundle];
+  const file = path.join(root, manifest.outDir, entryChunk(result, bundle).file);
+  return import(pathToFileURL(file).href);
+}
+
+function readChunk(root, result, chunk, bundle = "main") {
+  const manifest = result.manifest.bundles[bundle];
+  return fs.readFileSync(path.join(root, manifest.outDir, chunk.file), "utf8");
+}
+
+test("build bundles an entry and its imports into runnable output", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js": 'import { msg } from "./msg.js";\nexport const out = msg + "!";\n',
+    "src/msg.js": 'export const msg = "hello";\n',
+  });
+
+  // Act
+  const result = await buildMain(root);
+  const entry = await importEntry(root, result);
+
+  // Assert
+  assert.equal(entry.out, "hello!");
+});
+
+test("tree-shaking removes unused exports from the output", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js": 'import { used } from "./lib.js";\nexport const out = used;\n',
+    "src/lib.js": 'export const used = "kept";\nexport const unused = "UNUSED_MARKER";\n',
+  });
+
+  // Act
+  const result = await buildMain(root);
+  const entry = await importEntry(root, result);
+  const code = readChunk(root, result, entryChunk(result));
+
+  // Assert
+  assert.equal(entry.out, "kept");
+  assert.equal(code.includes("UNUSED_MARKER"), false);
+});
+
+test("side-effect imports are retained and run", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js": 'import "./fx.js";\nexport const out = 1;\n',
+    "src/fx.js": "globalThis.__jundleTestFx = (globalThis.__jundleTestFx || 0) + 1;\n",
+  });
+
+  // Act
+  const result = await buildMain(root);
+  await importEntry(root, result);
+
+  // Assert
+  assert.equal(globalThis.__jundleTestFx, 1);
+  delete globalThis.__jundleTestFx;
+});
+
+test("modules shared by dynamic imports land in a shared chunk", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js":
+      'export const loadA = () => import("./a.js");\nexport const loadB = () => import("./b.js");\n',
+    "src/a.js": 'import { s } from "./shared.js";\nexport const value = s + "-a";\n',
+    "src/b.js": 'import { s } from "./shared.js";\nexport const value = s + "-b";\n',
+    "src/shared.js": 'export const s = "shared";\n',
+  });
+
+  // Act
+  const result = await buildMain(root);
+  const entry = await importEntry(root, result);
+  const a = await entry.loadA();
+  const b = await entry.loadB();
+  const chunks = result.manifest.bundles.main.chunks;
+  const shared = chunks.find((chunk) => chunk.modules.includes("main::src/shared.js"));
+  const chunkA = chunks.find((chunk) => chunk.modules.includes("main::src/a.js"));
+  const chunkB = chunks.find((chunk) => chunk.modules.includes("main::src/b.js"));
+
+  // Assert
+  assert.equal(a.value, "shared-a");
+  assert.equal(b.value, "shared-b");
+  assert.deepEqual(shared.modules, ["main::src/shared.js"]);
+  assert.deepEqual(chunkA.staticDeps, [shared.id]);
+  assert.deepEqual(chunkB.staticDeps, [shared.id]);
+});
+
+test("CJS named exports convert to ESM", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js": 'import { answer } from "./lib.cjs";\nexport const out = answer;\n',
+    "src/lib.cjs": "exports.answer = 42;\n",
+  });
+
+  // Act
+  const result = await buildMain(root, { plugins: [cjsToEsm()] });
+  const entry = await importEntry(root, result);
+
+  // Assert
+  assert.equal(entry.out, 42);
+});
+
+test("CJS module.exports object converts to named ESM exports", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js": 'import { answer } from "./lib.cjs";\nexport const out = answer;\n',
+    "src/lib.cjs": "module.exports = { answer: 42 };\n",
+  });
+
+  // Act
+  const result = await buildMain(root, { plugins: [cjsToEsm()] });
+  const entry = await importEntry(root, result);
+
+  // Assert
+  assert.equal(entry.out, 42);
+});
+
+test("define replaces process.env.NODE_ENV with production by default", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js": "export const mode = process.env.NODE_ENV;\n",
+  });
+
+  // Act
+  const result = await buildMain(root);
+  const entry = await importEntry(root, result);
+
+  // Assert
+  assert.equal(entry.mode, "production");
+});
+
+test("define does not replace a shadowed local binding", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js":
+      "function read(process) { return process.env.NODE_ENV; }\n" +
+      'export const mode = read({ env: { NODE_ENV: "local" } });\n',
+  });
+
+  // Act
+  const result = await buildMain(root);
+  const entry = await importEntry(root, result);
+
+  // Assert
+  assert.equal(entry.mode, "local");
+});
+
+test("non-erasable TypeScript syntax fails with a located error", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js": 'export * from "./colors.ts";\n',
+    "src/colors.ts": "enum Color { Red }\nexport const c = Color.Red;\n",
+  });
+
+  // Act / Assert
+  await assert.rejects(buildMain(root), {
+    message:
+      "src/colors.ts:1:1: enum declarations are not erasable TypeScript syntax; " +
+      "rewrite it as erasable syntax (only erasableSyntaxOnly is supported).",
+  });
+});
+
+test("JSX compiles to the automatic runtime", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js": 'export { el } from "./view.jsx";\n',
+    "src/view.jsx": 'export const el = <div className="box">hi</div>;\n',
+    "node_modules/react/package.json":
+      '{"name":"react","type":"module","exports":{"./jsx-runtime":"./jsx-runtime.js"}}',
+    "node_modules/react/jsx-runtime.js":
+      "export function jsx(type, props) { return { type, props }; }\n" +
+      "export const jsxs = jsx;\n" +
+      'export const Fragment = "fragment";\n',
+  });
+
+  // Act
+  const result = await buildMain(root);
+  const entry = await importEntry(root, result);
+
+  // Assert
+  assert.deepEqual(entry.el, {
+    type: "div",
+    props: { className: "box", children: "hi" },
+  });
+});
+
+test("RSC client and server references are registered", async (t) => {
+  // Arrange: stub runtime packages so the test needs no real React.
+  const root = makeProject(t, {
+    "src/server.js":
+      '"use server-entry";\n' +
+      'import { Counter } from "./counter.js";\n' +
+      'import { greet } from "./actions.js";\n' +
+      "export const page = () => [Counter, greet];\n",
+    "src/counter.js": '"use client";\nexport function Counter() { return "counter"; }\n',
+    "src/actions.js": '"use server";\nexport async function greet() { return "hi"; }\n',
+    "node_modules/react/package.json":
+      '{"name":"react","type":"module","exports":{".":"./index.js","./jsx-runtime":"./jsx-runtime.js"}}',
+    "node_modules/react/index.js":
+      "export const createElement = (type, props, ...children) => ({ type, props, children });\n",
+    "node_modules/react/jsx-runtime.js":
+      "export function jsx(type, props) { return { type, props }; }\n" +
+      "export const jsxs = jsx;\n" +
+      'export const Fragment = "fragment";\n',
+    "node_modules/react-dom/package.json":
+      '{"name":"react-dom","type":"module","exports":{".":"./index.js"}}',
+    "node_modules/react-dom/index.js":
+      "export function preinit() {}\n" +
+      "export function preload() {}\n" +
+      "export function preinitModule() {}\n" +
+      "export function preloadModule() {}\n",
+    "node_modules/react-server-dom-jundle/package.json":
+      '{"name":"react-server-dom-jundle","type":"module","exports":{".":"./index.js","./server":"./server.js","./client":"./client.js"}}',
+    "node_modules/react-server-dom-jundle/index.js": "export {};\n",
+    "node_modules/react-server-dom-jundle/server.js":
+      "export function registerClientReference(ref, id, name) { ref.$$id = id + '#' + name; return ref; }\n" +
+      "export function createClientModuleProxy(id) { return { $$proxy: id }; }\n" +
+      "export function registerServerReference(fn, id, name) { fn.$$id = id + '#' + name; return fn; }\n",
+    "node_modules/react-server-dom-jundle/client.js":
+      "export function createServerReference(id) { const f = async () => id; f.$$id = id; return f; }\n" +
+      'export function useNonce() { return "test-nonce"; }\n' +
+      "export function setCallServer() {}\n",
+  });
+
+  // Act
+  const result = await build({
+    root,
+    clientBundle: "browser",
+    serverBundle: "node",
+    bundles: {
+      browser: { graph: { resolution: { context: "react-client" } } },
+      node: {
+        entries: ["./src/server.js"],
+        graph: {
+          resolution: { conditions: ["react-server", "..."], context: "react-server" },
+          environments: { "react-client": { context: "react-client" } },
+        },
+      },
+    },
+    plugins: [cjsToEsm(), react()],
+  });
+  const server = await importEntry(root, result, "node");
+  const [Counter, greet] = server.page();
+
+  // Assert
+  assert.match(Counter.$$id, /#Counter$/);
+  assert.match(greet.$$id, /#greet$/);
+  assert.equal(await greet(), "hi");
+});
+
+test("async plugin resolve and load hooks are awaited", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js": 'import { v } from "virtual:thing";\nexport const out = v;\n',
+  });
+  const virtualId = path.join(root, "virtual-thing.js");
+  const plugin = {
+    name: "virtual-thing",
+    async resolve(request) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      if (request === "virtual:thing") {
+        return { external: false, id: virtualId, moduleType: "module" };
+      }
+    },
+    async load(id) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      if (id.endsWith("virtual-thing.js")) {
+        return { content: 'export const v = "from-plugin";', moduleType: "module" };
+      }
+    },
+  };
+
+  // Act
+  const result = await buildMain(root, { plugins: [plugin] });
+  const entry = await importEntry(root, result);
+
+  // Assert
+  assert.equal(entry.out, "from-plugin");
+});
+
+test("RegExp externals keep the import and skip bundling", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js": 'import { x } from "left-pad";\nexport const y = x;\n',
+  });
+
+  // Act
+  const result = await build({
+    root,
+    bundles: {
+      main: {
+        entries: ["./src/index.js"],
+        platform: "node",
+        graph: { resolution: { externals: [/^left-/] } },
+      },
+    },
+  });
+  const code = readChunk(root, result, entryChunk(result));
+
+  // Assert
+  assert.equal(code.includes('from"left-pad"'), true);
+  assert.deepEqual(entryChunk(result).modules, ["main::src/index.js"]);
+});
+
+test("unresolvable imports fail with a located error", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js": 'import "./nope.js";\n',
+  });
+
+  // Act / Assert
+  await assert.rejects(buildMain(root), {
+    message: 'src/index.js:1:8: Failed to resolve "./nope.js" from "src/index.js".',
+  });
+});
