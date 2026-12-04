@@ -1412,18 +1412,38 @@ fn resolveSpecifier(
         !std.mem.eql(u8, importer_base, "..") and
         !(importer.len >= 2 and importer[1] == ':') and
         std.mem.indexOf(u8, importer, "://") == null;
-    const key = try std.fmt.allocPrint(alloc(), "{d}\x00{s}\x00{s}\x00{s}{s}\x00{s}\x00{s}", .{
-        bundle,
-        env orelse "",
-        spec,
-        if (by_directory) "\x02" else "\x01",
-        if (by_directory)
-            std.fs.path.dirname(importer) orelse ""
-        else
-            importer,
-        attrs.type_ orelse "",
-        attrs.env orelse "",
-    });
+    // Exact-size key concat: allocPrint format parsing per
+    // resolve was measurable at 20k+ unique specifiers.
+    const key = blk: {
+        var bundle_buf: [20]u8 = undefined;
+        const bundle_text = std.fmt.bufPrint(&bundle_buf, "{d}", .{bundle}) catch unreachable;
+        const parts = [_][]const u8{
+            bundle_text,
+            "\x00",
+            env orelse "",
+            "\x00",
+            spec,
+            "\x00",
+            if (by_directory) "\x02" else "\x01",
+            if (by_directory)
+                std.fs.path.dirname(importer) orelse ""
+            else
+                importer,
+            "\x00",
+            attrs.type_ orelse "",
+            "\x00",
+            attrs.env orelse "",
+        };
+        var total: usize = 0;
+        for (parts) |part| total += part.len;
+        const out = try alloc().alloc(u8, total);
+        var at: usize = 0;
+        for (parts) |part| {
+            @memcpy(out[at .. at + part.len], part);
+            at += part.len;
+        }
+        break :blk out;
+    };
     if (resolve_cache.get(key)) |cached| return cached;
     const resolved = try resolveSpecifierUncached(bundle, env, spec, importer, attrs);
     return resolve_cache.putIfAbsent(key, resolved);

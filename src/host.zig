@@ -326,18 +326,22 @@ pub fn readFileAlloc(
 /// closes and reopens. Handles are left open at thread exit;
 /// the core is one build per process.
 threadlocal var root_dir_cached: ?std.Io.Dir = null;
-threadlocal var root_dir_root: []const u8 = "";
+// Inline copy of the root string: page_allocator here was an
+// mmap/munmap pair (its alloc/free are raw syscalls).
+threadlocal var root_dir_root_buf: [1024]u8 = undefined;
+threadlocal var root_dir_root_len: usize = 0;
 
 fn rootDir(root: []const u8) ?std.Io.Dir {
     if (root_dir_cached) |dir| {
-        if (std.mem.eql(u8, root_dir_root, root)) return dir;
+        if (std.mem.eql(u8, root_dir_root_buf[0..root_dir_root_len], root)) return dir;
         dir.close(io());
         root_dir_cached = null;
-        std.heap.page_allocator.free(root_dir_root);
-        root_dir_root = "";
+        root_dir_root_len = 0;
     }
+    if (root.len > root_dir_root_buf.len) return null;
     const dir = std.Io.Dir.openDirAbsolute(io(), root, .{}) catch return null;
-    root_dir_root = std.heap.page_allocator.dupe(u8, root) catch "";
+    @memcpy(root_dir_root_buf[0..root.len], root);
+    root_dir_root_len = root.len;
     root_dir_cached = dir;
     return dir;
 }
@@ -438,13 +442,24 @@ fn writeOnce(abs: []const u8, contents: []const u8, op: *[]const u8) !void {
     try file.writeStreamingAll(io(), contents);
 }
 
+// Per-directory handles, thread-local and allocation-free.
+// The previous 8-entry round-robin cache thrashed whenever
+// modules spanned more than 8 directories (the common case):
+// every load missed, paid an openDir, and duped root+dir_path
+// through page_allocator -- two mmap + two munmap syscalls
+// per file, on top of open/read/close. That was most of
+// file_load. Now: 128 hash-indexed entries with inline path
+// buffers, so a hit is one hash + one compare and a miss is
+// one openDir with no allocation. Paths too long for the
+// inline buffer fall back to the root-relative read.
 const DirCacheEntry = struct {
-    root: []const u8 = "",
-    dir_path: []const u8 = "",
     handle: ?std.Io.Dir = null,
+    root_len: usize = 0,
+    dir_len: usize = 0,
+    root_buf: [512]u8 = undefined,
+    dir_buf: [1024]u8 = undefined,
 };
-threadlocal var dir_cache: [8]DirCacheEntry = @splat(.{});
-threadlocal var dir_cache_next: usize = 0;
+threadlocal var dir_cache: [128]DirCacheEntry = @splat(.{});
 
 fn readViaDirCache(
     allocator: std.mem.Allocator,
@@ -458,11 +473,21 @@ fn readViaDirCache(
     }
     const dir_path = std.fs.path.dirname(path) orelse
         return readFileAlloc(allocator, fallback_dir, sub_path, null);
+    if (root.len > 512 or dir_path.len > 1024) {
+        return readFileAlloc(allocator, fallback_dir, sub_path, null);
+    }
     const base = std.fs.path.basename(path);
-    for (&dir_cache) |*entry| {
-        if (entry.handle != null and
-            std.mem.eql(u8, entry.root, root) and
-            std.mem.eql(u8, entry.dir_path, dir_path))
+    var hasher = std.hash.Wyhash.init(0);
+    hasher.update(root);
+    hasher.update(&.{0});
+    hasher.update(dir_path);
+    const home = @as(usize, @intCast(hasher.final() & (dir_cache.len - 1)));
+    var probe: usize = 0;
+    while (probe < 8) : (probe += 1) {
+        const entry = &dir_cache[(home + probe) & (dir_cache.len - 1)];
+        if (entry.handle == null) break;
+        if (std.mem.eql(u8, entry.root_buf[0..entry.root_len], root) and
+            std.mem.eql(u8, entry.dir_buf[0..entry.dir_len], dir_path))
         {
             return readFileAlloc(allocator, entry.handle.?, base, null);
         }
@@ -471,16 +496,21 @@ fn readViaDirCache(
     // fallback is that handle (sub_path == path then).
     const handle = fallback_dir.openDir(io(), dir_path, .{}) catch
         return readFileAlloc(allocator, fallback_dir, sub_path, null);
-    const slot = &dir_cache[dir_cache_next % dir_cache.len];
-    dir_cache_next += 1;
+    // Insert at the first empty probe slot, else evict home.
+    var slot = &dir_cache[home];
+    probe = 0;
+    while (probe < 8) : (probe += 1) {
+        const entry = &dir_cache[(home + probe) & (dir_cache.len - 1)];
+        if (entry.handle == null) {
+            slot = entry;
+            break;
+        }
+    }
     if (slot.handle) |old| old.close(io());
-    const page = std.heap.page_allocator;
-    if (slot.root.len > 0) page.free(slot.root);
-    if (slot.dir_path.len > 0) page.free(slot.dir_path);
-    slot.* = .{
-        .root = page.dupe(u8, root) catch "",
-        .dir_path = page.dupe(u8, dir_path) catch "",
-        .handle = handle,
-    };
+    @memcpy(slot.root_buf[0..root.len], root);
+    @memcpy(slot.dir_buf[0..dir_path.len], dir_path);
+    slot.root_len = root.len;
+    slot.dir_len = dir_path.len;
+    slot.handle = handle;
     return readFileAlloc(allocator, handle, base, null);
 }

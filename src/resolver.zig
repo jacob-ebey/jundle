@@ -228,43 +228,6 @@ const DirListing = struct {
     entries: std.StringHashMap(std.Io.File.Kind),
 };
 
-/// Result-cache key: the importer directory (interned, see
-/// `importerDir`), the specifier, and an options fingerprint id
-/// (see `optionsId`). A struct key hashes the two strings in
-/// place; the previous concatenated-string key allocated and
-/// copied ~200 bytes on every resolve, hit or miss.
-const ResultKey = struct {
-    options_id: u32,
-    dir: []const u8,
-    spec: []const u8,
-};
-
-const ResultKeyContext = struct {
-    pub fn hash(_: ResultKeyContext, key: ResultKey) u64 {
-        var hasher = std.hash.Wyhash.init(key.options_id);
-        hasher.update(key.dir);
-        hasher.update(&.{0});
-        hasher.update(key.spec);
-        return hasher.final();
-    }
-
-    pub fn eql(_: ResultKeyContext, a: ResultKey, b: ResultKey) bool {
-        return a.options_id == b.options_id and
-            std.mem.eql(u8, a.dir, b.dir) and
-            std.mem.eql(u8, a.spec, b.spec);
-    }
-};
-
-/// Owned copy of one distinct `Options` value, for fingerprint
-/// comparison. Distinct option sets per build are few (one per
-/// bundle/environment resolution), so a linear scan is fine.
-const OptionsKey = struct {
-    conditions: []const []const u8,
-    extensions: []const []const u8,
-    main_fields: []const []const u8,
-    alias: []const Alias,
-};
-
 /// One node_modules/NODE_PATH candidate for a package name,
 /// with its stat kind and (once read) package.json cached.
 /// The candidate list for an (importer directory, package
@@ -324,14 +287,6 @@ pub const Resolver = struct {
     /// another syscall, and callers fall back to stat/realpath
     /// of the full path, so exactness is preserved.
     missing_dir_cache: std.StringHashMap(void),
-    result_cache: std.HashMap(
-        ResultKey,
-        Result,
-        ResultKeyContext,
-        std.hash_map.default_max_load_percentage,
-    ),
-    /// Distinct options values seen, by fingerprint id.
-    options_keys: std.ArrayList(OptionsKey),
     /// Node_modules walk candidates by (importer directory,
     /// package name).
     walk_cache: std.HashMap(
@@ -343,8 +298,7 @@ pub const Resolver = struct {
     /// Importer directory interning: relative (or absolute)
     /// directory string -> absolute directory string. Importers
     /// cluster in few directories; interning avoids a join
-    /// allocation per resolve and gives result-cache keys a
-    /// stable owned directory string.
+    /// allocation per resolve.
     dir_intern: std.StringHashMap([]const u8),
     /// Nearest package.json at or above a directory.
     scope_cache: std.StringHashMap(?*PackageJson),
@@ -360,8 +314,6 @@ pub const Resolver = struct {
     stat_mutex: spin.RwMutex = .init,
     realpath_mutex: spin.RwMutex = .init,
     missing_dir_mutex: spin.RwMutex = .init,
-    result_mutex: spin.RwMutex = .init,
-    options_mutex: spin.RwMutex = .init,
     walk_mutex: spin.RwMutex = .init,
     dir_intern_mutex: spin.RwMutex = .init,
     scope_mutex: spin.RwMutex = .init,
@@ -384,13 +336,6 @@ pub const Resolver = struct {
             .stat_cache = std.StringHashMap(StatKind).init(allocator),
             .realpath_cache = std.StringHashMap([]const u8).init(allocator),
             .missing_dir_cache = std.StringHashMap(void).init(allocator),
-            .result_cache = std.HashMap(
-                ResultKey,
-                Result,
-                ResultKeyContext,
-                std.hash_map.default_max_load_percentage,
-            ).init(allocator),
-            .options_keys = .empty,
             .walk_cache = std.HashMap(
                 WalkKey,
                 []PackageCandidate,
@@ -487,76 +432,6 @@ pub const Resolver = struct {
     /// Fingerprint id for an options value, by content. The
     /// stored copy owns its strings, so caller mutation of the
     /// original slices is detected as a different options value.
-    fn optionsId(self: *Resolver, options: Options) Error!u32 {
-        {
-            self.options_mutex.lockRead();
-            defer self.options_mutex.unlockRead();
-            for (self.options_keys.items, 0..) |stored, i| {
-                if (optionsEql(stored, options)) return @intCast(i);
-            }
-        }
-        const owned: OptionsKey = .{
-            .conditions = try self.dupeStrings(options.conditions),
-            .extensions = try self.dupeStrings(options.extensions),
-            .main_fields = try self.dupeStrings(options.main_fields),
-            .alias = blk: {
-                const alias = try self.alloc().alloc(Alias, options.alias.len);
-                for (options.alias, alias) |from, *to| {
-                    to.* = .{
-                        .from = try self.alloc().dupe(u8, from.from),
-                        .to = if (from.to) |target|
-                            try self.alloc().dupe(u8, target)
-                        else
-                            null,
-                    };
-                }
-                break :blk alias;
-            },
-        };
-        lock(&self.options_mutex);
-        defer unlock(&self.options_mutex);
-        for (self.options_keys.items, 0..) |stored, i| {
-            if (optionsEql(stored, options)) return @intCast(i);
-        }
-        try self.options_keys.append(self.alloc(), owned);
-        return @intCast(self.options_keys.items.len - 1);
-    }
-
-    fn dupeStrings(
-        self: *Resolver,
-        strings: []const []const u8,
-    ) Error![]const []const u8 {
-        const out = try self.alloc().alloc([]const u8, strings.len);
-        for (strings, out) |from, *to| {
-            to.* = try self.alloc().dupe(u8, from);
-        }
-        return out;
-    }
-
-    fn optionsEql(stored: OptionsKey, options: Options) bool {
-        return stringsEql(stored.conditions, options.conditions) and
-            stringsEql(stored.extensions, options.extensions) and
-            stringsEql(stored.main_fields, options.main_fields) and
-            stored.alias.len == options.alias.len and blk: {
-            for (stored.alias, options.alias) |a, b| {
-                if (!std.mem.eql(u8, a.from, b.from)) break :blk false;
-                if ((a.to == null) != (b.to == null)) break :blk false;
-                if (a.to != null and !std.mem.eql(u8, a.to.?, b.to.?)) {
-                    break :blk false;
-                }
-            }
-            break :blk true;
-        };
-    }
-
-    fn stringsEql(a: []const []const u8, b: []const []const u8) bool {
-        if (a.len != b.len) return false;
-        for (a, b) |x, y| {
-            if (!std.mem.eql(u8, x, y)) return false;
-        }
-        return true;
-    }
-
     // -----------------------------------------------------------------
     // Path helpers (internal paths are absolute, native separators)
     // -----------------------------------------------------------------
@@ -1071,8 +946,8 @@ pub const Resolver = struct {
     /// is a detailed ResolveFailed (matching oxc-resolver).
     fn packageJson(self: *Resolver, dir: []const u8) Error!?*PackageJson {
         {
-            lock(&self.pkg_mutex);
-            defer unlock(&self.pkg_mutex);
+            self.pkg_mutex.lockRead();
+            defer self.pkg_mutex.unlockRead();
             if (self.pkg_cache.get(dir)) |cached| return cached;
             if (self.pkg_error_cache.get(dir)) |message| {
                 setDiagnostic(message);
@@ -2406,28 +2281,14 @@ pub const Resolver = struct {
         // Failures are not cached, so diagnostics still name the
         // exact importer (the caller formats them).
         const importer_dir = try self.importerDir(importer);
-        const options_id = try self.optionsId(options);
-        const key: ResultKey = .{
-            .options_id = options_id,
-            .dir = importer_dir,
-            .spec = spec,
-        };
-        if (cacheGet(&self.result_mutex, &self.result_cache, key)) |cached| return cached;
-        // No lock held across resolution: a concurrent
-        // duplicate computation is fine, first insert wins.
-        const result = try self.resolveUncached(
-            options,
-            spec,
-            importer_dir,
-            0,
-        );
-        const owned_spec = self.alloc().dupe(u8, spec) catch return result;
-        const owned_key: ResultKey = .{
-            .options_id = options_id,
-            .dir = importer_dir,
-            .spec = owned_spec,
-        };
-        return cachePutFirst(&self.result_mutex, &self.result_cache, owned_key, result);
+        // No result cache here: graph.resolveSpecifier already
+        // caches by (bundle, env, spec, importer directory,
+        // attrs), so a second cache at this layer was a hash +
+        // lock + insert on nearly every resolve, and unique
+        // relative specifiers (the react-10000 shape) missed
+        // both. optionsId is likewise only needed for that
+        // key, so it is not computed on this path at all.
+        return self.resolveUncached(options, spec, importer_dir, 0);
     }
 
     fn resolveUncached(
