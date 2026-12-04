@@ -367,7 +367,11 @@ pub fn loadFile(allocator: std.mem.Allocator, root: []const u8, path: []const u8
             pending_error = "out of memory";
             return null;
         };
-    const data = readFileAlloc(allocator, dir, sub_path, null) catch |err| switch (err) {
+    // Per-directory handle: openat(dir, basename) instead of
+    // traversing every path component from the root per file.
+    // Thread-local 8-entry cache; module files cluster in few
+    // directories. Falls back to the root-relative path.
+    const data = readViaDirCache(allocator, root, path, dir, sub_path) catch |err| switch (err) {
         error.FileNotFound, error.NotDir, error.IsDir => return null,
         error.OutOfMemory => {
             pending_error = "out of memory";
@@ -432,4 +436,51 @@ fn writeOnce(abs: []const u8, contents: []const u8, op: *[]const u8) !void {
     defer file.close(io());
     op.* = "write";
     try file.writeStreamingAll(io(), contents);
+}
+
+const DirCacheEntry = struct {
+    root: []const u8 = "",
+    dir_path: []const u8 = "",
+    handle: ?std.Io.Dir = null,
+};
+threadlocal var dir_cache: [8]DirCacheEntry = @splat(.{});
+threadlocal var dir_cache_next: usize = 0;
+
+fn readViaDirCache(
+    allocator: std.mem.Allocator,
+    root: []const u8,
+    path: []const u8,
+    fallback_dir: std.Io.Dir,
+    sub_path: []const u8,
+) ![]u8 {
+    if (std.fs.path.isAbsolute(path)) {
+        return readFileAlloc(allocator, fallback_dir, sub_path, null);
+    }
+    const dir_path = std.fs.path.dirname(path) orelse
+        return readFileAlloc(allocator, fallback_dir, sub_path, null);
+    const base = std.fs.path.basename(path);
+    for (&dir_cache) |*entry| {
+        if (entry.handle != null and
+            std.mem.eql(u8, entry.root, root) and
+            std.mem.eql(u8, entry.dir_path, dir_path))
+        {
+            return readFileAlloc(allocator, entry.handle.?, base, null);
+        }
+    }
+    // Open the directory relative to the root handle when the
+    // fallback is that handle (sub_path == path then).
+    const handle = fallback_dir.openDir(io(), dir_path, .{}) catch
+        return readFileAlloc(allocator, fallback_dir, sub_path, null);
+    const slot = &dir_cache[dir_cache_next % dir_cache.len];
+    dir_cache_next += 1;
+    if (slot.handle) |old| old.close(io());
+    const page = std.heap.page_allocator;
+    if (slot.root.len > 0) page.free(slot.root);
+    if (slot.dir_path.len > 0) page.free(slot.dir_path);
+    slot.* = .{
+        .root = page.dupe(u8, root) catch "",
+        .dir_path = page.dupe(u8, dir_path) catch "",
+        .handle = handle,
+    };
+    return readFileAlloc(allocator, handle, base, null);
 }

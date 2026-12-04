@@ -166,7 +166,7 @@ const SubpathIndex = struct {
     /// Guards the lazy `patterns`/`as_object` and each
     /// entry's lazy `parsed`; `entries`/`by_key` are
     /// immutable once the index is published via a cache.
-    mutex: spin.Mutex = .init,
+    mutex: spin.RwMutex = .init,
 };
 
 const ExportsField = union(enum) {
@@ -209,7 +209,7 @@ const PackageJson = struct {
     /// Guards `exports_value`, the lazy parse of a raw
     /// non-object `exports`; every other field is immutable
     /// once the package.json is published through a cache.
-    exports_mutex: spin.Mutex = .init,
+    exports_mutex: spin.RwMutex = .init,
     exports_value: ?Json = null,
 
     fn stringField(self: *PackageJson, field: []const u8) ?[]const u8 {
@@ -280,7 +280,7 @@ const PackageCandidate = struct {
     pkg_known: bool = false,
     /// Guards `pkg`/`pkg_known`; candidates are shared by
     /// every thread resolving through the walk cache.
-    mutex: spin.Mutex = .init,
+    mutex: spin.RwMutex = .init,
 };
 
 const WalkKey = struct {
@@ -356,17 +356,17 @@ pub const Resolver = struct {
     // Per-cache mutexes, held only for map get/put, never
     // across filesystem work or recursive resolution.
     /// Guards `pkg_cache` and `pkg_error_cache` together.
-    pkg_mutex: spin.Mutex = .init,
-    stat_mutex: spin.Mutex = .init,
-    realpath_mutex: spin.Mutex = .init,
-    missing_dir_mutex: spin.Mutex = .init,
-    result_mutex: spin.Mutex = .init,
-    options_mutex: spin.Mutex = .init,
-    walk_mutex: spin.Mutex = .init,
-    dir_intern_mutex: spin.Mutex = .init,
-    scope_mutex: spin.Mutex = .init,
-    type_mutex: spin.Mutex = .init,
-    listing_mutex: spin.Mutex = .init,
+    pkg_mutex: spin.RwMutex = .init,
+    stat_mutex: spin.RwMutex = .init,
+    realpath_mutex: spin.RwMutex = .init,
+    missing_dir_mutex: spin.RwMutex = .init,
+    result_mutex: spin.RwMutex = .init,
+    options_mutex: spin.RwMutex = .init,
+    walk_mutex: spin.RwMutex = .init,
+    dir_intern_mutex: spin.RwMutex = .init,
+    scope_mutex: spin.RwMutex = .init,
+    type_mutex: spin.RwMutex = .init,
+    listing_mutex: spin.RwMutex = .init,
 
     pub fn init(
         allocator: Allocator,
@@ -412,33 +412,33 @@ pub const Resolver = struct {
         return std.Io.Threaded.global_single_threaded.io();
     }
 
-    fn lock(mutex: *spin.Mutex) void {
+    fn lock(mutex: *spin.RwMutex) void {
         mutex.lock();
     }
 
-    fn unlock(mutex: *spin.Mutex) void {
+    fn unlock(mutex: *spin.RwMutex) void {
         mutex.unlock();
     }
 
     /// Map get under the cache's mutex. The lock is released
     /// before any computation the caller does on a miss.
     fn cacheGet(
-        mutex: *spin.Mutex,
+        mutex: *spin.RwMutex,
         map: anytype,
         key: anytype,
     ) @TypeOf(map.get(key)) {
-        lock(mutex);
-        defer unlock(mutex);
+        mutex.lockRead();
+        defer mutex.unlockRead();
         return map.get(key);
     }
 
     fn cacheContains(
-        mutex: *spin.Mutex,
+        mutex: *spin.RwMutex,
         map: anytype,
         key: anytype,
     ) bool {
-        lock(mutex);
-        defer unlock(mutex);
+        mutex.lockRead();
+        defer mutex.unlockRead();
         return map.contains(key);
     }
 
@@ -448,7 +448,7 @@ pub const Resolver = struct {
     /// pointer identity stays stable), or `value` uncached
     /// when the insert runs out of memory.
     fn cachePutFirst(
-        mutex: *spin.Mutex,
+        mutex: *spin.RwMutex,
         map: anytype,
         key: anytype,
         value: anytype,
@@ -489,8 +489,8 @@ pub const Resolver = struct {
     /// original slices is detected as a different options value.
     fn optionsId(self: *Resolver, options: Options) Error!u32 {
         {
-            lock(&self.options_mutex);
-            defer unlock(&self.options_mutex);
+            self.options_mutex.lockRead();
+            defer self.options_mutex.unlockRead();
             for (self.options_keys.items, 0..) |stored, i| {
                 if (optionsEql(stored, options)) return @intCast(i);
             }
@@ -2334,7 +2334,36 @@ pub const Resolver = struct {
     /// so this is usually one hash lookup instead of a join
     /// allocation, and the returned string is owned by the
     /// resolver (stable cache-key material).
+    // Thread-local last importer directory: discovery workers
+    // resolve many imports from sibling files in one directory,
+    // so the common case is a pointer/length/content compare
+    // instead of a hash + lock. Key and result point into
+    // build-lifetime allocations (module ids, interned dirs);
+    // the resolver pointer guards against reuse across builds
+    // in one process, and content is compared, not just
+    // identity, so a recycled allocation cannot alias.
+    threadlocal var tls_importer_resolver: ?*Resolver = null;
+    threadlocal var tls_importer_key: []const u8 = "";
+    threadlocal var tls_importer_dir: []const u8 = "";
+
     fn importerDir(self: *Resolver, importer: []const u8) Error![]const u8 {
+        // Cache key is the importer's directory portion, so
+        // sibling files share the entry.
+        const key = std.fs.path.dirname(importer) orelse
+            return self.importerDirUncached(importer);
+        if (tls_importer_resolver == self and
+            std.mem.eql(u8, tls_importer_key, key))
+        {
+            return tls_importer_dir;
+        }
+        const dir = try self.importerDirUncached(importer);
+        tls_importer_resolver = self;
+        tls_importer_key = key;
+        tls_importer_dir = dir;
+        return dir;
+    }
+
+    fn importerDirUncached(self: *Resolver, importer: []const u8) Error![]const u8 {
         if (importer.len == 0 or importer[0] == 0) return self.root;
         // Virtual/scheme importer ids have no directory.
         if (std.mem.indexOf(u8, importer, "://") != null) return self.root;

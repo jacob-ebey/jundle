@@ -55,3 +55,54 @@ pub const Mutex = struct {
         self.inner.unlock();
     }
 };
+
+/// Read-write spinlock for cache maps: gets (the hot path,
+/// usually hits) proceed concurrently; puts are exclusive.
+/// State: -1 writer held, >=0 reader count. Writer starvation
+/// is bounded in practice because readers hold for one hash
+/// lookup and puts are comparatively rare; a waiting writer
+/// spins/yields like Mutex.
+pub const RwMutex = struct {
+    state: std.atomic.Value(i32) align(std.atomic.cache_line) = .init(0),
+
+    pub const init: RwMutex = .{};
+
+    pub fn lockRead(self: *RwMutex) void {
+        var spins: usize = 0;
+        while (true) {
+            const current = self.state.load(.monotonic);
+            if (current >= 0 and
+                self.state.cmpxchgWeak(current, current + 1, .acquire, .monotonic) == null)
+            {
+                return;
+            }
+            if (spins < 128) {
+                std.atomic.spinLoopHint();
+                spins += 1;
+            } else {
+                std.Thread.yield() catch {};
+            }
+        }
+    }
+
+    pub fn unlockRead(self: *RwMutex) void {
+        _ = self.state.fetchSub(1, .release);
+    }
+
+    pub fn lock(self: *RwMutex) void {
+        var spins: usize = 0;
+        while (true) {
+            if (self.state.cmpxchgWeak(0, -1, .acquire, .monotonic) == null) return;
+            if (spins < 128) {
+                std.atomic.spinLoopHint();
+                spins += 1;
+            } else {
+                std.Thread.yield() catch {};
+            }
+        }
+    }
+
+    pub fn unlock(self: *RwMutex) void {
+        self.state.store(0, .release);
+    }
+};
