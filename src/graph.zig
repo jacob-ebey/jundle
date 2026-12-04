@@ -440,9 +440,11 @@ const Binding = struct {
     type_only: bool,
 };
 
+const ImportKind = enum { static, dynamic };
+
 const ImportRef = struct {
     target: usize,
-    kind: enum { static, dynamic },
+    kind: ImportKind,
     specifier: []const u8,
     bindings: []const Binding = &.{},
     phase: ?[]const u8 = null,
@@ -3733,7 +3735,7 @@ fn eliminate(state: *Shake, index: usize) BuildError!void {
 }
 
 // ---------------------------------------------------------------------
-// Manifest virtual modules + placeholder expansion (PORT.md §6)
+// Manifest ids and paths (PORT.md §6)
 // ---------------------------------------------------------------------
 
 fn serverModuleId(file: []const u8) []const u8 {
@@ -3743,21 +3745,6 @@ fn serverModuleId(file: []const u8) []const u8 {
     var out: [8]u8 = undefined;
     for (0..8) |i| out[i] = base62[hash[i] % 62];
     return alloc().dupe(u8, &out) catch "00000000";
-}
-
-fn chunkFile(bundle: usize) []const u8 {
-    // TEMPORARY one-chunk-per-bundle naming (shake/chunk/emit are
-    // separate work): first entry stem, else bundle name.
-    const b = &config.bundles[bundle];
-    if (b.entries.len > 0) {
-        const base = std.fs.path.basename(b.entries[0].request);
-        const stem = if (std.mem.lastIndexOfScalar(u8, base, '.')) |dot|
-            base[0..dot]
-        else
-            base;
-        return std.fmt.allocPrint(alloc(), "{s}.js", .{stem}) catch "bundle.js";
-    }
-    return std.fmt.allocPrint(alloc(), "{s}.js", .{b.name}) catch "bundle.js";
 }
 
 fn relativePath(from_dir: []const u8, to_path: []const u8) []const u8 {
@@ -3799,122 +3786,1407 @@ const ReferenceTarget = struct {
     is_client: bool,
 };
 
+// ---------------------------------------------------------------------
+// Chunking (PORT.md §4)
+//
+// Roots are bundle entries, split points, and dynamic-import
+// targets; a "use server-entry" module is a marker, not a root.
+// Kosaraju SCCs over static edges (a cycle shares a chunk) in
+// importers-first order, then one ownership walk: one real owner
+// joins that chunk, several go to a shared chunk keyed by the
+// sorted owner set, none is an unreachable chunk. Client-entry-
+// point associations are tagged owners, never real owners.
+// Chunk ids are identity keys; names are identity-based, with
+// entry chunks unhashed and client-entry chunks fingerprinted.
+// ---------------------------------------------------------------------
+
+const Chunk = struct {
+    id: []const u8,
+    name: []const u8,
+    bundle: usize,
+    modules: []const usize,
+    static_deps: []const usize = &.{},
+    dynamic_deps: []const usize = &.{},
+    is_entry: bool = false,
+    is_split_point: bool = false,
+    client_entry_points: []const usize = &.{},
+};
+
+var chunks: std.ArrayList(Chunk) = .empty;
+var module_chunk: std.AutoHashMap(usize, usize) = undefined;
+
+fn dependenciesOf(index: usize) BuildError![]const usize {
+    var deps: std.ArrayList(usize) = .empty;
+    const module = modulePtr(index) orelse return deps.items;
+    for (module.imports) |ref| {
+        var exists = false;
+        for (deps.items) |existing| {
+            if (existing == ref.target) exists = true;
+        }
+        if (!exists) try deps.append(alloc(), ref.target);
+    }
+    return deps.items;
+}
+
+/// Split-point node -> server-entry nodes whose client entry point
+/// it belongs to (itself and same-file split-point siblings).
+fn computeClientEntryPoints() BuildError!std.AutoHashMap(usize, []const usize) {
+    var result_lists = std.AutoHashMap(usize, std.ArrayList(usize)).init(alloc());
+    for (config.bundles) |*bundle| {
+        for (bundle.server_entries.items) |entry| {
+            var seen = std.AutoHashMap(usize, void).init(alloc());
+            var stack: std.ArrayList(usize) = .empty;
+            try stack.append(alloc(), entry);
+            while (stack.pop()) |current| {
+                if (seen.contains(current)) continue;
+                try seen.put(current, {});
+                const node = nodes.items[current];
+                if (node.kind == .module and node.kind.module.split_point and
+                    !node.kind.module.dropped)
+                {
+                    for (nodes.items, 0..) |sibling, sibling_index| {
+                        if (!std.mem.eql(u8, sibling.file, node.file)) continue;
+                        if (sibling.kind != .module) continue;
+                        if (!sibling.kind.module.split_point) continue;
+                        if (sibling.kind.module.dropped) continue;
+                        const list_entry = try result_lists.getOrPut(sibling_index);
+                        if (!list_entry.found_existing) list_entry.value_ptr.* = .empty;
+                        var exists = false;
+                        for (list_entry.value_ptr.items) |existing| {
+                            if (existing == entry) exists = true;
+                        }
+                        if (!exists) try list_entry.value_ptr.append(alloc(), entry);
+                    }
+                }
+                for (try dependenciesOf(current)) |dep| {
+                    try stack.append(alloc(), dep);
+                }
+                switch (node.kind) {
+                    .client_entry, .server_entry => |target| try stack.append(alloc(), target),
+                    .module => |module| {
+                        if (module.reference_target) |target| {
+                            try stack.append(alloc(), target);
+                        }
+                    },
+                    .external => {},
+                }
+            }
+        }
+    }
+    var result = std.AutoHashMap(usize, []const usize).init(alloc());
+    var it = result_lists.iterator();
+    while (it.next()) |entry| try result.put(entry.key_ptr.*, entry.value_ptr.items);
+    return result;
+}
+
+fn shortHash(value: []const u8) []const u8 {
+    var hash: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(value, &hash, .{});
+    const hex = std.fmt.allocPrint(alloc(), "{x}", .{hash}) catch "00000000";
+    return hex[0..8];
+}
+
+fn replaceExt(file: []const u8, ext: []const u8) BuildError![]const u8 {
+    const base = std.fs.path.basename(file);
+    if (std.mem.lastIndexOfScalar(u8, base, '.')) |dot| {
+        return std.fmt.allocPrint(alloc(), "{s}{s}", .{ base[0..dot], ext });
+    }
+    return std.fmt.allocPrint(alloc(), "{s}{s}", .{ base, ext });
+}
+
+fn chunkAll() BuildError!void {
+    const client_entry_points = try computeClientEntryPoints();
+    // Real modules behind "use client-entry" references: their
+    // entry chunk is a browser asset, fingerprinted.
+    var client_entries = std.AutoHashMap(usize, void).init(alloc());
+    for (nodes.items) |node| {
+        if (node.kind == .client_entry) {
+            try client_entries.put(node.kind.client_entry, {});
+        }
+    }
+    for (config.bundles, 0..) |_, bundle_index| {
+        try chunkBundle(bundle_index, client_entry_points, client_entries);
+    }
+    // Chunk deps from module edges, cross-bundle included.
+    for (chunks.items, 0..) |*chunk, chunk_index| {
+        var static_deps: std.ArrayList(usize) = .empty;
+        var dynamic_deps: std.ArrayList(usize) = .empty;
+        for (chunk.modules) |module_index| {
+            const module = modulePtr(module_index) orelse continue;
+            for (module.imports) |ref| {
+                const target = followReference(ref.target);
+                const target_chunk = module_chunk.get(target) orelse continue;
+                if (target_chunk == chunk_index) continue;
+                const list = if (ref.kind == .static) &static_deps else &dynamic_deps;
+                var exists = false;
+                for (list.items) |existing| {
+                    if (existing == target_chunk) exists = true;
+                }
+                if (!exists) try list.append(alloc(), target_chunk);
+            }
+        }
+        chunk.static_deps = static_deps.items;
+        chunk.dynamic_deps = dynamic_deps.items;
+    }
+}
+
+fn chunkBundle(
+    bundle_index: usize,
+    client_entry_points: std.AutoHashMap(usize, []const usize),
+    client_entries: std.AutoHashMap(usize, void),
+) BuildError!void {
+    var modules: std.ArrayList(usize) = .empty;
+    var position = std.AutoHashMap(usize, usize).init(alloc());
+    for (nodes.items, 0..) |node, index| {
+        if (node.bundle != bundle_index) continue;
+        if (node.kind != .module) continue;
+        if (node.kind.module.dropped) continue;
+        try position.put(index, modules.items.len);
+        try modules.append(alloc(), index);
+    }
+    if (modules.items.len == 0) return;
+
+    var entries = std.AutoHashMap(usize, void).init(alloc());
+    for (config.bundles[bundle_index].entry_nodes.items) |entry| {
+        try entries.put(followReference(entry), {});
+    }
+    var split_points = std.AutoHashMap(usize, void).init(alloc());
+    var dynamic_targets = std.AutoHashMap(usize, void).init(alloc());
+    for (modules.items) |index| {
+        const module = modulePtr(index).?;
+        if (module.split_point) try split_points.put(index, {});
+        for (module.imports) |ref| {
+            if (ref.kind == .dynamic) {
+                try dynamic_targets.put(followReference(ref.target), {});
+            }
+        }
+    }
+
+    // Forward/reverse static adjacency, intra-bundle, duplicates
+    // and self-edges preserved in import order.
+    const count = modules.items.len;
+    var forward = try alloc().alloc(std.ArrayList(usize), count);
+    var reverse = try alloc().alloc(std.ArrayList(usize), count);
+    for (0..count) |i| {
+        forward[i] = .empty;
+        reverse[i] = .empty;
+    }
+    for (modules.items, 0..) |index, i| {
+        const module = modulePtr(index).?;
+        for (module.imports) |ref| {
+            if (ref.kind != .static) continue;
+            const target = followReference(ref.target);
+            const target_pos = position.get(target) orelse continue;
+            try forward[i].append(alloc(), target_pos);
+            try reverse[target_pos].append(alloc(), i);
+        }
+    }
+
+    const sccs = try kosaraju(count, forward, reverse);
+    var scc_of = try alloc().alloc(usize, count);
+    for (sccs, 0..) |scc, i| {
+        for (scc) |pos| scc_of[pos] = i;
+    }
+    var scc_owners = try alloc().alloc(std.ArrayList(Owner), sccs.len);
+    for (0..sccs.len) |i| scc_owners[i] = .empty;
+
+    const ChunkBuilder = struct {
+        id: []const u8,
+        modules: std.ArrayList(usize),
+        is_entry: bool = false,
+        is_split_point: bool = false,
+        client_entry_points: std.ArrayList(usize),
+    };
+    var builders: std.ArrayList(ChunkBuilder) = .empty;
+    var builder_by_id = std.StringHashMap(usize).init(alloc());
+    const ensureChunk = struct {
+        fn ensure(
+            list: *std.ArrayList(ChunkBuilder),
+            by_id: *std.StringHashMap(usize),
+            id: []const u8,
+        ) BuildError!usize {
+            if (by_id.get(id)) |existing| return existing;
+            const index = list.items.len;
+            try list.append(alloc(), .{
+                .id = id,
+                .modules = .empty,
+                .client_entry_points = .empty,
+            });
+            try by_id.put(id, index);
+            return index;
+        }
+    }.ensure;
+
+    for (sccs, 0..) |scc, scc_index| {
+        var roots: std.ArrayList(usize) = .empty;
+        for (scc) |pos| {
+            const index = modules.items[pos];
+            if (entries.contains(index) or split_points.contains(index) or
+                dynamic_targets.contains(index))
+            {
+                try roots.append(alloc(), index);
+            }
+        }
+        const owners = &scc_owners[scc_index];
+        var real_owners: std.ArrayList(usize) = .empty;
+        for (owners.items) |owner| {
+            switch (owner) {
+                .module => |owner_index| try real_owners.append(alloc(), owner_index),
+                .client_association => {},
+            }
+        }
+        var chunk_id: []const u8 = undefined;
+        if (roots.items.len > 0) {
+            chunk_id = nodes.items[roots.items[0]].key;
+            try addOwner(owners, .{ .module = roots.items[0] });
+        } else if (real_owners.items.len == 1) {
+            chunk_id = nodes.items[real_owners.items[0]].key;
+        } else if (real_owners.items.len == 0) {
+            chunk_id = nodes.items[modules.items[scc[0]]].key;
+            try addOwner(owners, .{ .module = modules.items[scc[0]] });
+        } else {
+            var owner_keys: std.ArrayList([]const u8) = .empty;
+            for (real_owners.items) |owner_index| {
+                try owner_keys.append(alloc(), nodes.items[owner_index].key);
+            }
+            std.mem.sort([]const u8, owner_keys.items, {}, struct {
+                fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+                    return std.mem.order(u8, a, b) == .lt;
+                }
+            }.lessThan);
+            chunk_id = try std.fmt.allocPrint(
+                alloc(),
+                "shared:{s}",
+                .{try std.mem.join(alloc(), ",", owner_keys.items)},
+            );
+        }
+        const builder_index = try ensureChunk(&builders, &builder_by_id, chunk_id);
+        for (scc) |pos| {
+            const index = modules.items[pos];
+            try builders.items[builder_index].modules.append(alloc(), index);
+            if (entries.contains(index)) builders.items[builder_index].is_entry = true;
+            if (split_points.contains(index)) {
+                builders.items[builder_index].is_split_point = true;
+                if (client_entry_points.get(index)) |ceps| {
+                    for (ceps) |cep| {
+                        try addUniqueUsize(
+                            &builders.items[builder_index].client_entry_points,
+                            cep,
+                        );
+                    }
+                }
+            }
+        }
+        for (owners.items) |owner| {
+            switch (owner) {
+                .client_association => |cep| try addUniqueUsize(
+                    &builders.items[builder_index].client_entry_points,
+                    cep,
+                ),
+                .module => {},
+            }
+        }
+
+        // Propagate owners to static successors. A root is an
+        // ownership boundary: only its own key (and its client
+        // entry points) propagate forward.
+        var propagate: std.ArrayList(Owner) = .empty;
+        if (roots.items.len > 0) {
+            try propagate.append(alloc(), .{ .module = roots.items[0] });
+        } else {
+            for (owners.items) |owner| try propagate.append(alloc(), owner);
+        }
+        for (scc) |pos| {
+            const index = modules.items[pos];
+            if (split_points.contains(index)) {
+                if (client_entry_points.get(index)) |ceps| {
+                    for (ceps) |cep| {
+                        try addOwner(&propagate, .{ .client_association = cep });
+                    }
+                }
+            }
+        }
+        for (scc) |pos| {
+            for (forward[pos].items) |target_pos| {
+                const target_scc = scc_of[target_pos];
+                if (target_scc == scc_index) continue;
+                for (propagate.items) |owner| {
+                    try addOwner(&scc_owners[target_scc], owner);
+                }
+            }
+        }
+    }
+
+    var used_names = std.StringHashMap(void).init(alloc());
+    for (builders.items) |builder| {
+        var name: []const u8 = undefined;
+        if (builder.is_entry) {
+            var entry_index = builder.modules.items[0];
+            for (builder.modules.items) |index| {
+                if (entries.contains(index)) {
+                    entry_index = index;
+                    break;
+                }
+            }
+            const file = nodes.items[entry_index].file;
+            name = if (client_entries.contains(entry_index))
+                try std.fmt.allocPrint(
+                    alloc(),
+                    "{s}-{s}.js",
+                    .{ try replaceExt(file, ""), shortHash(builder.id) },
+                )
+            else
+                try replaceExt(file, ".js");
+        } else if (std.mem.startsWith(u8, builder.id, "shared:")) {
+            name = try std.fmt.allocPrint(alloc(), "shared-{s}.js", .{shortHash(builder.id)});
+        } else {
+            const file = nodes.items[builder.modules.items[0]].file;
+            name = try std.fmt.allocPrint(
+                alloc(),
+                "{s}-{s}.js",
+                .{ try replaceExt(file, ""), shortHash(builder.id) },
+            );
+        }
+        var unique = name;
+        var n: usize = 2;
+        while (used_names.contains(unique)) {
+            const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse name.len;
+            unique = try std.fmt.allocPrint(
+                alloc(),
+                "{s}-{d}{s}",
+                .{ name[0..dot], n, name[dot..] },
+            );
+            n += 1;
+        }
+        try used_names.put(unique, {});
+
+        const ceps = builder.client_entry_points.items;
+        std.mem.sort(usize, ceps, {}, struct {
+            fn lessThan(_: void, a: usize, b: usize) bool {
+                return std.mem.order(u8, nodes.items[a].key, nodes.items[b].key) == .lt;
+            }
+        }.lessThan);
+        const chunk_index = chunks.items.len;
+        try chunks.append(alloc(), .{
+            .id = builder.id,
+            .name = unique,
+            .bundle = bundle_index,
+            .modules = builder.modules.items,
+            .is_entry = builder.is_entry,
+            .is_split_point = builder.is_split_point,
+            .client_entry_points = ceps,
+        });
+        for (builder.modules.items) |index| {
+            try module_chunk.put(index, chunk_index);
+        }
+    }
+}
+
+fn addOwner(list: *std.ArrayList(Owner), owner: Owner) BuildError!void {
+    for (list.items) |existing| {
+        if (std.meta.eql(existing, owner)) return;
+    }
+    try list.append(alloc(), owner);
+}
+
+fn addUniqueUsize(list: *std.ArrayList(usize), value: usize) BuildError!void {
+    for (list.items) |existing| {
+        if (existing == value) return;
+    }
+    try list.append(alloc(), value);
+}
+
+/// Kosaraju's algorithm, iterative. SCCs in importers-first order;
+/// member order is observable and matches jundle-js exactly.
+fn kosaraju(
+    count: usize,
+    forward: []std.ArrayList(usize),
+    reverse: []std.ArrayList(usize),
+) BuildError![]const []const usize {
+    var visited = try alloc().alloc(bool, count);
+    @memset(visited, false);
+    var finish: std.ArrayList(usize) = .empty;
+    const Frame = struct { pos: usize, next: usize };
+    for (0..count) |start| {
+        if (visited[start]) continue;
+        var stack: std.ArrayList(Frame) = .empty;
+        visited[start] = true;
+        try stack.append(alloc(), .{ .pos = start, .next = 0 });
+        while (stack.items.len > 0) {
+            const top = &stack.items[stack.items.len - 1];
+            if (top.next < forward[top.pos].items.len) {
+                const next = forward[top.pos].items[top.next];
+                top.next += 1;
+                if (!visited[next]) {
+                    visited[next] = true;
+                    try stack.append(alloc(), .{ .pos = next, .next = 0 });
+                }
+            } else {
+                try finish.append(alloc(), top.pos);
+                _ = stack.pop();
+            }
+        }
+    }
+    var assigned = try alloc().alloc(bool, count);
+    @memset(assigned, false);
+    var sccs: std.ArrayList([]const usize) = .empty;
+    var i = finish.items.len;
+    while (i > 0) {
+        i -= 1;
+        const start = finish.items[i];
+        if (assigned[start]) continue;
+        var scc: std.ArrayList(usize) = .empty;
+        var stack: std.ArrayList(usize) = .empty;
+        assigned[start] = true;
+        try stack.append(alloc(), start);
+        while (stack.pop()) |pos| {
+            try scc.append(alloc(), pos);
+            for (reverse[pos].items) |next| {
+                if (!assigned[next]) {
+                    assigned[next] = true;
+                    try stack.append(alloc(), next);
+                }
+            }
+        }
+        try sccs.append(alloc(), scc.items);
+    }
+    return sccs.items;
+}
+
+fn relativeChunkPath(from_chunk: usize, to_chunk: usize) []const u8 {
+    const from = chunks.items[from_chunk];
+    const to = chunks.items[to_chunk];
+    const target_path = std.fmt.allocPrint(
+        alloc(),
+        "{s}/{s}",
+        .{ config.bundles[to.bundle].out_dir, to.name },
+    ) catch to.name;
+    return relativePath(config.bundles[from.bundle].out_dir, target_path);
+}
+
+fn clientChunkForFile(file: []const u8) ?usize {
+    const client_bundle = bundleIndex(config.client_bundle) orelse return null;
+    var fallback: ?usize = null;
+    for (nodes.items, 0..) |node, index| {
+        if (node.bundle != client_bundle) continue;
+        if (!std.mem.eql(u8, node.file, file)) continue;
+        if (node.kind != .module or node.kind.module.dropped) continue;
+        if (fallback == null) fallback = index;
+        if (node.kind.module.split_point) {
+            return module_chunk.get(index);
+        }
+    }
+    const index = fallback orelse return null;
+    return module_chunk.get(index);
+}
+
+/// Every export name a module provides, following `export *`
+/// (excluding its default), type-only exports excluded.
+fn exportNamesOf(index: usize) BuildError![]const []const u8 {
+    var names: std.ArrayList([]const u8) = .empty;
+    var seen = std.AutoHashMap(usize, void).init(alloc());
+    try collectExportNamesOf(index, &seen, &names);
+    return names.items;
+}
+
+fn collectExportNamesOf(
+    index: usize,
+    seen: *std.AutoHashMap(usize, void),
+    names: *std.ArrayList([]const u8),
+) BuildError!void {
+    if (seen.contains(index)) return;
+    try seen.put(index, {});
+    const module = modulePtr(index) orelse return;
+    for (module.exports) |ref| {
+        if (ref.type_only) continue;
+        if (ref.name) |name| {
+            var exists = false;
+            for (names.items) |existing| {
+                if (std.mem.eql(u8, existing, name)) exists = true;
+            }
+            if (!exists) try names.append(alloc(), name);
+        }
+        if (ref.kind == .star) {
+            if (ref.from) |from| {
+                var sub_names: std.ArrayList([]const u8) = .empty;
+                try collectExportNamesOf(followReference(from), seen, &sub_names);
+                for (sub_names.items) |name| {
+                    if (std.mem.eql(u8, name, "default")) continue;
+                    var exists = false;
+                    for (names.items) |existing| {
+                        if (std.mem.eql(u8, existing, name)) exists = true;
+                    }
+                    if (!exists) try names.append(alloc(), name);
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Chunk-wide naming and renaming (PORT.md §5)
+//
+// Every chunk's names are assigned before any chunk is emitted: a
+// cross-chunk import specifier is rewritten to the defining
+// binding's chunk-wide name in the target chunk. Phases per chunk
+// in module order: export bindings, import bindings (same-chunk
+// imports alias the defining binding's wide name directly),
+// remaining root bindings. Claims suffix $2, $3, ... and avoid
+// names that would capture or be shadowed in the modules where
+// the binding is declared or used (nested bindings and unresolved
+// globals), so valid code does not fail renaming.
+// ---------------------------------------------------------------------
+
+const BindingKey = struct { module: usize, symbol: SymbolId };
+
+const ChunkNames = struct {
+    chunk_index: usize,
+    claimed: std.StringHashMap(void),
+    by_binding: std.AutoHashMap(BindingKey, []const u8),
+    by_name: std.AutoHashMap(usize, std.StringHashMap([]const u8)),
+    default_names: std.AutoHashMap(usize, []const u8),
+    import_by_local: std.AutoHashMap(usize, std.StringHashMap(usize)),
+    in_chunk: std.AutoHashMap(usize, void),
+    /// Names a rename must not take in each module: nested binding
+    /// names and unresolved reference names.
+    forbidden: std.AutoHashMap(usize, std.StringHashMap(void)),
+
+    fn claim(
+        self: *ChunkNames,
+        desired: []const u8,
+        avoid_modules: []const usize,
+    ) BuildError![]const u8 {
+        var name = desired;
+        var n: usize = 1;
+        while (true) {
+            var blocked = self.claimed.contains(name);
+            if (!blocked) {
+                for (avoid_modules) |module_index| {
+                    if (self.forbidden.get(module_index)) |set| {
+                        if (set.contains(name)) blocked = true;
+                    }
+                }
+            }
+            if (!blocked) break;
+            n += 1;
+            name = try std.fmt.allocPrint(alloc(), "{s}${d}", .{ desired, n });
+        }
+        try self.claimed.put(name, {});
+        return name;
+    }
+
+    fn record(self: *ChunkNames, module_index: usize, original: []const u8, wide: []const u8) BuildError!void {
+        const entry = try self.by_name.getOrPut(module_index);
+        if (!entry.found_existing) entry.value_ptr.* = std.StringHashMap([]const u8).init(alloc());
+        try entry.value_ptr.put(original, wide);
+    }
+
+    fn assignBinding(
+        self: *ChunkNames,
+        module_index: usize,
+        symbol: SymbolId,
+        desired: []const u8,
+        avoid_modules: []const usize,
+    ) BuildError!void {
+        const key: BindingKey = .{ .module = module_index, .symbol = symbol };
+        if (self.by_binding.contains(key)) return;
+        const wide = try self.claim(desired, avoid_modules);
+        try self.by_binding.put(key, wide);
+        const semantic = moduleSemantic(module_index).?;
+        const original = modulePtr(module_index).?.tree.?.string(
+            semantic.symbols[@backingInt(symbol)].name,
+        );
+        try self.record(module_index, original, wide);
+    }
+
+    fn wideName(self: *ChunkNames, module_index: usize, original: []const u8) ?[]const u8 {
+        const map = self.by_name.get(module_index) orelse return null;
+        return map.get(original);
+    }
+
+    fn defaultExportName(self: *ChunkNames, module_index: usize) ?[]const u8 {
+        return self.default_names.get(module_index);
+    }
+
+    /// Chunk-wide name of the binding defining a module's export,
+    /// when that binding is in this chunk; null when defined in
+    /// another chunk or an external.
+    fn wideForModuleExport(
+        self: *ChunkNames,
+        module_index: usize,
+        name: []const u8,
+    ) BuildError!?[]const u8 {
+        const resolved = (try resolveExport(module_index, name)) orelse return null;
+        if (!self.in_chunk.contains(resolved.node)) return null;
+        if (resolved.ref.local == null) {
+            return self.default_names.get(resolved.node);
+        }
+        return self.wideName(resolved.node, resolved.ref.local.?);
+    }
+};
+
+var chunk_names: std.ArrayList(*ChunkNames) = .empty;
+var emit_semantics: std.AutoHashMap(usize, Semantic) = undefined;
+var emit_root_scopes: std.AutoHashMap(usize, ScopeId) = undefined;
+
+/// Semantic model for naming/renaming. Reuses the shake analysis
+/// when present (node indices are stable under elimination; stale
+/// entries for removed statements are never consulted), otherwise
+/// analyzes fresh. Manifest modules are re-analyzed after their
+/// generated body replaces the placeholder (see below).
+fn moduleSemantic(index: usize) ?Semantic {
+    return emit_semantics.get(index);
+}
+
+fn ensureSemantic(index: usize) BuildError!Semantic {
+    if (emit_semantics.get(index)) |semantic| return semantic;
+    const module = modulePtr(index).?;
+    const tree = module.tree.?;
+    const semantic = if (analyses.get(index)) |analysis|
+        analysis.semantic
+    else
+        parser.semantic.analyze(tree, .{ .check = false }) catch |err| return oom(err);
+    try emit_semantics.put(index, semantic);
+    try emit_root_scopes.put(index, semantic.scopeOf(tree.root));
+    return semantic;
+}
+
+fn rootSymbols(index: usize, semantic: Semantic) BuildError![]const SymbolId {
+    const root_scope = emit_root_scopes.get(index).?;
+    var symbols: std.ArrayList(SymbolId) = .empty;
+    for (semantic.symbols, 0..) |symbol, i| {
+        if (symbol.scope != root_scope) continue;
+        try symbols.append(alloc(), @fromBackingInt(@intCast(i)));
+    }
+    return symbols.items;
+}
+
+fn assignChunkNames(chunk_index: usize) BuildError!void {
+    const chunk = chunks.items[chunk_index];
+    const names = try alloc().create(ChunkNames);
+    names.* = .{
+        .chunk_index = chunk_index,
+        .claimed = std.StringHashMap(void).init(alloc()),
+        .by_binding = std.AutoHashMap(BindingKey, []const u8).init(alloc()),
+        .by_name = std.AutoHashMap(usize, std.StringHashMap([]const u8)).init(alloc()),
+        .default_names = std.AutoHashMap(usize, []const u8).init(alloc()),
+        .import_by_local = std.AutoHashMap(usize, std.StringHashMap(usize)).init(alloc()),
+        .in_chunk = std.AutoHashMap(usize, void).init(alloc()),
+        .forbidden = std.AutoHashMap(usize, std.StringHashMap(void)).init(alloc()),
+    };
+    for (chunk.modules) |index| {
+        try names.in_chunk.put(index, {});
+        const semantic = try ensureSemantic(index);
+        const tree = modulePtr(index).?.tree.?;
+        const root_scope = emit_root_scopes.get(index).?;
+        var forbidden = std.StringHashMap(void).init(alloc());
+        for (semantic.symbols) |symbol| {
+            if (symbol.scope == root_scope) continue;
+            try forbidden.put(tree.string(symbol.name), {});
+        }
+        for (semantic.references) |reference| {
+            if (reference.symbol == .none and !reference.flags.type_position) {
+                try forbidden.put(tree.string(reference.name), {});
+            }
+        }
+        try names.forbidden.put(index, forbidden);
+        var by_local = std.StringHashMap(usize).init(alloc());
+        for (modulePtr(index).?.imports, 0..) |ref, ref_index| {
+            for (ref.bindings) |binding| {
+                try by_local.put(binding.local, ref_index);
+            }
+        }
+        try names.import_by_local.put(index, by_local);
+    }
+    try chunk_names.append(alloc(), names);
+
+    // Same-chunk importers per target module: an export binding's
+    // wide name must be safe where it is aliased, not just where
+    // it is declared.
+    var importers_of = std.AutoHashMap(usize, std.ArrayList(usize)).init(alloc());
+    for (chunk.modules) |index| {
+        for (modulePtr(index).?.imports) |ref| {
+            if (ref.kind != .static) continue;
+            const target = followReference(ref.target);
+            if (!names.in_chunk.contains(target)) continue;
+            const entry = try importers_of.getOrPut(target);
+            if (!entry.found_existing) entry.value_ptr.* = .empty;
+            try addUniqueUsize(entry.value_ptr, index);
+        }
+    }
+
+    // 1. Export bindings, then expression defaults.
+    for (chunk.modules) |index| {
+        const module = modulePtr(index).?;
+        const semantic = moduleSemantic(index).?;
+        const root_scope = emit_root_scopes.get(index).?;
+        var avoid: std.ArrayList(usize) = .empty;
+        try avoid.append(alloc(), index);
+        if (importers_of.get(index)) |importers| {
+            for (importers.items) |importer| try addUniqueUsize(&avoid, importer);
+        }
+        for (module.exports) |ref| {
+            if (ref.type_only) continue;
+            const local = ref.local orelse continue;
+            const symbol = semantic.binding(root_scope, local) orelse continue;
+            const original = module.tree.?.string(semantic.symbols[@backingInt(symbol)].name);
+            try names.assignBinding(index, symbol, original, avoid.items);
+        }
+        for (module.exports) |ref| {
+            if (ref.type_only) continue;
+            if (ref.name == null or !std.mem.eql(u8, ref.name.?, "default")) continue;
+            if (ref.local != null) continue;
+            const base = try sanitizedBase(nodes.items[index].file);
+            const desired = try std.fmt.allocPrint(alloc(), "{s}$default", .{base});
+            const wide = try names.claim(desired, avoid.items);
+            try names.default_names.put(index, wide);
+        }
+    }
+
+    // 2. Import bindings.
+    for (chunk.modules) |index| {
+        const module = modulePtr(index).?;
+        const semantic = moduleSemantic(index).?;
+        const tree = module.tree.?;
+        for (try rootSymbols(index, semantic)) |symbol| {
+            const original = tree.string(semantic.symbols[@backingInt(symbol)].name);
+            const by_local = names.import_by_local.get(index) orelse continue;
+            const ref_index = by_local.get(original) orelse continue;
+            const ref = module.imports[ref_index];
+            var imported: ?Binding = null;
+            for (ref.bindings) |binding| {
+                if (std.mem.eql(u8, binding.local, original)) {
+                    imported = binding;
+                    break;
+                }
+            }
+            const binding = imported orelse continue;
+            if (binding.type_only) continue;
+            if (std.mem.eql(u8, binding.imported, "*")) {
+                try names.assignBinding(index, symbol, original, &.{index});
+                continue;
+            }
+            const target = followReference(ref.target);
+            if (module_chunk.get(target) == chunk_index) {
+                if (try names.wideForModuleExport(target, binding.imported)) |wide| {
+                    try names.by_binding.put(.{ .module = index, .symbol = symbol }, wide);
+                    try names.record(index, original, wide);
+                } else {
+                    const resolved = try resolveExport(target, binding.imported);
+                    const decl_span = if (semantic.decls(symbol).len > 0)
+                        tree.span(semantic.decls(symbol)[0])
+                    else
+                        ast.Span{ .start = 0, .end = 0 };
+                    if (resolved == null) {
+                        return failAt(
+                            nodes.items[index].file,
+                            module.source,
+                            decl_span,
+                            "Cannot resolve export \"{s}\" of {s} imported by {s}",
+                            .{ binding.imported, nodes.items[target].key, nodes.items[index].key },
+                        );
+                    }
+                    if (names.in_chunk.contains(resolved.?.node)) {
+                        return failAt(
+                            nodes.items[index].file,
+                            module.source,
+                            decl_span,
+                            "Internal error: export \"{s}\" of {s} resolves to {s} in the same chunk but has no chunk-wide name",
+                            .{ binding.imported, nodes.items[target].key, nodes.items[resolved.?.node].key },
+                        );
+                    }
+                    try names.assignBinding(index, symbol, original, &.{index});
+                }
+            } else {
+                try names.assignBinding(index, symbol, original, &.{index});
+            }
+        }
+    }
+
+    // 3. Every other top-level value binding.
+    for (chunk.modules) |index| {
+        const module = modulePtr(index).?;
+        const semantic = moduleSemantic(index).?;
+        const tree = module.tree.?;
+        for (try rootSymbols(index, semantic)) |symbol| {
+            const flags = semantic.symbols[@backingInt(symbol)].flags;
+            if (!flags.visibleIn(.value)) continue;
+            const original = tree.string(semantic.symbols[@backingInt(symbol)].name);
+            try names.assignBinding(index, symbol, original, &.{index});
+        }
+    }
+}
+
+fn sanitizedBase(file: []const u8) BuildError![]const u8 {
+    var base = std.fs.path.basename(file);
+    if (std.mem.lastIndexOfScalar(u8, base, '.')) |dot| {
+        if (dot + 1 < base.len) base = base[0..dot];
+    }
+    var out: std.ArrayList(u8) = .empty;
+    for (base) |c| {
+        const ok = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or
+            (c >= '0' and c <= '9') or c == '_' or c == '$';
+        try out.append(alloc(), if (ok) c else '_');
+    }
+    if (out.items.len > 0 and out.items[0] >= '0' and out.items[0] <= '9') {
+        var prefixed: std.ArrayList(u8) = .empty;
+        try prefixed.append(alloc(), '_');
+        try prefixed.appendSlice(alloc(), out.items);
+        return prefixed.items;
+    }
+    return out.items;
+}
+
+/// Apply a chunk's renames directly on declaration and reference
+/// identifier nodes, after validation. Batch application makes
+/// rename ordering irrelevant (two imports may take each other's
+/// names; a wide name may still be occupied by a binding scheduled
+/// to move).
+fn applyRenames(chunk_index: usize) BuildError!void {
+    const chunk = chunks.items[chunk_index];
+    const names = chunk_names.items[chunk_index];
+    for (chunk.modules) |index| {
+        const module = modulePtr(index).?;
+        const tree = module.tree.?;
+        const semantic = moduleSemantic(index).?;
+        const root_scope = emit_root_scopes.get(index).?;
+
+        const Pending = struct { symbol: SymbolId, wide: []const u8, original: []const u8 };
+        var pending: std.ArrayList(Pending) = .empty;
+        for (try rootSymbols(index, semantic)) |symbol| {
+            const wide = names.by_binding.get(.{ .module = index, .symbol = symbol }) orelse continue;
+            const original = tree.string(semantic.symbols[@backingInt(symbol)].name);
+            if (std.mem.eql(u8, wide, original)) continue;
+            try pending.append(alloc(), .{ .symbol = symbol, .wide = wide, .original = original });
+        }
+        if (pending.items.len == 0) continue;
+
+        // Duplicate final names are allowed only when every entry
+        // is an import aliasing one defining binding (jsx/jsxs).
+        for (pending.items) |entry| {
+            var duplicates = false;
+            var all_imports = entryIsImport(names, index, entry.original);
+            for (pending.items) |other| {
+                if (other.symbol == entry.symbol) continue;
+                if (!std.mem.eql(u8, other.wide, entry.wide)) continue;
+                duplicates = true;
+                if (!entryIsImport(names, index, other.original)) all_imports = false;
+            }
+            if (duplicates and !all_imports) {
+                return fail(
+                    "Failed to rename {s} to {s} in {s}: renaming would redeclare '{s}'",
+                    .{ entry.original, entry.wide, nodes.items[index].key, entry.wide },
+                );
+            }
+        }
+        // A final name must not collide with a root binding that
+        // keeps its name (import aliases excepted).
+        for (try rootSymbols(index, semantic)) |symbol| {
+            const original = tree.string(semantic.symbols[@backingInt(symbol)].name);
+            var is_pending = false;
+            for (pending.items) |entry| {
+                if (entry.symbol == symbol) is_pending = true;
+            }
+            if (is_pending) continue;
+            for (pending.items) |entry| {
+                if (!std.mem.eql(u8, entry.wide, original)) continue;
+                if (entryIsImport(names, index, entry.original)) continue;
+                return fail(
+                    "Failed to rename {s} to {s} in {s}: renaming would redeclare '{s}'",
+                    .{ entry.original, entry.wide, nodes.items[index].key, entry.wide },
+                );
+            }
+        }
+
+        for (pending.items) |entry| {
+            if ((std.mem.eql(u8, entry.wide, "eval") or
+                std.mem.eql(u8, entry.wide, "arguments")) and
+                semantic.decls(entry.symbol).len > 0)
+            {
+                return fail(
+                    "Failed to rename {s} to {s} in {s}: renaming would declare '{s}' in strict mode code",
+                    .{ entry.original, entry.wide, nodes.items[index].key, entry.wide },
+                );
+            }
+            for (semantic.uses(entry.symbol)) |use_id| {
+                const reference = semantic.reference(use_id);
+                if (tree.data(reference.node) == .jsx_identifier and
+                    entry.wide.len > 0 and
+                    !(entry.wide[0] >= 'A' and entry.wide[0] <= 'Z') and
+                    entry.wide[0] != '_' and entry.wide[0] != '$')
+                {
+                    return fail(
+                        "Failed to rename {s} to {s} in {s}: renaming would read this tag as an intrinsic element",
+                        .{ entry.original, entry.wide, nodes.items[index].key },
+                    );
+                }
+                // Shadow: a nested binding with the wide name would
+                // capture this use after renaming.
+                if (semantic.lookup(reference.scope, entry.wide, reference.flags.space)) |found| {
+                    const found_scope = semantic.symbols[@backingInt(found)].scope;
+                    if (found != entry.symbol and found_scope != root_scope and
+                        scopeContains(semantic, root_scope, found_scope))
+                    {
+                        return failAt(
+                            nodes.items[index].file,
+                            module.source,
+                            tree.span(reference.node),
+                            "Failed to rename {s} to {s}: renaming would let another '{s}' shadow this use",
+                            .{ entry.original, entry.wide, entry.wide },
+                        );
+                    }
+                }
+            }
+            // Capture: an unresolved use of the wide name would
+            // become bound to the renamed declaration.
+            for (semantic.references) |reference| {
+                if (reference.symbol != .none) continue;
+                if (reference.flags.type_position) continue;
+                if (!std.mem.eql(u8, tree.string(reference.name), entry.wide)) continue;
+                if (!scopeContains(semantic, root_scope, reference.scope)) continue;
+                return failAt(
+                    nodes.items[index].file,
+                    module.source,
+                    tree.span(reference.node),
+                    "Failed to rename {s} to {s}: renaming would capture this use of '{s}'",
+                    .{ entry.original, entry.wide, entry.wide },
+                );
+            }
+        }
+
+        for (pending.items) |entry| {
+            const wide_string = try tree.addString(entry.wide);
+            for (semantic.decls(entry.symbol)) |decl| {
+                switch (tree.data(decl)) {
+                    .binding_identifier, .identifier_name, .string_literal => tree.setName(decl, wide_string),
+                    else => {},
+                }
+            }
+            for (semantic.uses(entry.symbol)) |use_id| {
+                const reference = semantic.reference(use_id);
+                switch (tree.data(reference.node)) {
+                    .identifier_reference, .jsx_identifier, .identifier_name => tree.setName(reference.node, wide_string),
+                    else => {},
+                }
+            }
+        }
+    }
+}
+
+fn entryIsImport(names: *ChunkNames, index: usize, original: []const u8) bool {
+    const by_local = names.import_by_local.get(index) orelse return false;
+    return by_local.contains(original);
+}
+
+fn scopeContains(semantic: Semantic, ancestor: ScopeId, scope: ScopeId) bool {
+    var current: ?ScopeId = scope;
+    while (current) |id| {
+        if (id == ancestor) return true;
+        const parent = semantic.scopes.get(id).parent;
+        if (parent == .none) return false;
+        current = parent;
+    }
+    return false;
+}
+
+// --- Facades ----------------------------------------------------------
+
+const FacadeEntry = struct { name: []const u8, binding: ?[]const u8 };
+var facades: std.ArrayList(std.ArrayList(FacadeEntry)) = .empty;
+
+fn facadeSet(chunk_index: usize, name: []const u8, binding: ?[]const u8) BuildError!void {
+    const list = &facades.items[chunk_index];
+    for (list.items) |*entry| {
+        if (std.mem.eql(u8, entry.name, name)) {
+            entry.binding = binding;
+            return;
+        }
+    }
+    try list.append(alloc(), .{ .name = name, .binding = binding });
+}
+
+fn facadeHas(chunk_index: usize, name: []const u8) bool {
+    for (facades.items[chunk_index].items) |entry| {
+        if (std.mem.eql(u8, entry.name, name)) return true;
+    }
+    return false;
+}
+
+/// Provide a module export from a chunk. Internal cross-chunk
+/// imports use the defining binding's wide name (several modules
+/// in one chunk can export the same original name); original
+/// names are for outside consumers (entry, split point, dynamic,
+/// namespace). Defined outside the chunk: a kept re-export
+/// declaration provides the original name (null binding).
+fn facadeAddExport(
+    chunk_index: usize,
+    module_index: usize,
+    name: []const u8,
+    original: bool,
+) BuildError!void {
+    const names = chunk_names.items[chunk_index];
+    if (try names.wideForModuleExport(module_index, name)) |wide| {
+        try facadeSet(chunk_index, if (original) name else wide, wide);
+    } else if (!facadeHas(chunk_index, name)) {
+        try facadeSet(chunk_index, name, null);
+    }
+}
+
+fn computeFacades() BuildError!void {
+    for (chunks.items) |_| {
+        try facades.append(alloc(), .empty);
+    }
+    for (chunks.items, 0..) |chunk, chunk_index| {
+        for (chunk.modules) |index| {
+            const module = modulePtr(index).?;
+            for (module.imports) |ref| {
+                const target = followReference(ref.target);
+                const target_chunk = module_chunk.get(target) orelse continue;
+                if (target_chunk == chunk_index) continue;
+                if (modulePtr(target) == null) continue;
+                if (ref.kind == .dynamic) {
+                    for (try exportNamesOf(target)) |name| {
+                        try facadeAddExport(target_chunk, target, name, true);
+                    }
+                    continue;
+                }
+                for (ref.bindings) |binding| {
+                    if (binding.type_only) continue;
+                    if (std.mem.eql(u8, binding.imported, "*")) {
+                        for (try exportNamesOf(target)) |name| {
+                            try facadeAddExport(target_chunk, target, name, true);
+                        }
+                    } else {
+                        try facadeAddExport(target_chunk, target, binding.imported, false);
+                    }
+                }
+            }
+            for (module.exports) |ref| {
+                if (ref.type_only) continue;
+                const from = ref.from orelse continue;
+                const target = followReference(from);
+                const target_chunk = module_chunk.get(target) orelse continue;
+                if (target_chunk == chunk_index) continue;
+                if (modulePtr(target) == null) continue;
+                if (ref.kind == .star) {
+                    for (try exportNamesOf(target)) |name| {
+                        if (std.mem.eql(u8, name, "default")) continue;
+                        try facadeAddExport(target_chunk, target, name, false);
+                    }
+                } else if (ref.from_name) |from_name| {
+                    try facadeAddExport(target_chunk, target, from_name, false);
+                }
+            }
+        }
+        if (chunk.is_entry) {
+            for (chunk.modules) |index| {
+                var is_entry_module = false;
+                for (config.bundles[chunk.bundle].entry_nodes.items) |entry| {
+                    if (followReference(entry) == index) is_entry_module = true;
+                }
+                if (!is_entry_module) continue;
+                for (try exportNamesOf(index)) |name| {
+                    try facadeAddExport(chunk_index, index, name, true);
+                }
+            }
+        }
+        if (chunk.is_split_point) {
+            for (chunk.modules) |index| {
+                if (!modulePtr(index).?.split_point) continue;
+                for (try exportNamesOf(index)) |name| {
+                    try facadeAddExport(chunk_index, index, name, true);
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Emission (PORT.md §5, §7)
+//
+// Manifest virtual module bodies are generated after chunking and
+// before naming. Then every chunk's names are assigned, facades
+// computed, and chunks emitted bundle by bundle: renames applied
+// once, modules in reverse chunk order (dependencies first),
+// declarations rewritten, types stripped, placeholders expanded,
+// printed minified per module and joined, facade export appended,
+// source maps merged by line offset.
+// ---------------------------------------------------------------------
+
 fn referenceTargets() BuildError![]ReferenceTarget {
     var list: std.ArrayList(ReferenceTarget) = .empty;
     var seen = std.AutoHashMap(usize, void).init(alloc());
     const client_ctx = if (bundleIndex(config.client_bundle)) |cb| contextFor(cb, null) else null;
+    const server_ctx = if (bundleIndex(config.server_bundle)) |sb| contextFor(sb, null) else null;
     for (nodes.items) |node| {
         const module = switch (node.kind) {
             .module => |m| m,
             else => continue,
         };
+        if (module.dropped) continue;
         const target = module.reference_target orelse continue;
         if (seen.contains(target)) continue;
         try seen.put(target, {});
         const target_node = nodes.items[target];
+        if (target_node.kind == .module and target_node.kind.module.dropped) continue;
         const ctx = if (target_node.bundle) |b| contextFor(b, target_node.env) else null;
         const is_client = ctx != null and client_ctx != null and
             std.mem.eql(u8, ctx.?, client_ctx.?);
+        const is_server = ctx != null and server_ctx != null and
+            std.mem.eql(u8, ctx.?, server_ctx.?);
+        if (!is_client and !is_server) continue;
         try list.append(alloc(), .{ .target = target, .is_client = is_client });
     }
     return list.items;
 }
 
-fn exportNames(target: usize) BuildError![]const []const u8 {
-    var names: std.ArrayList([]const u8) = .empty;
-    for (targetExports(target)) |ref| {
-        if (ref.type_only) continue;
-        if (ref.name) |name| try names.append(alloc(), name);
-    }
-    return names.items;
-}
-
-/// Generate manifest virtual module bodies before emit.
+/// Generate manifest virtual module bodies once chunk assignment
+/// is known, before naming, so their bindings rename like any
+/// module's. ssr-manifest maps each client chunk's public id to a
+/// dynamic import of the SSR-equivalent chunk; server-functions-
+/// manifest maps each server module's obfuscated id to its chunk.
+/// Both also export `referenceExports`.
 fn generateManifestModules() BuildError!void {
     const targets = try referenceTargets();
-    for (nodes.items, 0..) |node, index| {
-        if (!isManifestSpecifier(node.file)) continue;
-        const module = modulePtr(index) orelse continue;
-        const is_ssr = std.mem.eql(u8, node.file, "jundle:ssr-manifest");
-        const bundle = node.bundle orelse continue;
+    for (chunks.items, 0..) |chunk, chunk_index| {
+        for (chunk.modules) |index| {
+            const node = nodes.items[index];
+            if (!isManifestSpecifier(node.file)) continue;
+            const module = modulePtr(index) orelse continue;
+            const is_ssr = std.mem.eql(u8, node.file, "jundle:ssr-manifest");
+            const client_ctx = if (bundleIndex(config.client_bundle)) |cb|
+                contextFor(cb, null)
+            else
+                null;
 
-        const ManifestEntry = struct { id: []const u8, target: usize };
-        var entries: std.ArrayList(ManifestEntry) = .empty;
-        for (targets) |reference| {
-            if (is_ssr != reference.is_client) continue;
-            const target_node = nodes.items[reference.target];
-            const id = if (is_ssr) blk: {
-                const client_bundle = bundleIndex(config.client_bundle) orelse continue;
-                break :blk try std.fmt.allocPrint(alloc(), "/{s}", .{chunkFile(client_bundle)});
-            } else serverModuleId(target_node.file);
-            var exists = false;
-            for (entries.items) |entry| {
-                if (std.mem.eql(u8, entry.id, id)) exists = true;
+            const ManifestEntry = struct {
+                id: []const u8,
+                target_chunk: usize,
+                target_module: usize,
+                names: []const []const u8,
+            };
+            var entries: std.ArrayList(ManifestEntry) = .empty;
+            for (targets) |reference| {
+                if (is_ssr != reference.is_client) continue;
+                const target_node = nodes.items[reference.target];
+                var entry: ManifestEntry = undefined;
+                if (is_ssr) {
+                    const client_chunk = clientChunkForFile(target_node.file) orelse continue;
+                    // SSR equivalent: same file, client-context
+                    // graph outside the client bundle, split point
+                    // preferred; else the client chunk itself.
+                    var ssr_module: ?usize = null;
+                    for (nodes.items, 0..) |candidate, candidate_index| {
+                        if (!std.mem.eql(u8, candidate.file, target_node.file)) continue;
+                        if (candidate.bundle == bundleIndex(config.client_bundle)) continue;
+                        if (candidate.kind != .module or candidate.kind.module.dropped) continue;
+                        const ctx = if (candidate.bundle) |b|
+                            contextFor(b, candidate.env)
+                        else
+                            null;
+                        if (ctx == null or client_ctx == null or
+                            !std.mem.eql(u8, ctx.?, client_ctx.?)) continue;
+                        if (ssr_module == null) ssr_module = candidate_index;
+                        if (candidate.kind.module.split_point) {
+                            ssr_module = candidate_index;
+                            break;
+                        }
+                    }
+                    const loader_module = ssr_module orelse reference.target;
+                    entry = .{
+                        .id = try std.fmt.allocPrint(
+                            alloc(),
+                            "/{s}",
+                            .{chunks.items[client_chunk].name},
+                        ),
+                        .target_chunk = module_chunk.get(loader_module) orelse client_chunk,
+                        .target_module = loader_module,
+                        .names = try exportNamesOf(reference.target),
+                    };
+                } else {
+                    const target_chunk = module_chunk.get(reference.target) orelse continue;
+                    entry = .{
+                        .id = serverModuleId(target_node.file),
+                        .target_chunk = target_chunk,
+                        .target_module = reference.target,
+                        .names = try exportNamesOf(reference.target),
+                    };
+                }
+                var exists = false;
+                for (entries.items) |existing| {
+                    if (std.mem.eql(u8, existing.id, entry.id)) exists = true;
+                }
+                if (!exists) try entries.append(alloc(), entry);
             }
-            if (!exists) try entries.append(alloc(), .{ .id = id, .target = reference.target });
-        }
-        std.mem.sort(ManifestEntry, entries.items, {}, struct {
-            fn lessThan(_: void, a: ManifestEntry, b: ManifestEntry) bool {
-                return std.mem.order(u8, a.id, b.id) == .lt;
-            }
-        }.lessThan);
+            // Byte order, not localeCompare (PORT.md §10.9).
+            std.mem.sort(ManifestEntry, entries.items, {}, struct {
+                fn lessThan(_: void, a: ManifestEntry, b: ManifestEntry) bool {
+                    return std.mem.order(u8, a.id, b.id) == .lt;
+                }
+            }.lessThan);
 
-        var body: std.ArrayList(u8) = .empty;
-        const writer = bufWriter(&body);
-        try writer.writeAll("export default {");
-        for (entries.items, 0..) |entry, i| {
-            if (i > 0) try writer.writeAll(", ");
-            const target_bundle = nodes.items[entry.target].bundle orelse bundle;
-            const target_path = try std.fmt.allocPrint(
-                alloc(),
-                "{s}/{s}",
-                .{ config.bundles[target_bundle].out_dir, chunkFile(target_bundle) },
-            );
-            const import_path = relativePath(config.bundles[bundle].out_dir, target_path);
-            try writer.print("{s}: () => import({s})", .{
-                try jsonStringLiteral(entry.id),
-                try jsonStringLiteral(import_path),
-            });
-        }
-        try writer.writeAll("};\nexport const referenceExports = {");
-        for (entries.items, 0..) |entry, i| {
-            if (i > 0) try writer.writeAll(", ");
-            try writer.print("{s}: [", .{try jsonStringLiteral(entry.id)});
-            for (try exportNames(entry.target), 0..) |name, j| {
-                if (j > 0) try writer.writeAll(", ");
-                try writer.writeAll(try jsonStringLiteral(name));
+            var body: std.ArrayList(u8) = .empty;
+            const writer = bufWriter(&body);
+            try writer.writeAll("export default {");
+            var refs: std.ArrayList(ImportRef) = .empty;
+            for (entries.items, 0..) |entry, i| {
+                if (i > 0) try writer.writeAll(", ");
+                const import_path = relativeChunkPath(chunk_index, entry.target_chunk);
+                try writer.print("{s}: () => import({s})", .{
+                    try jsonStringLiteral(entry.id),
+                    try jsonStringLiteral(import_path),
+                });
+                try refs.append(alloc(), .{
+                    .target = entry.target_module,
+                    .kind = .dynamic,
+                    .specifier = import_path,
+                });
+                if (entry.target_chunk != chunk_index) {
+                    var deps: std.ArrayList(usize) = .empty;
+                    for (chunks.items[chunk_index].dynamic_deps) |dep| {
+                        try deps.append(alloc(), dep);
+                    }
+                    try addUniqueUsize(&deps, entry.target_chunk);
+                    chunks.items[chunk_index].dynamic_deps = deps.items;
+                }
             }
-            try writer.writeByte(']');
-        }
-        try writer.writeAll("};\n");
+            try writer.writeAll("};\nexport const referenceExports = {");
+            for (entries.items, 0..) |entry, i| {
+                if (i > 0) try writer.writeAll(", ");
+                try writer.print("{s}: [", .{try jsonStringLiteral(entry.id)});
+                for (entry.names, 0..) |name, j| {
+                    if (j > 0) try writer.writeAll(", ");
+                    try writer.writeAll(try jsonStringLiteral(name));
+                }
+                try writer.writeByte(']');
+            }
+            try writer.writeAll("};\n");
 
-        const tree = try alloc().create(ast.Tree);
-        tree.* = parser.parse(alloc(), body.items, .{
-            .lang = .js,
-            .source_type = .module,
-            .preserve_parens = false,
-        }) catch |err| return oom(err);
-        module.tree = tree;
-        module.source = body.items;
-        // Dynamic deps for the generated loaders.
-        var refs: std.ArrayList(ImportRef) = .empty;
-        for (entries.items) |entry| {
-            try refs.append(alloc(), .{
-                .target = entry.target,
-                .kind = .dynamic,
-                .specifier = nodes.items[entry.target].key,
-            });
+            const tree = try alloc().create(ast.Tree);
+            tree.* = parser.parse(alloc(), body.items, .{
+                .lang = .js,
+                .source_type = .module,
+                .preserve_parens = false,
+            }) catch |err| return oom(err);
+            module.tree = tree;
+            module.source = body.items;
+            module.placeholders.clearRetainingCapacity();
+            module.specifier_nodes.clearRetainingCapacity();
+            try setImports(index, refs.items);
+            // The shake analysis describes the placeholder stub;
+            // naming must analyze the generated body.
+            _ = analyses.remove(index);
+            _ = emit_semantics.remove(index);
+            _ = emit_root_scopes.remove(index);
         }
-        try setImports(index, refs.items);
     }
 }
 
-/// Public IDs for placeholder expansion.
-fn clientChunkId() []const u8 {
-    const client_bundle = bundleIndex(config.client_bundle) orelse return "/browser.js";
-    return std.fmt.allocPrint(alloc(), "/{s}", .{chunkFile(client_bundle)}) catch "/browser.js";
+/// Client-entry chunks a server entry depends on, in discovery
+/// order: client-entry references imported by the server entry or
+/// anything it transitively imports (following cross-context
+/// references), plus client entries directly imported by a module
+/// that imports the server entry.
+fn clientEntryChunks(root: usize) BuildError![]const usize {
+    var result: std.ArrayList(usize) = .empty;
+    var seen = std.AutoHashMap(usize, void).init(alloc());
+    var stack: std.ArrayList(usize) = .empty;
+    try stack.append(alloc(), root);
+    // Direct importers of the server entry.
+    var importers: std.ArrayList(usize) = .empty;
+    for (nodes.items[root].dependents_static.items) |importer| {
+        try addUniqueUsize(&importers, importer);
+    }
+    for (nodes.items[root].dependents_dynamic.items) |importer| {
+        try addUniqueUsize(&importers, importer);
+    }
+    for (importers.items) |importer| {
+        if (modulePtr(importer)) |module| {
+            if (module.dropped) continue;
+        } else continue;
+        var deps: std.ArrayList(usize) = .empty;
+        if (client_entry_imports.get(importer)) |imports| {
+            for (imports.items) |dep| try addUniqueUsize(&deps, dep);
+        }
+        for (try dependenciesOf(importer)) |dep| try addUniqueUsize(&deps, dep);
+        for (deps.items) |dep| {
+            if (nodes.items[dep].kind == .client_entry) {
+                try stack.append(alloc(), dep);
+            }
+        }
+    }
+    while (stack.pop()) |current| {
+        if (seen.contains(current)) continue;
+        try seen.put(current, {});
+        const node = nodes.items[current];
+        switch (node.kind) {
+            .client_entry => |target| {
+                if (module_chunk.get(followReference(target))) |chunk_index| {
+                    try addUniqueUsize(&result, chunk_index);
+                }
+                continue;
+            },
+            .module => |module| {
+                if (module.dropped) continue;
+                if (module.reference_target) |target| {
+                    try stack.append(alloc(), target);
+                }
+                var deps: std.ArrayList(usize) = .empty;
+                if (client_entry_imports.get(current)) |imports| {
+                    for (imports.items) |dep| try addUniqueUsize(&deps, dep);
+                }
+                // Static then dynamic, deduped (importsOf order).
+                for ([_]ImportKind{ .static, .dynamic }) |kind| {
+                    for (module.imports) |ref| {
+                        if (ref.kind == kind) try addUniqueUsize(&deps, ref.target);
+                    }
+                }
+                var i = deps.items.len;
+                while (i > 0) {
+                    i -= 1;
+                    try stack.append(alloc(), deps.items[i]);
+                }
+            },
+            else => continue,
+        }
+    }
+    return result.items;
 }
 
+/// Public ids of the transitive static-dep closure of `roots`.
+fn staticClosureIds(roots: []const usize, include_roots: bool) BuildError![]const []const u8 {
+    var ids: std.ArrayList([]const u8) = .empty;
+    var seen = std.AutoHashMap(usize, void).init(alloc());
+    for (roots) |root| {
+        try visitClosure(root, true, include_roots, &seen, &ids);
+    }
+    return ids.items;
+}
+
+fn visitClosure(
+    chunk_index: usize,
+    is_root: bool,
+    include_roots: bool,
+    seen: *std.AutoHashMap(usize, void),
+    ids: *std.ArrayList([]const u8),
+) BuildError!void {
+    if (seen.contains(chunk_index)) return;
+    try seen.put(chunk_index, {});
+    if (!is_root or include_roots) {
+        try ids.append(alloc(), try std.fmt.allocPrint(
+            alloc(),
+            "/{s}",
+            .{chunks.items[chunk_index].name},
+        ));
+    }
+    for (chunks.items[chunk_index].static_deps) |dep| {
+        try visitClosure(dep, false, include_roots, seen, ids);
+    }
+}
+
+/// Expand out-of-band placeholders to public ids now that chunk
+/// assignment is known. A placeholder with no emitted chunk is a
+/// detailed build error, never a blanked string.
 fn expandPlaceholders(index: usize, tree: *ast.Tree) BuildError!void {
     const module = modulePtr(index) orelse return;
     if (module.placeholders.count() == 0) return;
@@ -3926,7 +5198,26 @@ fn expandPlaceholders(index: usize, tree: *ast.Tree) BuildError!void {
             .string_literal => {
                 const placeholder = module.placeholders.get(node_index) orelse continue;
                 const replacement: []const u8 = switch (placeholder) {
-                    .client_reference => clientChunkId(),
+                    .client_reference => |ref| blk: {
+                        const file = nodes.items[ref.target].file;
+                        const client_chunk = clientChunkForFile(file) orelse
+                            return failAt(
+                                nodes.items[index].file,
+                                module.source,
+                                tree.span(node_index),
+                                "Client reference to {s} has no chunk in client bundle \"{s}\"",
+                                .{ file, config.client_bundle },
+                            );
+                        const id = try std.fmt.allocPrint(
+                            alloc(),
+                            "/{s}",
+                            .{chunks.items[client_chunk].name},
+                        );
+                        break :blk if (ref.export_name) |name|
+                            try std.fmt.allocPrint(alloc(), "{s}#{s}", .{ id, name })
+                        else
+                            id;
+                    },
                     .server_reference => |ref| blk: {
                         const id = serverModuleId(nodes.items[ref.target].file);
                         break :blk if (ref.export_name) |name|
@@ -3946,13 +5237,33 @@ fn expandPlaceholders(index: usize, tree: *ast.Tree) BuildError!void {
                         if (module.placeholders.get(element)) |placeholder| {
                             changed = true;
                             const ids: []const []const u8 = switch (placeholder) {
-                                .client_entries, .client_module_preload => blk: {
-                                    if (bundleIndex(config.client_bundle) == null) break :blk &.{};
-                                    const list = try alloc().alloc([]const u8, 1);
-                                    list[0] = clientChunkId();
-                                    break :blk list;
+                                .client_entries => |server_entry| blk: {
+                                    var list: std.ArrayList([]const u8) = .empty;
+                                    for (try clientEntryChunks(server_entry)) |chunk_index| {
+                                        try list.append(alloc(), try std.fmt.allocPrint(
+                                            alloc(),
+                                            "/{s}",
+                                            .{chunks.items[chunk_index].name},
+                                        ));
+                                    }
+                                    break :blk list.items;
                                 },
-                                .client_entry_deps => &.{},
+                                .client_entry_deps => |server_entry| try staticClosureIds(
+                                    try clientEntryChunks(server_entry),
+                                    false,
+                                ),
+                                .client_module_preload => |target| blk: {
+                                    const file = nodes.items[target].file;
+                                    const client_chunk = clientChunkForFile(file) orelse
+                                        return failAt(
+                                            nodes.items[index].file,
+                                            module.source,
+                                            tree.span(element),
+                                            "Client module {s} has no chunk in client bundle \"{s}\" for preloading",
+                                            .{ file, config.client_bundle },
+                                        );
+                                    break :blk try staticClosureIds(&.{client_chunk}, true);
+                                },
                                 else => &.{},
                             };
                             for (ids) |id| {
@@ -3976,153 +5287,984 @@ fn expandPlaceholders(index: usize, tree: *ast.Tree) BuildError!void {
     }
 }
 
-// ---------------------------------------------------------------------
-// TEMPORARY emit: one concatenated chunk per bundle.
-// Shake/chunk/rename/facades are separate work; module inclusion
-// (entries, server entries, split points, dynamic targets, and
-// their reachable same-bundle dependencies) is correct here.
-// ---------------------------------------------------------------------
+// --- Declaration rewriting --------------------------------------------
 
-fn collectBundleModules(bundle: usize) BuildError![]usize {
-    var order: std.ArrayList(usize) = .empty;
-    var seen = std.AutoHashMap(usize, void).init(alloc());
-    var roots: std.ArrayList(usize) = .empty;
-    for (config.bundles[bundle].entry_nodes.items) |entry| try roots.append(alloc(), entry);
-    for (config.bundles[bundle].server_entries.items) |entry| try roots.append(alloc(), entry);
-    for (nodes.items, 0..) |node, index| {
-        if (node.bundle != bundle) continue;
-        const module = switch (node.kind) {
-            .module => |m| m,
+fn isIdentifierName(name: []const u8) bool {
+    if (name.len == 0) return false;
+    for (name, 0..) |c, i| {
+        const alpha = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or
+            c == '_' or c == '$' or c >= 0x80;
+        const digit = c >= '0' and c <= '9';
+        if (!alpha and !(digit and i > 0)) return false;
+    }
+    return true;
+}
+
+fn identNameNode(tree: *ast.Tree, name: []const u8, span: ast.Span) BuildError!NodeIndex {
+    if (isIdentifierName(name)) {
+        return tree.addNode(.{ .identifier_name = .{
+            .name = try tree.addString(name),
+        } }, span);
+    }
+    return tree.addNode(.{ .string_literal = .{
+        .value = try tree.addString(name),
+    } }, span);
+}
+
+fn synthesizedImport(
+    tree: *ast.Tree,
+    specifier: []const u8,
+    specifiers: []const SynthSpec,
+    span: ast.Span,
+) BuildError!NodeIndex {
+    var specs: std.ArrayList(NodeIndex) = .empty;
+    for (specifiers) |spec| {
+        if (std.mem.eql(u8, spec.imported, "default")) {
+            try specs.append(alloc(), try tree.addNode(.{ .import_default_specifier = .{
+                .local = try tree.addNode(.{ .binding_identifier = .{
+                    .name = try tree.addString(spec.local),
+                } }, span),
+            } }, span));
+        } else {
+            try specs.append(alloc(), try tree.addNode(.{ .import_specifier = .{
+                .imported = try identNameNode(tree, spec.imported, span),
+                .local = try tree.addNode(.{ .binding_identifier = .{
+                    .name = try tree.addString(spec.local),
+                } }, span),
+            } }, span));
+        }
+    }
+    return tree.addNode(.{ .import_declaration = .{
+        .specifiers = try tree.addExtra(specs.items),
+        .source = try tree.addNode(.{ .string_literal = .{
+            .value = try tree.addString(specifier),
+        } }, span),
+        .attributes = .empty,
+        .phase = null,
+    } }, span);
+}
+
+const NamespaceProperty = struct { name: []const u8, binding: []const u8 };
+
+fn namespaceObject(
+    tree: *ast.Tree,
+    local: []const u8,
+    properties: []const NamespaceProperty,
+    span: ast.Span,
+) BuildError!NodeIndex {
+    var props: std.ArrayList(NodeIndex) = .empty;
+    for (properties) |property| {
+        try props.append(alloc(), try tree.addNode(.{ .object_property = .{
+            .key = try identNameNode(tree, property.name, span),
+            .value = try tree.addNode(.{ .identifier_reference = .{
+                .name = try tree.addString(property.binding),
+            } }, span),
+            .kind = .init,
+            .method = false,
+            .shorthand = false,
+            .computed = false,
+        } }, span));
+    }
+    const object = try tree.addNode(.{ .object_expression = .{
+        .properties = try tree.addExtra(props.items),
+    } }, span);
+    const declarator = try tree.addNode(.{ .variable_declarator = .{
+        .id = try tree.addNode(.{ .binding_identifier = .{
+            .name = try tree.addString(local),
+        } }, span),
+        .init = object,
+    } }, span);
+    return tree.addNode(.{ .variable_declaration = .{
+        .kind = .@"const",
+        .declarators = try tree.addExtra(&.{declarator}),
+    } }, span);
+}
+
+const SynthSpec = struct { imported: []const u8, local: []const u8 };
+const SynthGroup = struct {
+    specifier: []const u8,
+    specifiers: std.ArrayList(SynthSpec),
+};
+
+/// Rewrite one module's import/export declarations for its chunk:
+/// erase same-chunk imports (synthesizing imports for bindings
+/// defined elsewhere and namespace objects), rewrite cross-chunk
+/// specifiers and imported names to wide names, de-export locals,
+/// keep re-exports only where the facade needs them.
+fn rewriteDeclarations(chunk_index: usize, index: usize) BuildError!void {
+    const module = modulePtr(index) orelse return;
+    const tree = module.tree.?;
+    const names = chunk_names.items[chunk_index];
+
+    // Dynamic import / require specifiers recorded at link time.
+    var spec_it = module.specifier_nodes.iterator();
+    while (spec_it.next()) |entry| {
+        const target = followReference(entry.value_ptr.*);
+        const target_chunk = module_chunk.get(target) orelse continue;
+        const specifier = relativeChunkPath(chunk_index, target_chunk);
+        try setStringLiteral(tree, entry.key_ptr.*, specifier);
+    }
+
+    // Match import declarations to current static refs (source in
+    // either form, binding count, wide local names).
+    var decl_ref = std.AutoHashMap(NodeIndex, usize).init(alloc());
+    var used_refs = std.AutoHashMap(usize, void).init(alloc());
+    for (bodyOf(tree)) |stmt| {
+        const decl = switch (tree.data(stmt)) {
+            .import_declaration => |d| d,
             else => continue,
         };
-        if (module.split_point) try roots.append(alloc(), index);
-    }
-    for (roots.items) |root| {
-        try visitModule(bundle, root, &seen, &order);
-    }
-    return order.items;
-}
-
-fn visitModule(
-    bundle: usize,
-    index: usize,
-    seen: *std.AutoHashMap(usize, void),
-    order: *std.ArrayList(usize),
-) BuildError!void {
-    const target = followReference(index);
-    if (seen.contains(target)) return;
-    try seen.put(target, {});
-    const node = nodes.items[target];
-    if (node.bundle != bundle) return;
-    const module = switch (node.kind) {
-        .module => |m| m,
-        else => return,
-    };
-    if (module.dropped) return;
-    for (module.imports) |ref| {
-        try visitModule(bundle, ref.target, seen, order);
-    }
-    try order.append(alloc(), target);
-}
-
-fn emitBundle(_: usize, modules: []usize) BuildError![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
-    const writer = bufWriter(&out);
-    try writer.writeAll("// TEMPORARY concatenated chunk (shake/chunk/rename pending).\n");
-    var external_imports = std.StringHashMap(void).init(alloc());
-    for (modules) |index| {
-        const module = modulePtr(index) orelse continue;
-        const tree = module.tree orelse continue;
-        // Keep external imports, strip internal import/export syntax.
-        var body: std.ArrayList(NodeIndex) = .empty;
-        for (bodyOf(tree)) |stmt| {
-            switch (tree.data(stmt)) {
-                .import_declaration => |decl| {
-                    const spec = nodeName(tree, decl.source);
-                    if (parseKey(spec) == null and !isManifestSpecifier(spec)) {
-                        // External (or unresolved) import: keep once.
-                        var single = [_]NodeIndex{stmt};
-                        const saved = bodyOf(tree);
-                        try setBody(tree, &single);
-                        const printed = parser.codegen.generate(alloc(), tree, .{}) catch |err| return oom(err);
-                        try setBody(tree, saved);
-                        if (!external_imports.contains(printed.code)) {
-                            try external_imports.put(printed.code, {});
-                            try writer.writeAll(printed.code);
-                        }
-                    }
-                },
-                .export_all_declaration => {},
-                .export_named_declaration => |decl| {
-                    if (decl.declaration != .null) try body.append(alloc(), decl.declaration);
-                },
-                .export_default_declaration => |decl| {
-                    switch (tree.data(decl.declaration)) {
-                        .function, .class => try body.append(alloc(), decl.declaration),
-                        else => {
-                            const generated = try cloneGenerated(
-                                tree,
-                                "const __jundle_default = null;",
-                            );
-                            _ = generated;
-                            try body.append(alloc(), decl.declaration);
-                        },
-                    }
-                },
-                else => try body.append(alloc(), stmt),
+        const source = nodeName(tree, decl.source);
+        var locals: std.ArrayList([]const u8) = .empty;
+        for (tree.extra(decl.specifiers)) |spec_node| {
+            const local_node = switch (tree.data(spec_node)) {
+                inline .import_specifier, .import_default_specifier, .import_namespace_specifier => |spec| spec.local,
+                else => continue,
+            };
+            try locals.append(alloc(), nodeName(tree, local_node));
+        }
+        var matched: ?usize = null;
+        for (module.imports, 0..) |ref, ref_index| {
+            if (ref.kind != .static or used_refs.contains(ref_index)) continue;
+            if (!std.mem.eql(u8, ref.specifier, source) and
+                !std.mem.eql(u8, nodes.items[ref.target].key, source)) continue;
+            if (ref.bindings.len != locals.items.len) continue;
+            var all_local = true;
+            for (ref.bindings) |binding| {
+                const wide_local = names.wideName(index, binding.local) orelse binding.local;
+                var found = false;
+                for (locals.items) |local| {
+                    if (std.mem.eql(u8, local, wide_local)) found = true;
+                }
+                if (!found) all_local = false;
+            }
+            if (!all_local) continue;
+            matched = ref_index;
+            break;
+        }
+        if (matched == null) {
+            for (module.imports, 0..) |ref, ref_index| {
+                if (ref.kind != .static or used_refs.contains(ref_index)) continue;
+                if (!std.mem.eql(u8, ref.specifier, source) and
+                    !std.mem.eql(u8, nodes.items[ref.target].key, source)) continue;
+                if (ref.bindings.len != locals.items.len) continue;
+                matched = ref_index;
+                break;
             }
         }
-        try setBody(tree, body.items);
-        transforms.stripTypes(tree) catch |err| return oom(err);
-        try expandPlaceholders(index, tree);
-        const printed = parser.codegen.generate(alloc(), tree, .{}) catch |err| return oom(err);
-        try writer.writeAll(printed.code);
-        try writer.writeByte('\n');
+        if (matched) |ref_index| {
+            try used_refs.put(ref_index, {});
+            try decl_ref.put(stmt, ref_index);
+        }
     }
+
+    var new_body: std.ArrayList(NodeIndex) = .empty;
+    for (bodyOf(tree)) |stmt| {
+        switch (tree.data(stmt)) {
+            .import_declaration => |decl| {
+                const ref_index = decl_ref.get(stmt) orelse {
+                    // Unmatched: keep, but never emit a graph key.
+                    const source = nodeName(tree, decl.source);
+                    if (parseKey(source)) |parsed| {
+                        const key = try keyOf(parsed.bundle, parsed.env, parsed.file);
+                        if (node_by_key.get(key)) |target_node| {
+                            const target = followReference(target_node);
+                            if (module_chunk.get(target)) |target_chunk| {
+                                if (target_chunk == chunk_index) continue;
+                                try setStringLiteral(
+                                    tree,
+                                    decl.source,
+                                    relativeChunkPath(chunk_index, target_chunk),
+                                );
+                                var updated = decl;
+                                updated.attributes = .empty;
+                                tree.setData(stmt, .{ .import_declaration = updated });
+                            } else if (nodes.items[target].kind != .external) {
+                                return failAt(
+                                    nodes.items[index].file,
+                                    module.source,
+                                    tree.span(decl.source),
+                                    "Import of {s} was not assigned to a chunk",
+                                    .{key},
+                                );
+                            }
+                        }
+                    }
+                    try new_body.append(alloc(), stmt);
+                    continue;
+                };
+                const ref = module.imports[ref_index];
+                if (decl.import_kind == .type) continue;
+                if (ref.bindings.len > 0) {
+                    var all_type_only = true;
+                    for (ref.bindings) |binding| {
+                        if (!binding.type_only) all_type_only = false;
+                    }
+                    if (all_type_only) continue;
+                }
+                const target = followReference(ref.target);
+                const target_chunk = module_chunk.get(target);
+                if (target_chunk != null and target_chunk.? == chunk_index) {
+                    // Same chunk: erase, synthesizing imports for
+                    // bindings defined in another chunk/external
+                    // (barrel re-exports) and a namespace object.
+                    var synth_groups: std.ArrayList(SynthGroup) = .empty;
+                    const synthesize = struct {
+                        fn add(
+                            groups: *std.ArrayList(SynthGroup),
+                            owner_chunk: usize,
+                            resolved: ResolvedExport,
+                            imported_in: []const u8,
+                            local: []const u8,
+                        ) BuildError!bool {
+                            const def_chunk = module_chunk.get(resolved.node);
+                            if (def_chunk != null and def_chunk.? == owner_chunk) return false;
+                            var imported = imported_in;
+                            const specifier: []const u8 = if (def_chunk) |dc| blk: {
+                                if (try chunk_names.items[dc].wideForModuleExport(
+                                    resolved.node,
+                                    imported,
+                                )) |wide| imported = wide;
+                                break :blk relativeChunkPath(owner_chunk, dc);
+                            } else blk: {
+                                if (nodes.items[resolved.node].kind != .external) return false;
+                                imported = resolved.ref.from_name orelse imported;
+                                break :blk nodes.items[resolved.node].file;
+                            };
+                            for (groups.items) |*group| {
+                                if (std.mem.eql(u8, group.specifier, specifier)) {
+                                    try group.specifiers.append(alloc(), .{
+                                        .imported = imported,
+                                        .local = local,
+                                    });
+                                    return true;
+                                }
+                            }
+                            var group: SynthGroup = .{
+                                .specifier = specifier,
+                                .specifiers = .empty,
+                            };
+                            try group.specifiers.append(alloc(), .{
+                                .imported = imported,
+                                .local = local,
+                            });
+                            try groups.append(alloc(), group);
+                            return true;
+                        }
+                    }.add;
+                    var namespace_binding: ?Binding = null;
+                    for (ref.bindings) |binding| {
+                        if (std.mem.eql(u8, binding.imported, "*")) {
+                            namespace_binding = binding;
+                            continue;
+                        }
+                        if (binding.type_only) continue;
+                        const resolved = (try resolveExport(target, binding.imported)) orelse continue;
+                        _ = try synthesize(
+                            &synth_groups,
+                            chunk_index,
+                            resolved,
+                            resolved.ref.name orelse binding.imported,
+                            names.wideName(index, binding.local) orelse binding.local,
+                        );
+                    }
+                    var namespace_decl: ?NodeIndex = null;
+                    if (namespace_binding) |ns| {
+                        var properties: std.ArrayList(NamespaceProperty) = .empty;
+                        for (try exportNamesOf(target)) |name| {
+                            const resolved = (try resolveExport(target, name)) orelse continue;
+                            const def_chunk = module_chunk.get(resolved.node);
+                            if (def_chunk != null and def_chunk.? == chunk_index) {
+                                const wide = if (resolved.ref.local) |local|
+                                    names.wideName(resolved.node, local)
+                                else
+                                    names.defaultExportName(resolved.node);
+                                if (wide) |w| {
+                                    try properties.append(alloc(), .{ .name = name, .binding = w });
+                                }
+                            } else {
+                                const desired = try std.fmt.allocPrint(
+                                    alloc(),
+                                    "{s}${s}",
+                                    .{ ns.local, try sanitizedBase(name) },
+                                );
+                                const local = try names.claim(desired, &.{index});
+                                if (try synthesize(
+                                    &synth_groups,
+                                    chunk_index,
+                                    resolved,
+                                    resolved.ref.name orelse name,
+                                    local,
+                                )) {
+                                    try properties.append(alloc(), .{ .name = name, .binding = local });
+                                }
+                            }
+                        }
+                        namespace_decl = try namespaceObject(
+                            tree,
+                            names.wideName(index, ns.local) orelse ns.local,
+                            properties.items,
+                            tree.span(stmt),
+                        );
+                    }
+                    for (synth_groups.items) |group| {
+                        try new_body.append(alloc(), try synthesizedImport(
+                            tree,
+                            group.specifier,
+                            group.specifiers.items,
+                            tree.span(stmt),
+                        ));
+                    }
+                    if (namespace_decl) |decl_node| try new_body.append(alloc(), decl_node);
+                    continue;
+                }
+                if (target_chunk) |tc| {
+                    try setStringLiteral(
+                        tree,
+                        decl.source,
+                        relativeChunkPath(chunk_index, tc),
+                    );
+                    var updated = decl;
+                    updated.attributes = .empty;
+                    // Import defining bindings by wide name.
+                    var specifiers: std.ArrayList(NodeIndex) = .empty;
+                    for (tree.extra(decl.specifiers)) |spec_node| {
+                        switch (tree.data(spec_node)) {
+                            .import_namespace_specifier => try specifiers.append(alloc(), spec_node),
+                            .import_default_specifier => |spec| {
+                                const wide = try chunk_names.items[tc].wideForModuleExport(target, "default");
+                                if (wide) |w| {
+                                    try specifiers.append(alloc(), try tree.addNode(.{
+                                        .import_specifier = .{
+                                            .imported = try identNameNode(tree, w, tree.span(spec_node)),
+                                            .local = spec.local,
+                                        },
+                                    }, tree.span(spec_node)));
+                                } else {
+                                    try specifiers.append(alloc(), spec_node);
+                                }
+                            },
+                            .import_specifier => |spec| {
+                                const imported_name = nodeName(tree, spec.imported);
+                                const wide = try chunk_names.items[tc].wideForModuleExport(
+                                    target,
+                                    imported_name,
+                                );
+                                if (wide) |w| {
+                                    var updated_spec = spec;
+                                    updated_spec.imported = try identNameNode(tree, w, tree.span(spec_node));
+                                    tree.setData(spec_node, .{ .import_specifier = updated_spec });
+                                }
+                                try specifiers.append(alloc(), spec_node);
+                            },
+                            else => try specifiers.append(alloc(), spec_node),
+                        }
+                    }
+                    updated.specifiers = try tree.addExtra(specifiers.items);
+                    tree.setData(stmt, .{ .import_declaration = updated });
+                } else if (nodes.items[target].kind != .external) {
+                    return failAt(
+                        nodes.items[index].file,
+                        module.source,
+                        tree.span(decl.source),
+                        "Import of {s} was not assigned to a chunk",
+                        .{nodes.items[target].key},
+                    );
+                }
+                try new_body.append(alloc(), stmt);
+            },
+            .export_named_declaration, .export_all_declaration => {
+                const is_all = tree.data(stmt) == .export_all_declaration;
+                const source_node: NodeIndex = switch (tree.data(stmt)) {
+                    .export_named_declaration => |decl| decl.source,
+                    .export_all_declaration => |decl| decl.source,
+                    else => unreachable,
+                };
+                if (source_node == .null) {
+                    const decl = tree.data(stmt).export_named_declaration;
+                    if (decl.declaration != .null) {
+                        try new_body.append(alloc(), decl.declaration);
+                    }
+                    continue;
+                }
+                const source = nodeName(tree, source_node);
+                var matched: ?ExportRef = null;
+                for (module.exports) |ref| {
+                    if (ref.from == null) continue;
+                    if ((ref.specifier != null and std.mem.eql(u8, ref.specifier.?, source)) or
+                        std.mem.eql(u8, nodes.items[ref.from.?].key, source))
+                    {
+                        matched = ref;
+                        break;
+                    }
+                }
+                const ref = matched orelse continue;
+                const target = followReference(ref.from.?);
+                if (nodes.items[target].kind == .external) {
+                    try new_body.append(alloc(), stmt);
+                    continue;
+                }
+                const target_chunk = module_chunk.get(target) orelse continue;
+                if (target_chunk == chunk_index) continue;
+                // Kept only when the facade needs a provided name.
+                var provided: std.ArrayList([]const u8) = .empty;
+                if (is_all) {
+                    for (try exportNamesOf(target)) |name| {
+                        if (!std.mem.eql(u8, name, "default")) {
+                            try provided.append(alloc(), name);
+                        }
+                    }
+                } else {
+                    const decl = tree.data(stmt).export_named_declaration;
+                    for (tree.extra(decl.specifiers)) |spec_node| {
+                        const spec = switch (tree.data(spec_node)) {
+                            .export_specifier => |s| s,
+                            else => continue,
+                        };
+                        try provided.append(alloc(), nodeName(tree, spec.exported));
+                    }
+                }
+                var needed = false;
+                for (provided.items) |name| {
+                    if (facadeHas(chunk_index, name)) needed = true;
+                }
+                if (!needed) continue;
+                if (is_all) {
+                    // Expand to named re-exports of exactly the
+                    // facade names, taking defining bindings by
+                    // wide name; `export *` would also re-export
+                    // the target chunk's wide-name facade entries.
+                    var specifiers: std.ArrayList(NodeIndex) = .empty;
+                    for (provided.items) |name| {
+                        if (!facadeHas(chunk_index, name)) continue;
+                        const wide = try chunk_names.items[target_chunk].wideForModuleExport(
+                            target,
+                            name,
+                        );
+                        try specifiers.append(alloc(), try tree.addNode(.{ .export_specifier = .{
+                            .local = try identNameNode(tree, wide orelse name, tree.span(stmt)),
+                            .exported = try identNameNode(tree, name, tree.span(stmt)),
+                        } }, tree.span(stmt)));
+                    }
+                    if (specifiers.items.len == 0) continue;
+                    try setStringLiteral(
+                        tree,
+                        source_node,
+                        relativeChunkPath(chunk_index, target_chunk),
+                    );
+                    try new_body.append(alloc(), try tree.addNode(.{ .export_named_declaration = .{
+                        .declaration = .null,
+                        .specifiers = try tree.addExtra(specifiers.items),
+                        .source = source_node,
+                        .attributes = .empty,
+                    } }, tree.span(stmt)));
+                    continue;
+                }
+                var decl = tree.data(stmt).export_named_declaration;
+                try setStringLiteral(
+                    tree,
+                    source_node,
+                    relativeChunkPath(chunk_index, target_chunk),
+                );
+                decl.attributes = .empty;
+                for (tree.extra(decl.specifiers)) |spec_node| {
+                    var spec = switch (tree.data(spec_node)) {
+                        .export_specifier => |s| s,
+                        else => continue,
+                    };
+                    const imported_name = nodeName(tree, spec.local);
+                    if (try chunk_names.items[target_chunk].wideForModuleExport(
+                        target,
+                        imported_name,
+                    )) |wide| {
+                        spec.local = try identNameNode(tree, wide, tree.span(spec_node));
+                        tree.setData(spec_node, .{ .export_specifier = spec });
+                    }
+                }
+                tree.setData(stmt, .{ .export_named_declaration = decl });
+                try new_body.append(alloc(), stmt);
+            },
+            .export_default_declaration => |decl| {
+                switch (tree.data(decl.declaration)) {
+                    inline .function, .class => |inner| {
+                        if (inner.id != .null) {
+                            try new_body.append(alloc(), decl.declaration);
+                        } else if (names.defaultExportName(index)) |wide| {
+                            // Anonymous default: bind to the claimed
+                            // const so the facade can export it.
+                            var data = tree.data(decl.declaration);
+                            switch (data) {
+                                .function => |*func| func.type = .function_expression,
+                                .class => |*class| class.type = .class_expression,
+                                else => unreachable,
+                            }
+                            tree.setData(decl.declaration, data);
+                            try new_body.append(alloc(), try constDeclaration(
+                                tree,
+                                wide,
+                                decl.declaration,
+                                tree.span(stmt),
+                            ));
+                        }
+                        // No claimed name: dead default, drop.
+                    },
+                    .identifier_reference => {
+                        // `export default <binding>`: the binding is
+                        // declared elsewhere; facade exports it.
+                    },
+                    else => {
+                        if (names.defaultExportName(index)) |wide| {
+                            try new_body.append(alloc(), try constDeclaration(
+                                tree,
+                                wide,
+                                decl.declaration,
+                                tree.span(stmt),
+                            ));
+                        }
+                    },
+                }
+            },
+            else => try new_body.append(alloc(), stmt),
+        }
+    }
+    try setBody(tree, new_body.items);
+}
+
+fn constDeclaration(
+    tree: *ast.Tree,
+    name: []const u8,
+    init: NodeIndex,
+    span: ast.Span,
+) BuildError!NodeIndex {
+    const declarator = try tree.addNode(.{ .variable_declarator = .{
+        .id = try tree.addNode(.{ .binding_identifier = .{
+            .name = try tree.addString(name),
+        } }, span),
+        .init = init,
+    } }, span);
+    return tree.addNode(.{ .variable_declaration = .{
+        .kind = .@"const",
+        .declarators = try tree.addExtra(&.{declarator}),
+    } }, span);
+}
+
+// --- Source maps ------------------------------------------------------
+
+const MergedMap = struct {
+    sources: []const []const u8,
+    sources_content: []const ?[]const u8,
+    names: []const []const u8,
+    mappings: []const u8,
+};
+
+const base64_chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn encodeVlq(out: *std.ArrayList(u8), value: i64) BuildError!void {
+    var v: u64 = if (value < 0)
+        @intCast((-value << 1) + 1)
+    else
+        @intCast(value << 1);
+    while (true) {
+        var digit: u8 = @intCast(v & 31);
+        v >>= 5;
+        if (v > 0) digit |= 32;
+        try out.append(alloc(), base64_chars[digit]);
+        if (v == 0) break;
+    }
+}
+
+fn decodeVlq(text: []const u8, i: *usize) i64 {
+    var shift: u6 = 0;
+    var value: u64 = 0;
+    while (i.* < text.len) {
+        const c = text[i.*];
+        i.* += 1;
+        const digit = std.mem.indexOfScalar(u8, base64_chars, c) orelse 0;
+        value += @as(u64, digit & 31) << shift;
+        shift += 5;
+        if (digit & 32 == 0) break;
+    }
+    const signed: i64 = @intCast(value >> 1);
+    return if (value & 1 != 0) -signed else signed;
+}
+
+/// Merge per-module maps into one chunk map by splicing mapping
+/// strings: sources/names are appended without dedupe, so segment
+/// deltas inside a module stay valid; only the first mapped (and
+/// first named) segment is re-based onto the previous module's
+/// final state. Port of source-map.ts.
+const MapEntry = struct { map: parser.codegen.SourceMap, line_offset: usize };
+
+fn mergeSourceMaps(maps: []const MapEntry) BuildError!MergedMap {
+    var sources: std.ArrayList([]const u8) = .empty;
+    var sources_content: std.ArrayList(?[]const u8) = .empty;
+    var names: std.ArrayList([]const u8) = .empty;
+    var mappings: std.ArrayList(u8) = .empty;
+    var current_line: i64 = 0;
+    var prev_source: i64 = 0;
+    var prev_line: i64 = 0;
+    var prev_column: i64 = 0;
+    var prev_name: i64 = 0;
+
+    for (maps) |entry| {
+        const map = entry.map;
+        const line_offset: i64 = @intCast(entry.line_offset);
+        if (line_offset < current_line) {
+            const excess: usize = @intCast(current_line - line_offset);
+            var trailing: usize = 0;
+            while (trailing < mappings.items.len and
+                mappings.items[mappings.items.len - 1 - trailing] == ';')
+            {
+                trailing += 1;
+            }
+            if (trailing >= excess) {
+                mappings.shrinkRetainingCapacity(mappings.items.len - excess);
+                current_line = line_offset;
+            }
+        }
+        const source_offset: i64 = @intCast(sources.items.len);
+        for (map.sources) |source| try sources.append(alloc(), source);
+        for (map.sources, 0..) |_, i| {
+            const content: ?[]const u8 = if (map.sources_content) |sc|
+                if (i < sc.len) sc[i] else null
+            else
+                null;
+            try sources_content.append(alloc(), content);
+        }
+        const name_offset: i64 = @intCast(names.items.len);
+        for (map.names) |name| try names.append(alloc(), name);
+        if (map.mappings.len == 0) continue;
+
+        const Segment = struct {
+            start: usize,
+            end: usize,
+            gen_delta: i64,
+            source_delta: i64,
+            line_delta: i64,
+            column_delta: i64,
+            source: i64,
+            line: i64,
+            column: i64,
+            name: ?i64,
+        };
+        var first_mapped: ?Segment = null;
+        var first_named: ?Segment = null;
+        var source: i64 = 0;
+        var line: i64 = 0;
+        var column: i64 = 0;
+        var name_state: i64 = 0;
+        var semicolons: i64 = 0;
+        const text = map.mappings;
+        var i: usize = 0;
+        while (i < text.len) {
+            const c = text[i];
+            if (c == ';') {
+                semicolons += 1;
+                i += 1;
+                continue;
+            }
+            if (c == ',') {
+                i += 1;
+                continue;
+            }
+            const start = i;
+            var fields: [5]i64 = .{ 0, 0, 0, 0, 0 };
+            var field_count: usize = 0;
+            while (i < text.len and text[i] != ',' and text[i] != ';') {
+                const value = decodeVlq(text, &i);
+                if (field_count < 5) fields[field_count] = value;
+                field_count += 1;
+            }
+            if (field_count < 4) continue;
+            source += fields[1];
+            line += fields[2];
+            column += fields[3];
+            const has_name = field_count >= 5;
+            if (has_name) name_state += fields[4];
+            if (first_mapped == null or (has_name and first_named == null)) {
+                const segment: Segment = .{
+                    .start = start,
+                    .end = i,
+                    .gen_delta = fields[0],
+                    .source_delta = fields[1],
+                    .line_delta = fields[2],
+                    .column_delta = fields[3],
+                    .source = source,
+                    .line = line,
+                    .column = column,
+                    .name = if (has_name) name_state else null,
+                };
+                if (first_mapped == null) first_mapped = segment;
+                if (has_name and first_named == null) first_named = segment;
+            }
+        }
+
+        var adjusted: std.ArrayList(u8) = .empty;
+        try adjusted.appendSlice(alloc(), text);
+        if (first_mapped) |first| {
+            const Replacement = struct { start: usize, end: usize, text: []const u8 };
+            var replacements: std.ArrayList(Replacement) = .empty;
+            var first_text: std.ArrayList(u8) = .empty;
+            try encodeVlq(&first_text, first.gen_delta);
+            try encodeVlq(&first_text, first.source + source_offset - prev_source);
+            try encodeVlq(&first_text, first.line - prev_line);
+            try encodeVlq(&first_text, first.column - prev_column);
+            if (first.name) |name| {
+                try encodeVlq(&first_text, name + name_offset - prev_name);
+            }
+            try replacements.append(alloc(), .{
+                .start = first.start,
+                .end = first.end,
+                .text = first_text.items,
+            });
+            if (first_named) |named| {
+                if (named.start != first.start) {
+                    var named_text: std.ArrayList(u8) = .empty;
+                    try encodeVlq(&named_text, named.gen_delta);
+                    try encodeVlq(&named_text, named.source_delta);
+                    try encodeVlq(&named_text, named.line_delta);
+                    try encodeVlq(&named_text, named.column_delta);
+                    try encodeVlq(&named_text, named.name.? + name_offset - prev_name);
+                    try replacements.append(alloc(), .{
+                        .start = named.start,
+                        .end = named.end,
+                        .text = named_text.items,
+                    });
+                }
+            }
+            std.mem.sort(Replacement, replacements.items, {}, struct {
+                fn lessThan(_: void, a: Replacement, b: Replacement) bool {
+                    return a.start > b.start;
+                }
+            }.lessThan);
+            for (replacements.items) |replacement| {
+                var next: std.ArrayList(u8) = .empty;
+                try next.appendSlice(alloc(), adjusted.items[0..replacement.start]);
+                try next.appendSlice(alloc(), replacement.text);
+                try next.appendSlice(alloc(), adjusted.items[replacement.end..]);
+                adjusted = next;
+            }
+            prev_source = source + source_offset;
+            prev_line = line;
+            prev_column = column;
+            if (first_named != null) prev_name = name_state + name_offset;
+        }
+
+        if (line_offset > current_line) {
+            var pad: usize = @intCast(line_offset - current_line);
+            while (pad > 0) : (pad -= 1) try mappings.append(alloc(), ';');
+            current_line = line_offset;
+        } else if (mappings.items.len > 0 and
+            mappings.items[mappings.items.len - 1] != ';' and
+            (adjusted.items.len == 0 or adjusted.items[0] != ';'))
+        {
+            try mappings.append(alloc(), ';');
+            current_line += 1;
+        }
+        try mappings.appendSlice(alloc(), adjusted.items);
+        current_line += semicolons;
+    }
+
+    return .{
+        .sources = sources.items,
+        .sources_content = sources_content.items,
+        .names = names.items,
+        .mappings = mappings.items,
+    };
+}
+
+fn sourceMapJson(chunk_name: []const u8, map: MergedMap) BuildError![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    const writer = bufWriter(&out);
+    try writer.writeAll("{\"version\":3,\"file\":");
+    try jsonEscape(writer, chunk_name);
+    try writer.writeAll(",\"sourceRoot\":null,\"sources\":[");
+    for (map.sources, 0..) |source, i| {
+        if (i > 0) try writer.writeByte(',');
+        try jsonEscape(writer, source);
+    }
+    try writer.writeAll("],\"sourcesContent\":[");
+    for (map.sources_content, 0..) |content, i| {
+        if (i > 0) try writer.writeByte(',');
+        if (content) |text| try jsonEscape(writer, text) else try writer.writeAll("null");
+    }
+    try writer.writeAll("],\"names\":[");
+    for (map.names, 0..) |name, i| {
+        if (i > 0) try writer.writeByte(',');
+        try jsonEscape(writer, name);
+    }
+    try writer.writeAll("],\"mappings\":");
+    try jsonEscape(writer, map.mappings);
+    try writer.writeByte('}');
     return out.items;
 }
 
-fn clientChunksByServerEntry(bundle: usize) BuildError!std.AutoHashMap(usize, []const []const u8) {
+// --- Chunk emission ---------------------------------------------------
+
+fn emitChunk(chunk_index: usize) BuildError!?[]const u8 {
+    const chunk = chunks.items[chunk_index];
+    const bundle = &config.bundles[chunk.bundle];
+    try applyRenames(chunk_index);
+
+    const Part = struct { code: []const u8, map: ?parser.codegen.SourceMap };
+    var parts: std.ArrayList(Part) = .empty;
+    var i = chunk.modules.len;
+    while (i > 0) {
+        i -= 1;
+        const index = chunk.modules[i];
+        const module = modulePtr(index) orelse continue;
+        const tree = module.tree orelse continue;
+        try rewriteDeclarations(chunk_index, index);
+        transforms.stripTypes(tree) catch |err| return oom(err);
+        try expandPlaceholders(index, tree);
+        const result = parser.codegen.generate(alloc(), tree, .{
+            .minify = true,
+            .format = .compact,
+            .quotes = .shortest,
+            .source_map = if (bundle.source_maps == .off) null else .{
+                .file = chunk.name,
+                .source_file_name = nodes.items[index].file,
+                .sources_content = module.source,
+            },
+        }) catch |err| return oom(err);
+        for (result.diagnostics) |diag| {
+            if (diag.help) |help| {
+                return failAt(
+                    nodes.items[index].file,
+                    module.source,
+                    diag.span,
+                    "Code generation failed: {s} ({s})",
+                    .{ diag.message, help },
+                );
+            }
+            return failAt(
+                nodes.items[index].file,
+                module.source,
+                diag.span,
+                "Code generation failed: {s}",
+                .{diag.message},
+            );
+        }
+        try parts.append(alloc(), .{ .code = result.code, .map = result.map });
+    }
+
+    var code: std.ArrayList(u8) = .empty;
+    const writer = bufWriter(&code);
+    var maps: std.ArrayList(MapEntry) = .empty;
+    var line: usize = 0;
+    for (parts.items, 0..) |part, part_index| {
+        if (part_index > 0) try writer.writeByte('\n');
+        if (part.map) |map| {
+            try maps.append(alloc(), .{ .map = map, .line_offset = line });
+        }
+        try writer.writeAll(part.code);
+        line += 1 + std.mem.count(u8, part.code, "\n");
+    }
+
+    var facade_specifiers: std.ArrayList([]const u8) = .empty;
+    for (facades.items[chunk_index].items) |entry| {
+        const binding = entry.binding orelse continue;
+        if (std.mem.eql(u8, binding, entry.name)) {
+            try facade_specifiers.append(alloc(), binding);
+        } else if (isIdentifierName(entry.name)) {
+            try facade_specifiers.append(alloc(), try std.fmt.allocPrint(
+                alloc(),
+                "{s} as {s}",
+                .{ binding, entry.name },
+            ));
+        } else {
+            try facade_specifiers.append(alloc(), try std.fmt.allocPrint(
+                alloc(),
+                "{s} as {s}",
+                .{ binding, try jsonStringLiteral(entry.name) },
+            ));
+        }
+    }
+    if (facade_specifiers.items.len > 0) {
+        try writer.print(
+            "\nexport {{ {s} }};\n",
+            .{try std.mem.join(alloc(), ", ", facade_specifiers.items)},
+        );
+    }
+
+    var map_file: ?[]const u8 = null;
+    if (bundle.source_maps != .off and maps.items.len > 0) {
+        const merged = try mergeSourceMaps(maps.items);
+        const map_json = try sourceMapJson(chunk.name, merged);
+        if (bundle.source_maps == .inline_) {
+            const encoded = try alloc().alloc(
+                u8,
+                std.base64.standard.Encoder.calcSize(map_json.len),
+            );
+            _ = std.base64.standard.Encoder.encode(encoded, map_json);
+            try writer.print(
+                "//# sourceMappingURL=data:application/json;base64,{s}\n",
+                .{encoded},
+            );
+        } else {
+            map_file = try std.fmt.allocPrint(alloc(), "{s}.map", .{chunk.name});
+            try writer.print("//# sourceMappingURL={s}\n", .{map_file.?});
+            const map_path = try std.fmt.allocPrint(
+                alloc(),
+                "{s}/{s}",
+                .{ bundle.out_dir, map_file.? },
+            );
+            writeFile(map_path.ptr, map_path.len, map_json.ptr, map_json.len);
+        }
+    }
+
+    const out_path = try std.fmt.allocPrint(
+        alloc(),
+        "{s}/{s}",
+        .{ bundle.out_dir, chunk.name },
+    );
+    writeFile(out_path.ptr, out_path.len, code.items.ptr, code.items.len);
+    return map_file;
+}
+
+/// Server entry -> client chunk ids that page needs, deps first.
+/// Only client-bundle chunks are client assets; the server's own
+/// split-point chunk is a server-side dep, excluded.
+fn clientChunksByServerEntry(bundle_index: usize) BuildError!std.AutoHashMap(usize, []const []const u8) {
     var result = std.AutoHashMap(usize, []const []const u8).init(alloc());
     const client_bundle = bundleIndex(config.client_bundle);
-    for (config.bundles[bundle].server_entries.items) |server_entry| {
-        var chunks: std.ArrayList([]const u8) = .empty;
-        if (client_bundle != null) {
-            // Reachable split points / client-entry imports imply the
-            // client chunk is needed (one chunk per bundle for now).
-            var seen = std.AutoHashMap(usize, void).init(alloc());
-            var stack: std.ArrayList(usize) = .empty;
-            try stack.append(alloc(), server_entry);
-            var needs_client = false;
-            while (stack.pop()) |current| {
-                if (seen.contains(current)) continue;
-                try seen.put(current, {});
-                if (client_entry_imports.get(current)) |imports| {
-                    if (imports.items.len > 0) needs_client = true;
+    for (config.bundles[bundle_index].server_entries.items) |entry| {
+        var ordered: std.ArrayList([]const u8) = .empty;
+        var seen = std.AutoHashMap(usize, void).init(alloc());
+        if (client_bundle) |cb| {
+            for (chunks.items, 0..) |chunk, chunk_index| {
+                if (chunk.bundle != cb) continue;
+                var serves = false;
+                for (chunk.client_entry_points) |cep| {
+                    if (cep == entry) serves = true;
                 }
-                const module = modulePtr(current) orelse continue;
-                if (module.split_point and nodes.items[current].bundle == client_bundle) {
-                    needs_client = true;
-                }
-                if (module.reference_target) |target| {
-                    if (nodes.items[target].bundle == client_bundle) needs_client = true;
-                    try stack.append(alloc(), target);
-                }
-                for (module.imports) |ref| {
-                    try stack.append(alloc(), followReference(ref.target));
-                }
-            }
-            if (needs_client) {
-                try chunks.append(alloc(), try std.fmt.allocPrint(
-                    alloc(),
-                    "{s}",
-                    .{config.bundles[client_bundle.?].name},
-                ));
+                if (!serves) continue;
+                try visitClientChunk(chunk_index, cb, &seen, &ordered);
             }
         }
-        try result.put(server_entry, chunks.items);
+        try result.put(entry, ordered.items);
     }
     return result;
+}
+
+fn visitClientChunk(
+    chunk_index: usize,
+    client_bundle: usize,
+    seen: *std.AutoHashMap(usize, void),
+    ordered: *std.ArrayList([]const u8),
+) BuildError!void {
+    if (seen.contains(chunk_index)) return;
+    try seen.put(chunk_index, {});
+    const chunk = chunks.items[chunk_index];
+    for (chunk.static_deps) |dep| {
+        try visitClientChunk(dep, client_bundle, seen, ordered);
+    }
+    for (chunk.dynamic_deps) |dep| {
+        try visitClientChunk(dep, client_bundle, seen, ordered);
+    }
+    if (chunk.bundle == client_bundle) {
+        try ordered.append(alloc(), chunk.id);
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -4141,6 +6283,12 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
     resolver_cache = std.StringHashMap(u32).init(alloc());
     analyses = std.AutoHashMap(usize, *Analysis).init(alloc());
     pkg_side_effects_cache = std.StringHashMap(?PkgSideEffects).init(alloc());
+    chunks = .empty;
+    module_chunk = std.AutoHashMap(usize, usize).init(alloc());
+    chunk_names = .empty;
+    facades = .empty;
+    emit_semantics = std.AutoHashMap(usize, Semantic).init(alloc());
+    emit_root_scopes = std.AutoHashMap(usize, ScopeId).init(alloc());
 
     const parsed = std.json.parseFromSlice(Json, alloc(), config_json, .{}) catch
         return fail("invalid config JSON", .{});
@@ -4169,58 +6317,78 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
     }
 
     if (config.treeshake) try shake();
-
+    try chunkAll();
     try generateManifestModules();
+    for (chunks.items, 0..) |_, chunk_index| {
+        try assignChunkNames(chunk_index);
+    }
+    try computeFacades();
 
-    // Emit + manifest JSON.
+    var map_files = std.AutoHashMap(usize, ?[]const u8).init(alloc());
+    for (chunks.items, 0..) |_, chunk_index| {
+        try map_files.put(chunk_index, try emitChunk(chunk_index));
+    }
+
+    // Manifest JSON.
     var manifest: std.ArrayList(u8) = .empty;
     const writer = bufWriter(&manifest);
     try writer.writeAll("{\"bundles\":{");
     for (config.bundles, 0..) |*bundle, bundle_idx| {
         if (bundle_idx > 0) try writer.writeByte(',');
-        const modules = try collectBundleModules(bundle_idx);
-        const code = try emitBundle(bundle_idx, modules);
-        const file = chunkFile(bundle_idx);
-        const out_path = try std.fmt.allocPrint(alloc(), "{s}/{s}", .{ bundle.out_dir, file });
-        writeFile(out_path.ptr, out_path.len, code.ptr, code.len);
-
         try jsonEscape(writer, bundle.name);
         try writer.writeAll(":{\"outDir\":");
         try jsonEscape(writer, bundle.out_dir);
-        try writer.writeAll(",\"chunks\":[{");
-        try writer.writeAll("\"id\":");
-        try jsonEscape(writer, bundle.name);
-        try writer.writeAll(",\"name\":");
-        try jsonEscape(writer, file);
-        try writer.writeAll(",\"file\":");
-        try jsonEscape(writer, file);
-        try writer.writeAll(",\"mapFile\":null,\"modules\":[");
-        for (modules, 0..) |module_index, i| {
-            if (i > 0) try writer.writeByte(',');
-            try jsonEscape(writer, nodes.items[module_index].key);
-        }
-        const is_entry = bundle.entry_nodes.items.len > 0;
-        var is_split = false;
-        for (modules) |module_index| {
-            if (modulePtr(module_index)) |module| {
-                if (module.split_point) is_split = true;
+        try writer.writeAll(",\"chunks\":[");
+        var first_chunk = true;
+        for (chunks.items, 0..) |chunk, chunk_index| {
+            if (chunk.bundle != bundle_idx) continue;
+            if (!first_chunk) try writer.writeByte(',');
+            first_chunk = false;
+            try writer.writeAll("{\"id\":");
+            try jsonEscape(writer, chunk.id);
+            try writer.writeAll(",\"name\":");
+            try jsonEscape(writer, chunk.name);
+            try writer.writeAll(",\"file\":");
+            try jsonEscape(writer, chunk.name);
+            try writer.writeAll(",\"mapFile\":");
+            if (map_files.get(chunk_index) orelse null) |map_file| {
+                try jsonEscape(writer, map_file);
+            } else {
+                try writer.writeAll("null");
             }
-        }
-        try writer.print(
-            "],\"staticDeps\":[],\"dynamicDeps\":[],\"isEntry\":{},\"isSplitPoint\":{},\"clientEntryPoints\":[]}}]",
-            .{ is_entry, is_split },
-        );
-        try writer.writeAll(",\"clientChunksByServerEntry\":{");
-        var by_server_entry = try clientChunksByServerEntry(bundle_idx);
-        var it = by_server_entry.iterator();
-        var first = true;
-        while (it.next()) |entry| {
-            if (!first) try writer.writeByte(',');
-            first = false;
-            try jsonEscape(writer, nodes.items[entry.key_ptr.*].key);
-            try writer.writeAll(":[");
-            for (entry.value_ptr.*, 0..) |chunk_id, i| {
+            try writer.writeAll(",\"modules\":[");
+            for (chunk.modules, 0..) |module_index, i| {
                 if (i > 0) try writer.writeByte(',');
+                try jsonEscape(writer, nodes.items[module_index].key);
+            }
+            try writer.writeAll("],\"staticDeps\":[");
+            for (chunk.static_deps, 0..) |dep, i| {
+                if (i > 0) try writer.writeByte(',');
+                try jsonEscape(writer, chunks.items[dep].id);
+            }
+            try writer.writeAll("],\"dynamicDeps\":[");
+            for (chunk.dynamic_deps, 0..) |dep, i| {
+                if (i > 0) try writer.writeByte(',');
+                try jsonEscape(writer, chunks.items[dep].id);
+            }
+            try writer.print(
+                "],\"isEntry\":{},\"isSplitPoint\":{},\"clientEntryPoints\":[",
+                .{ chunk.is_entry, chunk.is_split_point },
+            );
+            for (chunk.client_entry_points, 0..) |cep, i| {
+                if (i > 0) try writer.writeByte(',');
+                try jsonEscape(writer, nodes.items[cep].key);
+            }
+            try writer.writeAll("]}");
+        }
+        try writer.writeAll("],\"clientChunksByServerEntry\":{");
+        var by_server_entry = try clientChunksByServerEntry(bundle_idx);
+        for (bundle.server_entries.items, 0..) |entry, i| {
+            if (i > 0) try writer.writeByte(',');
+            try jsonEscape(writer, nodes.items[entry].key);
+            try writer.writeAll(":[");
+            for (by_server_entry.get(entry) orelse &.{}, 0..) |chunk_id, j| {
+                if (j > 0) try writer.writeByte(',');
                 try jsonEscape(writer, chunk_id);
             }
             try writer.writeByte(']');
