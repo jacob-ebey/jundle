@@ -39,10 +39,12 @@ Resolution context (per bundle root + per environment):
   RegExp externals test the request.
 - Resolvers deduplicated by JSON of (conditions, externals). Resolver =
   oxc-resolver `ResolverFactory({conditionNames, moduleType:true, tsconfig:"auto"})`,
-  cached per (request, importer, sorted attributes).
+  cached per (request, importer, sorted attributes). (Superseded:
+  resolution is now native in `src/resolver.zig`, matching these
+  semantics; see its header for deviations.)
 - Resolve order: externals → manifest virtual specifiers
   (`jundle:ssr-manifest`, `jundle:server-functions-manifest`, unless
-  externalized) → plugin `resolve` hooks → oxc-resolver from importer
+  externalized) → plugin `resolve` hooks → native resolver from importer
   dir (or root). Failure throws `Failed to resolve "<req>" from "<importer>". <err>`.
 - Module type: resolver's if given, else `.cjs/.cts`→commonjs,
   `.mjs/.mts`→module, `.js/.jsx`→nearest package.json `type`

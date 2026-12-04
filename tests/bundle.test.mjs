@@ -351,7 +351,9 @@ test("unresolvable imports fail with a located error", async (t) => {
 
   // Act / Assert
   await assert.rejects(buildMain(root), {
-    message: 'src/index.js:1:8: Failed to resolve "./nope.js" from "src/index.js".',
+    message:
+      'src/index.js:1:8: Failed to resolve "./nope.js" from "src/index.js": ' +
+      "no such file or directory: src/nope.js.",
   });
 });
 

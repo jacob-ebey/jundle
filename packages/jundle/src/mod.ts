@@ -1,7 +1,9 @@
 // Public build() API, matching jundle-js's shape. The bundler core
 // is a native Zig binary over yuku as a library; this host spawns
-// it and services loadFile/writeFile/runPluginHooks/createResolver/
-// resolve over length-prefixed stdio frames (see src/host.zig).
+// it and services loadFile/writeFile/runPluginHooks over
+// length-prefixed stdio frames (see src/host.zig). Module
+// resolution is native in the core (src/resolver.zig); the config
+// carries the canonical root for it.
 //
 // Config crosses to Zig once as JSON (serializeConfig below):
 // bundles as an insertion-ordered array, environments likewise,
@@ -11,7 +13,6 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
-import { ResolverFactory } from "oxc-resolver";
 
 import type { BuildManifest, JundleConfig, JundlePlugin } from "./types.ts";
 
@@ -41,7 +42,7 @@ function binaryPath(): string {
  * Canonicalize a path for root-relative module identity: resolve it
  * absolute, then realpath the longest existing prefix (the path
  * itself may be a plugin's virtual id that does not exist on disk).
- * The resolver returns real paths, so relativizing against a
+ * The core resolver returns real paths, so relativizing against a
  * non-canonical root (e.g. macOS /var -> /private/var temp dirs)
  * would produce ../../.. module keys and diagnostic paths.
  */
@@ -233,6 +234,9 @@ type SerializedResolution = {
   conditions?: string[];
   externals?: (string | { regex: string; flags: string })[];
   context?: string;
+  extensions?: string[];
+  mainFields?: string[];
+  alias?: { from: string; to: string | null }[];
 };
 
 function serializeResolution(
@@ -241,6 +245,9 @@ function serializeResolution(
         conditions?: string[];
         externals?: (string | RegExp)[];
         context?: string;
+        extensions?: string[];
+        mainFields?: string[];
+        alias?: Record<string, string | false>;
       }
     | undefined,
 ): SerializedResolution | undefined {
@@ -253,6 +260,15 @@ function serializeResolution(
         : { regex: external.source, flags: external.flags },
     ),
     context: resolution.context,
+    extensions: resolution.extensions,
+    mainFields: resolution.mainFields,
+    // Ordered entries: alias matching is first-match in key order.
+    alias: resolution.alias
+      ? Object.entries(resolution.alias).map(([from, to]) => ({
+          from,
+          to: to === false ? null : to,
+        }))
+      : undefined,
   };
 }
 
@@ -301,6 +317,10 @@ async function serializeConfig(config: JundleConfig): Promise<{
   const root = canonicalPath(resolved.root ?? process.cwd());
   const threads = Number.parseInt(process.env.JUNDLE_THREADS ?? "", 10);
   const json = JSON.stringify({
+    root,
+    nodePath: (process.env.NODE_PATH ?? "")
+      .split(path.delimiter)
+      .filter(Boolean),
     profile: Boolean(process.env.JUNDLE_PROFILE),
     threads: Number.isFinite(threads) && threads > 0 ? threads : undefined,
     esModuleInterop: readEsModuleInterop(root),
@@ -355,40 +375,6 @@ async function serializeConfig(config: JundleConfig): Promise<{
   return { json, plugins, root };
 }
 
-const moduleTypeCache = new Map<string, string>();
-function detectModuleType(file: string): string {
-  const cached = moduleTypeCache.get(file);
-  if (cached) return cached;
-  const result = detectModuleTypeUncached(file);
-  moduleTypeCache.set(file, result);
-  return result;
-}
-function detectModuleTypeUncached(file: string): string {
-  if (file.endsWith(".cjs") || file.endsWith(".cts")) return "commonjs";
-  if (file.endsWith(".mjs") || file.endsWith(".mts")) return "module";
-  if (file.endsWith(".json")) return "json";
-  if (file.endsWith(".wasm")) return "wasm";
-  if (file.endsWith(".node")) return "addon";
-  if (file.endsWith(".js") || file.endsWith(".jsx")) {
-    let dir = path.dirname(file);
-    for (;;) {
-      try {
-        const pkg = JSON.parse(
-          fs.readFileSync(path.join(dir, "package.json"), "utf8"),
-        ) as {
-          type?: string;
-        };
-        return pkg.type === "module" ? "module" : "commonjs";
-      } catch {
-        const parent = path.dirname(dir);
-        if (parent === dir) return "commonjs";
-        dir = parent;
-      }
-    }
-  }
-  return "module";
-}
-
 type Frame = { tag: string; fields: Buffer[] };
 
 function encodeFrame(tag: string, fields: (string | Buffer)[]): Buffer {
@@ -416,13 +402,9 @@ export async function build(
   let spawnMs = 0;
   let firstFrameMs = 0;
   const builtinNames = new Set(["jundle:cjs-to-esm", "jundle:react"]);
-  const resolvers = new Map<string, { id: number; factory: ResolverFactory }>();
-  const resolversById = new Map<number, ResolverFactory>();
-  const resolveCache = new Map<string, string | null>();
   const mkdirCache = new Map<string, Promise<void>>();
   const pendingWrites: Promise<void>[] = [];
   let writeWaitMs = 0;
-  let nextResolverId = 1;
 
   const serialized = await serializeConfig(config);
   serializeMs = performance.now() - profileStart;
@@ -552,70 +534,6 @@ export async function build(
         case "P": {
           try {
             respond(await runPluginHooks(field(0), field(1)));
-          } catch (error) {
-            respondError(error);
-          }
-          break;
-        }
-        case "R": {
-          try {
-            const optionsJson = field(0);
-            let entry = resolvers.get(optionsJson);
-            if (!entry) {
-              const options = JSON.parse(optionsJson) as {
-                conditionNames?: string[];
-              };
-              const factory = new ResolverFactory({
-                conditionNames: options.conditionNames,
-                moduleType: true,
-                tsconfig: "auto",
-              } as never);
-              entry = { id: nextResolverId++, factory };
-              resolvers.set(optionsJson, entry);
-              resolversById.set(entry.id, factory);
-            }
-            const idBuf = Buffer.alloc(4);
-            idBuf.writeUInt32LE(entry.id);
-            respond(idBuf);
-          } catch (error) {
-            respondError(error);
-          }
-          break;
-        }
-        case "S": {
-          try {
-            const id = frame.fields[0].readUInt32LE(0);
-            const spec = field(1);
-            const importer = field(2);
-            const dir = importer
-              ? path.dirname(path.resolve(root, importer))
-              : root;
-            const cacheKey = `${id}\0${dir}\0${spec}`;
-            if (resolveCache.has(cacheKey)) {
-              respond(resolveCache.get(cacheKey) ?? null);
-              break;
-            }
-            const resolved = resolversById.get(id)!.sync(dir, spec);
-            if (!resolved.path) {
-              if (process.env.JUNDLE_DEBUG) {
-                console.error(
-                  "resolve miss:",
-                  spec,
-                  "from",
-                  importer,
-                  resolved.error ?? "",
-                );
-              }
-              resolveCache.set(cacheKey, null);
-              respond(null);
-            } else {
-              const moduleType =
-                (resolved as { moduleType?: string }).moduleType ??
-                detectModuleType(resolved.path);
-              const response = `${moduleType}\t${rootRelativePath(root, resolved.path)}`;
-              resolveCache.set(cacheKey, response);
-              respond(response);
-            }
           } catch (error) {
             respondError(error);
           }

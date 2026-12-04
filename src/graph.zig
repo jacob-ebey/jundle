@@ -10,9 +10,10 @@
 //! - runPluginHooks(hook, payload) -> result | null. Payloads:
 //!   "resolve"/"load": JSON; "transform": JSON header line + "\n" +
 //!   source, result is replacement source.
-//! - createResolver(optionsJson) -> id; resolve(id, specifier,
-//!   importer) -> "<moduleType>\t<path-or-request>" | null, where
-//!   moduleType is external|module|commonjs|json|wasm|addon|text.
+//!
+//! Module resolution is native (src/resolver.zig); the config
+//! carries the canonical root so the core can resolve against the
+//! filesystem directly. Plugin resolve hooks still take precedence.
 //!
 //! Tree-shaking, chunking, renaming/deconfliction, facades, and
 //! emission (PORT.md §3-5, §7) live below the graph builder.
@@ -23,6 +24,7 @@ const ast = parser.ast;
 const transforms = @import("transforms.zig");
 const cjs = @import("cjs.zig");
 const regex = @import("regex.zig");
+const resolver_mod = @import("resolver.zig");
 
 const Allocator = std.mem.Allocator;
 const NodeIndex = ast.NodeIndex;
@@ -247,6 +249,9 @@ const Resolution = struct {
     conditions: []const []const u8,
     externals: []const External,
     context: ?[]const u8,
+    extensions: []const []const u8 = &.{ ".js", ".json", ".node" },
+    main_fields: []const []const u8 = &.{"main"},
+    alias: []const resolver_mod.Alias = &.{},
 };
 
 const Environment = struct {
@@ -271,8 +276,6 @@ const Bundle = struct {
     // Graph state (insertion-ordered, deduped by node index).
     entry_nodes: std.ArrayList(usize) = .empty,
     server_entries: std.ArrayList(usize) = .empty,
-    resolver_id: ?u32 = null,
-    env_resolver_ids: std.StringHashMap(u32) = undefined,
 };
 
 const Plugin = struct {
@@ -281,6 +284,10 @@ const Plugin = struct {
 };
 
 const Config = struct {
+    /// Canonical absolute project root (host-computed), for the
+    /// native resolver. Module ids are root-relative.
+    root: []const u8 = "",
+    node_path: []const []const u8 = &.{},
     client_bundle: []const u8,
     server_bundle: []const u8,
     bundles: []Bundle,
@@ -445,10 +452,37 @@ fn parseResolution(value: ?Json, platform: Platform) BuildError!Resolution {
         }
     }
 
+    var extensions: std.ArrayList([]const u8) = .empty;
+    if (jsonGet(value orelse .null, "extensions")) |raw| {
+        for (jsonArray(raw)) |item| {
+            if (jsonString(item)) |extension| try extensions.append(alloc(), extension);
+        }
+    }
+    var main_fields: std.ArrayList([]const u8) = .empty;
+    if (jsonGet(value orelse .null, "mainFields")) |raw| {
+        for (jsonArray(raw)) |item| {
+            if (jsonString(item)) |field| try main_fields.append(alloc(), field);
+        }
+    }
+    var alias: std.ArrayList(resolver_mod.Alias) = .empty;
+    if (jsonGet(value orelse .null, "alias")) |raw| {
+        for (jsonArray(raw)) |item| {
+            const from = jsonString(jsonGet(item, "from")) orelse continue;
+            const to_raw = jsonGet(item, "to");
+            try alias.append(alloc(), .{
+                .from = from,
+                .to = if (to_raw != null and to_raw.? == .string) to_raw.?.string else null,
+            });
+        }
+    }
+
     return .{
         .conditions = conditions.items,
         .externals = externals.items,
         .context = jsonString(jsonGet(value orelse .null, "context")),
+        .extensions = if (extensions.items.len > 0) extensions.items else &.{ ".js", ".json", ".node" },
+        .main_fields = if (main_fields.items.len > 0) main_fields.items else &.{"main"},
+        .alias = alias.items,
     };
 }
 
@@ -526,7 +560,6 @@ fn parseConfig(root: Json) BuildError!Config {
             .out_dir = jsonString(jsonGet(raw, "outDir")) orelse
                 try std.fmt.allocPrint(alloc(), "{s}/{s}", .{ output_dir, name }),
             .source_maps = source_maps,
-            .env_resolver_ids = std.StringHashMap(u32).init(alloc()),
         });
     }
 
@@ -541,7 +574,14 @@ fn parseConfig(root: Json) BuildError!Config {
         });
     }
 
+    var node_path: std.ArrayList([]const u8) = .empty;
+    for (jsonArray(jsonGet(root, "nodePath"))) |item| {
+        if (jsonString(item)) |entry| try node_path.append(alloc(), entry);
+    }
+
     return .{
+        .root = jsonString(jsonGet(root, "root")) orelse "",
+        .node_path = node_path.items,
         .client_bundle = jsonString(jsonGet(root, "clientBundle")) orelse "browser",
         .server_bundle = jsonString(jsonGet(root, "serverBundle")) orelse "node",
         .bundles = bundles.items,
@@ -663,7 +703,7 @@ var nodes: std.ArrayList(Node) = .empty;
 var node_by_key: std.StringHashMap(usize) = undefined;
 var client_entry_imports: std.AutoHashMap(usize, std.ArrayList(usize)) = undefined;
 var load_cache: std.StringHashMap([]const u8) = undefined;
-var resolver_cache: std.StringHashMap(u32) = undefined;
+var module_resolver: resolver_mod.Resolver = undefined;
 
 fn keyOf(bundle: ?usize, env: ?[]const u8, file: []const u8) BuildError![]const u8 {
     return keyOfVariant(bundle, env, file, null);
@@ -1200,47 +1240,6 @@ fn isExternal(resolution: Resolution, spec: []const u8) BuildError!bool {
     return false;
 }
 
-fn resolverFor(bundle: usize, env: ?[]const u8) BuildError!u32 {
-    const b = &config.bundles[bundle];
-    var resolution = b.resolution;
-    if (env) |name| {
-        if (b.env_resolver_ids.get(name)) |id| return id;
-        for (b.environments) |environment| {
-            if (std.mem.eql(u8, environment.name, name)) {
-                resolution = environment.resolution;
-                break;
-            }
-        }
-    } else if (b.resolver_id) |id| {
-        return id;
-    }
-    var key: std.ArrayList(u8) = .empty;
-    for (resolution.conditions) |condition| {
-        try key.appendSlice(alloc(), condition);
-        try key.append(alloc(), 0);
-    }
-    const id = if (resolver_cache.get(key.items)) |cached| cached else blk: {
-        var options: std.ArrayList(u8) = .empty;
-        const writer = bufWriter(&options);
-        try writer.writeAll("{\"conditionNames\":[");
-        for (resolution.conditions, 0..) |condition, i| {
-            if (i > 0) try writer.writeByte(',');
-            try jsonEscape(writer, condition);
-        }
-        try writer.writeAll("]}");
-        const created = host.createResolver(alloc(), options.items);
-        if (host.takeError()) |message| return fail("{s}", .{message});
-        try resolver_cache.put(key.items, created);
-        break :blk created;
-    };
-    if (env) |name| {
-        try config.bundles[bundle].env_resolver_ids.put(name, id);
-    } else {
-        config.bundles[bundle].resolver_id = id;
-    }
-    return id;
-}
-
 fn resolutionFor(bundle: usize, env: ?[]const u8) Resolution {
     const b = &config.bundles[bundle];
     if (env) |name| {
@@ -1252,7 +1251,7 @@ fn resolutionFor(bundle: usize, env: ?[]const u8) Resolution {
 }
 
 /// Resolve order (PORT.md §0): externals, manifest virtuals, plugin
-/// resolve hooks, oxc-resolver via host.
+/// resolve hooks, native resolver (src/resolver.zig).
 fn resolveSpecifier(
     bundle: usize,
     env: ?[]const u8,
@@ -1329,18 +1328,24 @@ fn resolveSpecifierUncached(
             };
         }
     }
-    const resolver_id = try resolverFor(bundle, env);
-    const result = host.resolve(alloc(), resolver_id, spec, importer) orelse {
-        if (host.takeError()) |message| return fail("{s}", .{message});
-        return fail("Failed to resolve \"{s}\" from \"{s}\".", .{ spec, importer });
+    const start = profile.begin();
+    defer profile.end(.resolve, start);
+    const result = module_resolver.resolve(.{
+        .conditions = resolution.conditions,
+        .extensions = resolution.extensions,
+        .main_fields = resolution.main_fields,
+        .alias = resolution.alias,
+    }, spec, importer) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.ResolveFailed => return fail(
+            "Failed to resolve \"{s}\" from \"{s}\": {s}.",
+            .{ spec, importer, module_resolver.diagnostic },
+        ),
     };
-    const tab = std.mem.indexOfScalar(u8, result, '\t') orelse
-        return fail("host resolve returned malformed result for \"{s}\"", .{spec});
-    const type_name = result[0..tab];
     return .{
-        .external = std.mem.eql(u8, type_name, "external"),
-        .id = result[tab + 1 ..],
-        .module_type = std.meta.stringToEnum(ModuleType, type_name) orelse .module,
+        .external = result.external,
+        .id = result.id,
+        .module_type = std.meta.stringToEnum(ModuleType, @tagName(result.module_type)) orelse .module,
     };
 }
 
@@ -7324,7 +7329,6 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
     load_cache = std.StringHashMap([]const u8).init(alloc());
     prepared_cache = std.StringHashMap(Prepared).init(alloc());
     resolve_cache = std.StringHashMap(Resolved).init(alloc());
-    resolver_cache = std.StringHashMap(u32).init(alloc());
     analyses = std.AutoHashMap(usize, *Analysis).init(alloc());
     pkg_side_effects_cache = std.StringHashMap(?PkgSideEffects).init(alloc());
     chunks = .empty;
@@ -7352,6 +7356,7 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
         const start = profile.begin();
         defer profile.end(.config, start);
         config = try parseConfig(parsed.value);
+        module_resolver = resolver_mod.Resolver.init(alloc(), config.root, config.node_path);
     }
 
     // Entries, sequentially in bundle/insertion order (deterministic;

@@ -9,6 +9,26 @@ export type ResolutionConfig = {
   conditions?: string[];
   externals?: (string | RegExp)[];
   /**
+   * Extensions probed, in order, for extensionless file requests.
+   * Defaults to `[".js", ".json", ".node"]`.
+   */
+  extensions?: string[];
+  /**
+   * package.json fields consulted, in order, for a directory's
+   * entry point. Defaults to `["main"]`; set
+   * `["browser", "module", "main"]` for browser-style resolution.
+   * Non-string field values (e.g. a browser object map) are skipped.
+   */
+  mainFields?: string[];
+  /**
+   * Request aliases, matched in key order before resolution: an
+   * exact key, a prefix key at a `/` boundary, or an exact-only
+   * key with a trailing `$`. A relative target (`./...`) resolves
+   * against the root; a bare target re-resolves as a specifier;
+   * `false` externalizes the request.
+   */
+  alias?: Record<string, string | false>;
+  /**
    * The resolution context this scope belongs to, e.g. "react-server" or
    * "react-client". The root graph's context comes from the bundle's
    * `resolution`; an environment's from its own entry (inheriting the

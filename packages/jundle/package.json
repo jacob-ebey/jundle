@@ -20,9 +20,6 @@
   "scripts": {
     "build": "tsc"
   },
-  "dependencies": {
-    "oxc-resolver": "catalog:"
-  },
   "devDependencies": {
     "@tsconfig/node-ts": "catalog:",
     "@tsconfig/node26": "catalog:",

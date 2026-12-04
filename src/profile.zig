@@ -34,8 +34,7 @@ pub const Metric = enum {
     rpc_total,
     rpc_load,
     rpc_plugin,
-    rpc_resolve,
-    rpc_create_resolver,
+    resolve,
     rpc_write,
 };
 

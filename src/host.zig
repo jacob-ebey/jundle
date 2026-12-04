@@ -11,13 +11,10 @@
 //!   'L' [path]                     loadFile
 //!   'W' [path, contents]           writeFile (no response)
 //!   'P' [hook, payload]            runPluginHooks
-//!   'R' [optionsJson]              createResolver
-//!   'S' [resolverId u32le, specifier, importer]  resolve
 //! Host -> core responses: 'r' [result], 'n' [] for null, or
 //!   'e' [message] when a host operation (e.g. an async plugin
 //!   hook) threw/rejected. The core blocks reading the response,
 //!   so host-side asynchrony needs no protocol change beyond 'e'.
-//!   createResolver result is a 4-byte little-endian id.
 //! Core -> host final: 'M' [manifestJson] or 'E' [errorMessage].
 
 const std = @import("std");
@@ -110,8 +107,6 @@ fn request(allocator: std.mem.Allocator, tag: u8, fields: []const []const u8) ?[
         profile.end(switch (tag) {
             'L' => .rpc_load,
             'P' => .rpc_plugin,
-            'S' => .rpc_resolve,
-            'R' => .rpc_create_resolver,
             else => .rpc_total,
         }, start);
     }
@@ -139,21 +134,4 @@ pub fn writeFile(path: []const u8, contents: []const u8) void {
 
 pub fn runPluginHooks(allocator: std.mem.Allocator, hook: []const u8, payload: []const u8) ?[]const u8 {
     return request(allocator, 'P', &.{ hook, payload });
-}
-
-pub fn createResolver(allocator: std.mem.Allocator, options_json: []const u8) u32 {
-    const result = request(allocator, 'R', &.{options_json}) orelse return 0;
-    if (result.len < 4) return 0;
-    return std.mem.readInt(u32, result[0..4], .little);
-}
-
-pub fn resolve(
-    allocator: std.mem.Allocator,
-    resolver_id: u32,
-    specifier: []const u8,
-    importer: []const u8,
-) ?[]const u8 {
-    var id_buf: [4]u8 = undefined;
-    std.mem.writeInt(u32, &id_buf, resolver_id, .little);
-    return request(allocator, 'S', &.{ &id_buf, specifier, importer });
 }
