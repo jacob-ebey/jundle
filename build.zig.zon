@@ -1,0 +1,10 @@
+.{
+    .name = .jundle_zig,
+    .version = "0.0.1",
+    .fingerprint = 0xa6e641514a6aa020,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .yuku = .{ .path = "../yuku" },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src" },
+}

@@ -9,3 +9,20 @@ exactly three bindings:
 - `loadFile(path) -> source`
 - `writeFile(path, contents)`
 - `runPluginHooks(hook, payload) -> result`
+
+## Spike status (2026-12-03)
+
+Working end to end: Zig core (wasm32-freestanding) links yuku's
+`parser` module as a library dependency (`../yuku` path dep),
+DFS-loads relative ESM imports through the host `loadFile`
+binding, runs a `transform` plugin hook through
+`runPluginHooks`, strips import/export syntax on the yuku AST,
+prints with yuku codegen in dependency order, and writes via
+`writeFile`. Fixture bundles and runs (`hello jundle-zig v1.0.0`,
+with the plugin replacing `__VERSION__`).
+
+Not yet ported: resolution (bare specifiers, conditions,
+environments), multiple bundles/contexts, CJS conversion,
+tree-shaking, chunking, renaming/deconfliction, source maps,
+RSC transforms. Those are the real port; this proves the
+host-binding shape and the yuku-as-library integration.
