@@ -1,6 +1,7 @@
 import "server-only";
 
 import "./browser.tsx";
+import "./styles.css";
 // @ts-ignore - no types
 import commonjs from "./commonjs.cjs";
 import { Page } from "./page.tsx";

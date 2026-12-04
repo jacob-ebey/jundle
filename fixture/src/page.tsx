@@ -3,7 +3,6 @@
 import { Counter } from "./client.tsx";
 import message from "./message.txt" with { type: "text" };
 import site from "./site.json" with { type: "json" };
-import "./styles.css";
 
 export function Page() {
   return (
