@@ -37,11 +37,10 @@
 //! resolution), so duplicate concurrent computation is
 //! possible and the first insert wins where identity matters
 //! (package.json and directory-listing pointers, walk
-//! candidate lists). Cache-map buckets use the thread-safe
-//! smp_allocator; keys/values come from `alloc()`, which
-//! prefers the per-thread `thread_allocator` hook (worker
-//! arenas retained until build reset) over the resolver's
-//! allocator. The failure diagnostic is threadlocal.
+//! candidate lists). All allocations (cache-map buckets,
+//! keys, values) come from the resolver's allocator, the
+//! thread-safe build bump arena. The failure diagnostic is
+//! threadlocal.
 //! Caches (stat, package.json, package scope, module type,
 //! realpath, directory listings, node_modules walk candidates,
 //! proven-absent directories, interned importer directories,
@@ -107,13 +106,6 @@ pub const Result = struct {
 pub const Error = error{ ResolveFailed, OutOfMemory };
 
 const file_scope = @This();
-
-/// Per-thread allocator hook: when set (worker arenas
-/// retained until build reset), resolver allocations on
-/// this thread use it instead of `Resolver.allocator`, so
-/// concurrent resolution never races a shared arena.
-/// `Resolver.thread_allocator` is accepted as an alias.
-pub threadlocal var thread_allocator: ?Allocator = null;
 
 /// Detail for the most recent ResolveFailed on this thread.
 pub threadlocal var diagnostic_tls: []const u8 = "";
@@ -312,9 +304,6 @@ const WalkKeyContext = struct {
 };
 
 pub const Resolver = struct {
-    /// Alias for the module-level `thread_allocator` hook;
-    /// `alloc()` checks both.
-    pub threadlocal var thread_allocator: ?Allocator = null;
     pub threadlocal var diagnostic_tls: []const u8 = "";
 
     pub fn diagnosticText() []const u8 {
@@ -390,35 +379,33 @@ pub const Resolver = struct {
             .root = root,
             .node_path = node_path,
             .tsconfig_paths = tsconfig_paths,
-            .pkg_cache = std.StringHashMap(?*PackageJson).init(std.heap.smp_allocator),
-            .pkg_error_cache = std.StringHashMap([]const u8).init(std.heap.smp_allocator),
-            .stat_cache = std.StringHashMap(StatKind).init(std.heap.smp_allocator),
-            .realpath_cache = std.StringHashMap([]const u8).init(std.heap.smp_allocator),
-            .missing_dir_cache = std.StringHashMap(void).init(std.heap.smp_allocator),
+            .pkg_cache = std.StringHashMap(?*PackageJson).init(allocator),
+            .pkg_error_cache = std.StringHashMap([]const u8).init(allocator),
+            .stat_cache = std.StringHashMap(StatKind).init(allocator),
+            .realpath_cache = std.StringHashMap([]const u8).init(allocator),
+            .missing_dir_cache = std.StringHashMap(void).init(allocator),
             .result_cache = std.HashMap(
                 ResultKey,
                 Result,
                 ResultKeyContext,
                 std.hash_map.default_max_load_percentage,
-            ).init(std.heap.smp_allocator),
+            ).init(allocator),
             .options_keys = .empty,
             .walk_cache = std.HashMap(
                 WalkKey,
                 []PackageCandidate,
                 WalkKeyContext,
                 std.hash_map.default_max_load_percentage,
-            ).init(std.heap.smp_allocator),
-            .dir_intern = std.StringHashMap([]const u8).init(std.heap.smp_allocator),
-            .scope_cache = std.StringHashMap(?*PackageJson).init(std.heap.smp_allocator),
-            .type_cache = std.StringHashMap(ModuleType).init(std.heap.smp_allocator),
-            .listing_cache = std.StringHashMap(?*DirListing).init(std.heap.smp_allocator),
+            ).init(allocator),
+            .dir_intern = std.StringHashMap([]const u8).init(allocator),
+            .scope_cache = std.StringHashMap(?*PackageJson).init(allocator),
+            .type_cache = std.StringHashMap(ModuleType).init(allocator),
+            .listing_cache = std.StringHashMap(?*DirListing).init(allocator),
         };
     }
 
     fn alloc(self: *Resolver) Allocator {
-        return Resolver.thread_allocator orelse
-            file_scope.thread_allocator orelse
-            self.allocator;
+        return self.allocator;
     }
 
     fn io() std.Io {
@@ -531,9 +518,7 @@ pub const Resolver = struct {
         for (self.options_keys.items, 0..) |stored, i| {
             if (optionsEql(stored, options)) return @intCast(i);
         }
-        // smp_allocator: buffer growth must not use whichever
-        // thread's arena happens to append.
-        try self.options_keys.append(std.heap.smp_allocator, owned);
+        try self.options_keys.append(self.alloc(), owned);
         return @intCast(self.options_keys.items.len - 1);
     }
 
@@ -1062,7 +1047,7 @@ pub const Resolver = struct {
             return null;
         defer dir.close(io());
         const listing = self.alloc().create(DirListing) catch return null;
-        listing.* = .{ .entries = std.StringHashMap(std.Io.File.Kind).init(std.heap.smp_allocator) };
+        listing.* = .{ .entries = std.StringHashMap(std.Io.File.Kind).init(self.alloc()) };
         // `Dir.iterate` uses a 2KB buffer and rewinds first
         // (an lseek): a freshly opened directory needs no
         // rewind, and a 16KB buffer cuts getdents refills on
@@ -1185,7 +1170,7 @@ pub const Resolver = struct {
         object: std.json.ObjectMap,
     ) Error!*SubpathIndex {
         const entries = try self.alloc().alloc(SubpathEntry, object.count());
-        var by_key = std.StringHashMap(usize).init(std.heap.smp_allocator);
+        var by_key = std.StringHashMap(usize).init(self.alloc());
         try by_key.ensureTotalCapacity(@intCast(object.count()));
         var it = object.iterator();
         var i: usize = 0;
@@ -1443,7 +1428,7 @@ pub const Resolver = struct {
         // Caller checked the opening brace.
         scanner.pos += 1;
         var entries: std.ArrayList(SubpathEntry) = .empty;
-        var by_key = std.StringHashMap(usize).init(std.heap.smp_allocator);
+        var by_key = std.StringHashMap(usize).init(self.alloc());
         scanner.skipWs();
         if (scanner.peek() == '}') {
             scanner.pos += 1;

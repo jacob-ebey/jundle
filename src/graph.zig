@@ -27,6 +27,7 @@ const cjs = @import("cjs.zig");
 const regex = @import("regex.zig");
 const resolver_mod = @import("resolver.zig");
 const spin = @import("spin.zig");
+const bump = @import("bump.zig");
 
 const Allocator = std.mem.Allocator;
 const NodeIndex = ast.NodeIndex;
@@ -38,19 +39,13 @@ const profile = @import("profile.zig");
 // Arena + errors
 // ---------------------------------------------------------------------
 
-var arena_state: ?std.heap.ArenaAllocator = null;
 threadlocal var last_error: []const u8 = "";
 
-/// Per-worker arenas for parallel stages. Objects allocated by a
-/// worker (chunk names, analyses, emitted code) outlive the join,
-/// so arenas are retained until the next build resets them.
-threadlocal var worker_arena: ?*std.heap.ArenaAllocator = null;
-var worker_arenas: std.ArrayList(*std.heap.ArenaAllocator) = .empty;
-var worker_arenas_mutex: spin.Mutex = .init;
-
+/// Everything a build allocates lives in the bump arena
+/// (src/bump.zig): thread-safe, no per-module slab churn,
+/// unmapped wholesale at the next build's reset.
 fn alloc() Allocator {
-    if (worker_arena) |arena| return arena.allocator();
-    return arena_state.?.allocator();
+    return bump.allocator();
 }
 
 /// Io handle for the discovery queue's condition futex
@@ -90,15 +85,6 @@ fn parallelFor(
         messages: [][]const u8,
 
         fn run(shared: *@This()) void {
-            const arena = std.heap.smp_allocator.create(std.heap.ArenaAllocator) catch return;
-            arena.* = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
-            {
-                worker_arenas_mutex.lock();
-                defer worker_arenas_mutex.unlock();
-                worker_arenas.append(std.heap.smp_allocator, arena) catch {};
-            }
-            worker_arena = arena;
-            defer worker_arena = null;
             while (!shared.stopped.load(.monotonic)) {
                 const index = shared.next.fetchAdd(1, .monotonic);
                 if (index >= shared.count) return;
@@ -228,7 +214,7 @@ fn parseTree(source: []const u8, options: parser.Options) Allocator.Error!ast.Tr
     const start = profile.begin();
     defer profile.end(.parse, start);
     profile.addBytes(.parse, source.len);
-    return parser.parse(std.heap.smp_allocator, source, options);
+    return parser.parse(alloc(), source, options);
 }
 
 fn analyzeSemantic(tree: *ast.Tree) Allocator.Error!parser.semantic.Semantic {
@@ -755,9 +741,8 @@ var client_entry_imports: std.AutoHashMap(usize, std.ArrayList(usize)) = undefin
 /// Sharded string cache: 32 independently spinlocked maps
 /// (see spin.zig), so discovery workers contend only on
 /// same-shard keys and never hold a lock across file/resolver
-/// work. Map buckets use the thread-safe smp allocator;
-/// keys/values live in retained
-/// per-thread arenas until the next build reset.
+/// work. Buckets, keys, and values all live in the bump
+/// arena until the next build reset.
 fn ShardedCache(comptime V: type) type {
     return struct {
         const Self = @This();
@@ -766,18 +751,17 @@ fn ShardedCache(comptime V: type) type {
             map: std.StringHashMap(V) = undefined,
         };
         shards: [32]Shard = @splat(.{}),
-        initialized: bool = false,
 
         fn shardFor(self: *Self, key: []const u8) *Shard {
             const hash = std.hash.Wyhash.hash(0, key);
             return &self.shards[@intCast(hash & 31)];
         }
         fn reset(self: *Self) void {
+            // Old buckets are in the bump arena, already
+            // unmapped by bump.reset(); just overwrite.
             for (&self.shards) |*shard| {
-                if (self.initialized) shard.map.deinit();
-                shard.map = std.StringHashMap(V).init(std.heap.smp_allocator);
+                shard.map = std.StringHashMap(V).init(alloc());
             }
-            self.initialized = true;
         }
         fn get(self: *Self, key: []const u8) ?V {
             const shard = self.shardFor(key);
@@ -801,15 +785,6 @@ fn ShardedCache(comptime V: type) type {
 var load_cache: ShardedCache([]const u8) = .{};
 var resolve_cache: ShardedCache(Resolved) = .{};
 var module_resolver: resolver_mod.Resolver = undefined;
-/// Fallback arena for resolver allocations on threads that have
-/// not installed a per-thread allocator (see resolver.zig
-/// thread_allocator); discovery/parallel workers allocate from
-/// their retained worker arenas instead.
-var resolver_arena_state: ?std.heap.ArenaAllocator = null;
-
-fn resolverAlloc() Allocator {
-    return resolver_arena_state.?.allocator();
-}
 
 fn keyOf(bundle: ?usize, env: ?[]const u8, file: []const u8) BuildError![]const u8 {
     return keyOfVariant(bundle, env, file, null);
@@ -1262,8 +1237,8 @@ fn importBindingSpan(module: *Module, local: ?[]const u8) ?ast.Span {
 /// Native file load (root-relative path), cached. This is the
 /// fast path, attempted before plugin load hooks; a miss here
 /// falls back to hooks at the call site. Safe to call from
-/// discovery workers: the cache map is mutex-guarded (smp
-/// allocator) and the read itself happens outside the lock, so
+/// discovery workers: the cache map is sharded/spinlocked and
+/// the read itself happens outside the lock, so
 /// reads proceed in parallel; racing readers of one file both
 /// read and the first stored copy wins.
 fn hostLoad(path: []const u8) BuildError!?[]const u8 {
@@ -1506,7 +1481,6 @@ fn resolveSpecifierUncached(
     }
     const start = profile.begin();
     defer profile.end(.resolve, start);
-    resolver_mod.thread_allocator = alloc();
     const result = module_resolver.resolve(.{
         .conditions = resolution.conditions,
         .extensions = resolution.extensions,
@@ -1719,8 +1693,7 @@ var prepared_cache: std.StringHashMap(Prepared) = undefined;
 /// Background discovery queue state (see scanAndEnqueueImports /
 /// discoveryWorker below). prepared_cache, discovery_seen, and
 /// discovery_queue are only touched under discovery_mutex and
-/// use the smp allocator for their buckets; keys/jobs strings
-/// live in retained arenas (main, worker, resolver, config).
+/// allocate buckets/keys/jobs from the bump arena.
 const DiscoveryJob = struct {
     key: []const u8,
     bundle: usize,
@@ -1804,7 +1777,6 @@ var discovery_await_key: ?[]const u8 = null;
 var discovery_queue_len: std.atomic.Value(usize) = .init(0);
 var discovery_stopped_atomic: std.atomic.Value(bool) = .init(false);
 var discovery_threads: std.ArrayList(std.Thread) = .empty;
-var discovery_maps_initialized: bool = false;
 /// Set by the main thread before spawning workers and cleared
 /// after joining them; read by resolveSpecifier/scan on worker
 /// and main threads while workers run (never written then).
@@ -3368,7 +3340,7 @@ fn enqueueDiscovery(job: DiscoveryJob) void {
     // Reserve queue space before marking seen, so a seen key
     // always has a job (or a Prepared) behind it: the DFS waits
     // on seen keys and must never wait on a dropped job.
-    discovery_queue.ensureUnusedCapacity(std.heap.smp_allocator, 1) catch return;
+    discovery_queue.ensureUnusedCapacity(alloc(), 1) catch return;
     discovery_seen.put(job.key, {}) catch return;
     discovery_queue.appendAssumeCapacity(job);
     discovery_queue_len.store(
@@ -3660,15 +3632,6 @@ fn enqueueDiscoverySpecifier(
 }
 
 fn discoveryWorker() void {
-    const arena = std.heap.smp_allocator.create(std.heap.ArenaAllocator) catch return;
-    arena.* = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
-    {
-        worker_arenas_mutex.lock();
-        defer worker_arenas_mutex.unlock();
-        worker_arenas.append(std.heap.smp_allocator, arena) catch {};
-    }
-    worker_arena = arena;
-    defer worker_arena = null;
     while (true) {
         discovery_mutex.lock();
         while (!discovery_stopped and
@@ -3715,7 +3678,7 @@ fn startDiscovery() void {
     if (config.plugin_hooks.resolve or config.plugin_hooks.load or
         config.plugin_hooks.transform) return;
     discovery_threads.ensureUnusedCapacity(
-        std.heap.smp_allocator,
+        alloc(),
         workerCount() - 1,
     ) catch return;
     discovery_stopped = false;
@@ -6033,9 +5996,8 @@ const ChunkNames = struct {
     /// 10k generated components) rescans $2..$N for each module.
     next_suffix: std.StringHashMap(usize),
     /// Guards claim() during parallel emission (namespace
-    /// synthesis claims names); claimed/next_suffix buckets use
-    /// the smp allocator so growth under the lock cannot race
-    /// the owning arena.
+    /// synthesis claims names); claimed/next_suffix buckets are
+    /// in the thread-safe bump arena.
     claim_mutex: spin.Mutex = .init,
 
     fn claim(
@@ -6175,14 +6137,14 @@ fn assignChunkNames(chunk_index: usize) BuildError!void {
     const names = try alloc().create(ChunkNames);
     names.* = .{
         .chunk_index = chunk_index,
-        .claimed = std.StringHashMap(void).init(std.heap.smp_allocator),
+        .claimed = std.StringHashMap(void).init(alloc()),
         .by_binding = std.AutoHashMap(BindingKey, []const u8).init(alloc()),
         .by_name = std.AutoHashMap(usize, std.StringHashMap([]const u8)).init(alloc()),
         .default_names = std.AutoHashMap(usize, []const u8).init(alloc()),
         .import_by_local = std.AutoHashMap(usize, std.StringHashMap(usize)).init(alloc()),
         .in_chunk = std.AutoHashMap(usize, void).init(alloc()),
         .forbidden = std.AutoHashMap(usize, std.StringHashMap(void)).init(alloc()),
-        .next_suffix = std.StringHashMap(usize).init(std.heap.smp_allocator),
+        .next_suffix = std.StringHashMap(usize).init(alloc()),
     };
     for (chunk.modules) |index| {
         try names.in_chunk.put(index, {});
@@ -8107,10 +8069,7 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
     // No discovery worker may outlive a build (error paths stop
     // them too); join before resetting any arena they read.
     stopDiscovery();
-    if (arena_state) |*arena| arena.deinit();
-    arena_state = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
-    if (resolver_arena_state) |*arena| arena.deinit();
-    resolver_arena_state = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    bump.reset();
     last_error = "";
     diag_context = null;
     nodes = .empty;
@@ -8118,14 +8077,10 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
     client_entry_imports = std.AutoHashMap(usize, std.ArrayList(usize)).init(alloc());
     load_cache.reset();
     resolve_cache.reset();
-    if (discovery_maps_initialized) {
-        prepared_cache.deinit();
-        discovery_seen.deinit();
-    }
-    prepared_cache = std.StringHashMap(Prepared).init(std.heap.smp_allocator);
-    discovery_seen = std.StringHashMap(void).init(std.heap.smp_allocator);
-    discovery_maps_initialized = true;
-    discovery_queue.clearRetainingCapacity();
+    prepared_cache = std.StringHashMap(Prepared).init(alloc());
+    discovery_seen = std.StringHashMap(void).init(alloc());
+    discovery_queue = .empty;
+    discovery_threads = .empty;
     discovery_queue_head = 0;
     discovery_stopped = false;
     discovery_idle_workers = 0;
@@ -8141,11 +8096,6 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
     facades = .empty;
     emit_semantics = &.{};
     emit_root_scopes = &.{};
-    for (worker_arenas.items) |arena| {
-        arena.deinit();
-        std.heap.smp_allocator.destroy(arena);
-    }
-    worker_arenas.clearRetainingCapacity();
 
     const core_start = profile.now();
     const parsed = std.json.parseFromSlice(Json, alloc(), config_json, .{}) catch
@@ -8161,7 +8111,7 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
         defer profile.end(.config, start);
         config = try parseConfig(parsed.value);
         module_resolver = resolver_mod.Resolver.init(
-            resolverAlloc(),
+            alloc(),
             config.root,
             config.node_path,
             config.tsconfig_paths,

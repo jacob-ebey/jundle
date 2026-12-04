@@ -333,11 +333,11 @@ fn rootDir(root: []const u8) ?std.Io.Dir {
         if (std.mem.eql(u8, root_dir_root, root)) return dir;
         dir.close(io());
         root_dir_cached = null;
-        std.heap.smp_allocator.free(root_dir_root);
+        std.heap.page_allocator.free(root_dir_root);
         root_dir_root = "";
     }
     const dir = std.Io.Dir.openDirAbsolute(io(), root, .{}) catch return null;
-    root_dir_root = std.heap.smp_allocator.dupe(u8, root) catch "";
+    root_dir_root = std.heap.page_allocator.dupe(u8, root) catch "";
     root_dir_cached = dir;
     return dir;
 }
