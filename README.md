@@ -37,3 +37,24 @@ cross once as JSON, each resolve crosses as two short strings and
 returns one path string. All graph/transform/emit work stays in
 Zig. Bare specifiers work (fixture imports `greeter` from
 node_modules exports).
+
+## Workspace + fixture (2026-12-03)
+
+Reworked to a pnpm workspace (`packages/jundle`,
+`packages/react-server-dom-jundle`, `fixture`) with the fixture
+moved from jundle-js. `packages/jundle` exposes the same public
+`build(config)` API shape and plugin entry points
+(`jundle/plugins/cjs-to-esm`, `jundle/plugins/react`).
+
+The fixture compiles through the Zig core to
+`fixture/dist/node/server.js` but does not run yet. Known gaps,
+in the order they bite:
+
+1. No TypeScript type erasure (yuku codegen prints types; jundle
+   erases in a walk) — output contains `type` declarations.
+2. `react-server-dom-webpack` not yet a dependency of the RSD
+   package; `jundle:ssr-manifest` / `jundle:server-functions-manifest`
+   virtual modules not implemented.
+3. No bundle/environment/context graph semantics yet (single
+   graph per entry), no CJS conversion, no JSX transform, no
+   tree-shaking/chunking/renaming, no RSC transforms.

@@ -29,7 +29,7 @@ fn hostResolve(spec: []const u8, importer: []const u8) ?[]u8 {
 }
 
 export fn alloc(len: usize) ?[*]u8 {
-    return (gpa.alloc(u8, len) catch return null).ptr;
+    return (gpa.alloc(u8, @max(len, 1)) catch return null).ptr;
 }
 
 fn hostLoad(path: []const u8) ?[]u8 {

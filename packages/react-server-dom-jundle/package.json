@@ -1,0 +1,49 @@
+{
+  "name": "react-server-dom-jundle",
+  "version": "0.0.0",
+  "description": "",
+  "keywords": [],
+  "license": "MIT",
+  "author": "Jacob Ebey",
+  "type": "module",
+  "exports": {
+    "./client": {
+      "browser": "./src/client.browser.ts",
+      "edge": "./src/client.edge.ts",
+      "node": "./src/client.node.ts",
+      "default": "./src/client.browser.ts"
+    },
+    "./client.browser": {
+      "default": "./src/client.browser.ts"
+    },
+    "./client.edge": {
+      "default": "./src/client.edge.ts"
+    },
+    "./client.node": {
+      "default": "./src/client.node.ts"
+    },
+    "./server": {
+      "browser": "./src/server.browser.ts",
+      "edge": "./src/server.edge.ts",
+      "node": "./src/server.node.ts",
+      "default": "./src/server.browser.ts"
+    },
+    "./server.browser": {
+      "default": "./src/server.browser.ts"
+    },
+    "./server.edge": {
+      "default": "./src/server.edge.ts"
+    },
+    "./server.node": {
+      "default": "./src/server.node.ts"
+    },
+    "./package.json": "./package.json"
+  },
+  "scripts": {
+    "build": "tsc"
+  },
+  "peerDependencies": {
+    "react": "catalog:",
+    "react-dom": "catalog:"
+  }
+}

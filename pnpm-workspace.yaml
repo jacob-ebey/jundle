@@ -1,0 +1,13 @@
+packages:
+  - fixture
+  - packages/*
+catalog:
+  oxc-resolver: "11.24.2"
+  react: ^19.3.1
+  react-dom: ^19.3.1
+  react-server-dom-jundle: workspace:*
+  rsc-html-stream: 0.0.8
+  client-only: "0.0.1"
+  server-only: "0.0.1"
+  hono: ^4.13.23
+  "@hono/node-server": ^2.1.11

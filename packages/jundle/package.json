@@ -1,0 +1,14 @@
+{
+  "name": "jundle",
+  "version": "0.0.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.js",
+    "./plugins/cjs-to-esm": "./plugins/cjs-to-esm.js",
+    "./plugins/react": "./plugins/react.js",
+    "./package.json": "./package.json"
+  },
+  "dependencies": {
+    "oxc-resolver": "catalog:"
+  }
+}
