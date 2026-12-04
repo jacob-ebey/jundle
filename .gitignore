@@ -1,3 +1,5 @@
-packages/jundle/zig-out/
+node_modules/
 .zig-cache/
+packages/jundle/zig-out/
 fixture/dist/
+dist/
