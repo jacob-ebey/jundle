@@ -384,3 +384,111 @@ test("React style preinit runs on server-entry and client transforms", async (t)
   const serverEntryKey = Object.keys(byServerEntry).find((key) => key.includes("src/page.js"));
   assert.equal(byServerEntry[serverEntryKey].length, 2);
 });
+
+test("CSS directly imported beside a server entry belongs to that server entry", async (t) => {
+  // Arrange: server.js directly imports a client entry, plain
+  // CSS, a CSS module, and the server entry — like the fixture's
+  // server.tsx. The CSS is a dependency of the server entry.
+  // CSS reached only through another direct import (other.js)
+  // is not: only server.js's direct imports count.
+  const root = makeProject(t, {
+    "src/server.js":
+      'import "./browser.js";\n' +
+      'import "./styles.css";\n' +
+      'import { box } from "./theme.module.css";\n' +
+      'import { other } from "./other.js";\n' +
+      'import { Page } from "./page.js";\n' +
+      "export { Page };\n" +
+      "export const theme = box;\n" +
+      "export const otherValue = other;\n",
+    "src/browser.js": '"use client-entry";\nexport const browser = true;\n',
+    "src/styles.css": "html { color: darkblue; }\n",
+    "src/theme.module.css": ".box { color: purple; }\n",
+    "src/other.js": 'import "./other.css";\nexport const other = "other";\n',
+    "src/other.css": ".other { color: gray; }\n",
+    "src/page.js":
+      '"use server-entry";\n' +
+      'import "./page.css";\n' +
+      'import { Counter } from "./counter.js";\n' +
+      "export function Page() { return Counter; }\n",
+    "src/page.css": ".page { color: black; }\n",
+    "src/counter.js":
+      '"use client";\n' +
+      'import { box } from "./counter.module.css";\n' +
+      "export function Counter() { return box; }\n",
+    "src/counter.module.css": ".box { color: red; }\n",
+    "node_modules/react/package.json":
+      '{"name":"react","type":"module","exports":{".":"./index.js","./jsx-runtime":"./jsx-runtime.js"}}',
+    "node_modules/react/index.js":
+      "export const createElement = (type, props, ...children) => ({ type, props, children });\n",
+    "node_modules/react/jsx-runtime.js":
+      "export function jsx(type, props) { return { type, props }; }\n" +
+      "export const jsxs = jsx;\n" +
+      'export const Fragment = "fragment";\n',
+    "node_modules/react-dom/package.json":
+      '{"name":"react-dom","type":"module","exports":{".":"./index.js"}}',
+    "node_modules/react-dom/index.js":
+      "export function preinit(href, options) {\n" +
+      "  if (options?.as === 'style') (globalThis.__jundleStyles ??= []).push([href, options.precedence, options.nonce]);\n" +
+      "}\n" +
+      "export function preload() {}\n" +
+      "export function preinitModule() {}\n" +
+      "export function preloadModule() {}\n",
+    "node_modules/react-server-dom-jundle/package.json":
+      '{"name":"react-server-dom-jundle","type":"module","exports":{".":"./index.js","./server":"./server.js","./client":"./client.js"}}',
+    "node_modules/react-server-dom-jundle/index.js": "export {};\n",
+    "node_modules/react-server-dom-jundle/server.js":
+      "export function registerClientReference(ref, id, name) { ref.$$id = id + '#' + name; return ref; }\n" +
+      "export function createClientModuleProxy(id) { return { $$proxy: id }; }\n" +
+      "export function registerServerReference(fn, id, name) { fn.$$id = id + '#' + name; return fn; }\n" +
+      'export function getNonceRef() { return { nonce: "test-nonce" }; }\n',
+    "node_modules/react-server-dom-jundle/client.js":
+      "export function createServerReference(id) { const f = async () => id; f.$$id = id; return f; }\n" +
+      'export function useNonce() { return "test-nonce"; }\n' +
+      "export function setCallServer() {}\n",
+  });
+  globalThis.__jundleStyles = [];
+  t.after(() => delete globalThis.__jundleStyles);
+
+  // Act
+  const result = await build({
+    root,
+    clientBundle: "browser",
+    serverBundle: "node",
+    bundles: {
+      browser: { graph: { resolution: { context: "react-client" } } },
+      node: {
+        entries: ["./src/server.js"],
+        graph: {
+          resolution: { conditions: ["react-server", "..."], context: "react-server" },
+          environments: { "react-client": { context: "react-client" } },
+        },
+      },
+    },
+    plugins: [cjsToEsm(), react()],
+  });
+  const server = await importEntry(root, result, "node");
+  server.Page();
+  const serverCalls = [...globalThis.__jundleStyles];
+
+  // Assert: manifest and style preinit for the server entry
+  // include server.js's direct CSS imports (plain and module),
+  // plus the page's own graph CSS, but not other.css.
+  const browser = bundleManifest(result, "browser");
+  const byServerEntry = bundleManifest(result, "node").cssAssetsByServerEntry;
+  const serverEntryKey = Object.keys(byServerEntry).find((key) => key.includes("src/page.js"));
+  const serverEntryAssetIds = byServerEntry[serverEntryKey].join("\n");
+  assert.equal(byServerEntry[serverEntryKey].length, 4);
+  assert.ok(serverEntryAssetIds.includes("src/styles.css"));
+  assert.ok(serverEntryAssetIds.includes("src/theme.module.css"));
+  assert.ok(serverEntryAssetIds.includes("src/page.css"));
+  assert.ok(serverEntryAssetIds.includes("src/counter.module.css"));
+  assert.ok(!serverEntryAssetIds.includes("src/other.css"));
+  const expectedHrefs = browser.cssAssets
+    .filter((asset) => !asset.id.includes("src/other.css"))
+    .map((asset) => `/${asset.file}`)
+    .sort();
+  assert.deepEqual(serverCalls.map(([href]) => href).sort(), expectedHrefs);
+  assert.ok(serverCalls.every(([, precedence]) => precedence === "default"));
+  assert.match(server.theme, /^box_[0-9a-f]+$/);
+});

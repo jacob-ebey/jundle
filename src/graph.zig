@@ -8784,9 +8784,56 @@ fn generateManifestModules() BuildError!void {
 /// client-entry associations, and cross-context references.
 /// @import deps are inlined into their importer's asset, so
 /// they are not listed separately.
+///
+/// Server-entry roots also take the CSS directly imported by
+/// a module that imports the server entry, mirroring
+/// clientEntryChunks: when A imports both a "use server-entry"
+/// B and CSS C (like the fixture's server.tsx importing
+/// browser.tsx, styles.css, and page.tsx), C is a dependency
+/// of B. Only A's direct CSS imports count — A's graph is
+/// not walked, so CSS reached through another of A's imports
+/// is not attributed to B.
 fn collectCssAssets(root: usize) BuildError![]const usize {
     var result: std.ArrayList(usize) = .empty;
     var seen = std.AutoHashMap(usize, void).init(alloc());
+    const effective_root = followReference(root);
+    if (modulePtr(effective_root)) |root_module| {
+        if (root_module.server_entry) {
+            // Direct importers of the server entry.
+            var importers: std.ArrayList(usize) = .empty;
+            for ([_]usize{ root, effective_root }) |entry_node| {
+                for (nodes.items[entry_node].dependents_static.items) |importer| {
+                    try addUniqueUsize(&importers, importer);
+                }
+                for (nodes.items[entry_node].dependents_dynamic.items) |importer| {
+                    try addUniqueUsize(&importers, importer);
+                }
+            }
+            for (importers.items) |importer| {
+                const importer_module = modulePtr(importer) orelse continue;
+                if (importer_module.dropped) continue;
+                // Erased/routed CSS associations: side-effect
+                // imports and the asset side of CSS-module
+                // bindings imports, in import order.
+                if (css_imports.get(importer)) |imports| {
+                    for (imports.items) |import| {
+                        try visitCssAssets(import.target, &seen, &result);
+                    }
+                }
+                // Direct CSS refs with no recorded association
+                // (no client bundle configured, or the importer
+                // is in the client bundle): the ref target is
+                // the asset copy itself. Non-client copies of a
+                // bindings import append nothing in
+                // visitCssAssets, so this never double-lists.
+                for (importer_module.imports) |ref| {
+                    const target_module = modulePtr(ref.target) orelse continue;
+                    if (target_module.css == null) continue;
+                    try visitCssAssets(ref.target, &seen, &result);
+                }
+            }
+        }
+    }
     try visitCssAssets(root, &seen, &result);
     return result.items;
 }
