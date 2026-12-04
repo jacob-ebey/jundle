@@ -29,7 +29,17 @@
 //!   pattern whose files are all missing, and a baseUrl miss,
 //!   fall through to alias/node_modules.
 //!
-//! Resolution is sequential (graph DFS), so caches need no locks.
+//! `resolve` is safe to call concurrently from multiple
+//! threads: each cache has its own mutex, held only for map
+//! get/put (never across filesystem work or recursive
+//! resolution), so duplicate concurrent computation is
+//! possible and the first insert wins where identity matters
+//! (package.json and directory-listing pointers, walk
+//! candidate lists). Cache-map buckets use the thread-safe
+//! smp_allocator; keys/values come from `alloc()`, which
+//! prefers the per-thread `thread_allocator` hook (worker
+//! arenas retained until build reset) over the resolver's
+//! allocator. The failure diagnostic is threadlocal.
 //! Caches (stat, package.json, package scope, module type,
 //! realpath, directory listings, node_modules walk candidates,
 //! proven-absent directories, interned importer directories,
@@ -92,6 +102,22 @@ pub const Result = struct {
 
 pub const Error = error{ ResolveFailed, OutOfMemory };
 
+const file_scope = @This();
+
+/// Per-thread allocator hook: when set (worker arenas
+/// retained until build reset), resolver allocations on
+/// this thread use it instead of `Resolver.allocator`, so
+/// concurrent resolution never races a shared arena.
+/// `Resolver.thread_allocator` is accepted as an alias.
+pub threadlocal var thread_allocator: ?Allocator = null;
+
+/// Detail for the most recent ResolveFailed on this thread.
+pub threadlocal var diagnostic_tls: []const u8 = "";
+
+pub fn diagnosticText() []const u8 {
+    return diagnostic_tls;
+}
+
 /// One `exports`/`imports` pattern key (`*` or trailing `/`),
 /// pre-filtered from the full object so a subpath lookup that
 /// misses the exact key does not scan every key. Some packages
@@ -141,6 +167,10 @@ const SubpathIndex = struct {
     /// The whole object as a Json value, reconstructed on
     /// demand for condition-object `exports`.
     as_object: ?Json = null,
+    /// Guards the lazy `patterns`/`as_object` and each
+    /// entry's lazy `parsed`; `entries`/`by_key` are
+    /// immutable once the index is published via a cache.
+    mutex: std.Io.Mutex = .init,
 };
 
 const ExportsField = union(enum) {
@@ -180,6 +210,11 @@ const PackageJson = struct {
     /// while indexing: scanning every key per resolution is
     /// quadratic for packages with thousands of entries.
     exports_kind: enum { unknown, subpaths, conditions, mixed } = .unknown,
+    /// Guards `exports_value`, the lazy parse of a raw
+    /// non-object `exports`; every other field is immutable
+    /// once the package.json is published through a cache.
+    exports_mutex: std.Io.Mutex = .init,
+    exports_value: ?Json = null,
 
     fn stringField(self: *PackageJson, field: []const u8) ?[]const u8 {
         for (self.string_fields) |entry| {
@@ -247,6 +282,9 @@ const PackageCandidate = struct {
     kind: StatKind,
     pkg: ?*PackageJson = null,
     pkg_known: bool = false,
+    /// Guards `pkg`/`pkg_known`; candidates are shared by
+    /// every thread resolving through the walk cache.
+    mutex: std.Io.Mutex = .init,
 };
 
 const WalkKey = struct {
@@ -270,12 +308,19 @@ const WalkKeyContext = struct {
 };
 
 pub const Resolver = struct {
+    /// Alias for the module-level `thread_allocator` hook;
+    /// `alloc()` checks both.
+    pub threadlocal var thread_allocator: ?Allocator = null;
+    pub threadlocal var diagnostic_tls: []const u8 = "";
+
+    pub fn diagnosticText() []const u8 {
+        return Resolver.diagnostic_tls;
+    }
+
     allocator: Allocator,
     root: []const u8,
     node_path: []const []const u8,
     tsconfig_paths: ?TsConfigPaths,
-    /// Detail for the most recent ResolveFailed.
-    diagnostic: []const u8 = "",
     pkg_cache: std.StringHashMap(?*PackageJson),
     pkg_error_cache: std.StringHashMap([]const u8),
     stat_cache: std.StringHashMap(StatKind),
@@ -315,6 +360,20 @@ pub const Resolver = struct {
     type_cache: std.StringHashMap(ModuleType),
     /// Directory listings by canonical directory path.
     listing_cache: std.StringHashMap(?*DirListing),
+    // Per-cache mutexes, held only for map get/put, never
+    // across filesystem work or recursive resolution.
+    /// Guards `pkg_cache` and `pkg_error_cache` together.
+    pkg_mutex: std.Io.Mutex = .init,
+    stat_mutex: std.Io.Mutex = .init,
+    realpath_mutex: std.Io.Mutex = .init,
+    missing_dir_mutex: std.Io.Mutex = .init,
+    result_mutex: std.Io.Mutex = .init,
+    options_mutex: std.Io.Mutex = .init,
+    walk_mutex: std.Io.Mutex = .init,
+    dir_intern_mutex: std.Io.Mutex = .init,
+    scope_mutex: std.Io.Mutex = .init,
+    type_mutex: std.Io.Mutex = .init,
+    listing_mutex: std.Io.Mutex = .init,
 
     pub fn init(
         allocator: Allocator,
@@ -327,41 +386,96 @@ pub const Resolver = struct {
             .root = root,
             .node_path = node_path,
             .tsconfig_paths = tsconfig_paths,
-            .pkg_cache = std.StringHashMap(?*PackageJson).init(allocator),
-            .pkg_error_cache = std.StringHashMap([]const u8).init(allocator),
-            .stat_cache = std.StringHashMap(StatKind).init(allocator),
-            .realpath_cache = std.StringHashMap([]const u8).init(allocator),
-            .missing_dir_cache = std.StringHashMap(void).init(allocator),
+            .pkg_cache = std.StringHashMap(?*PackageJson).init(std.heap.smp_allocator),
+            .pkg_error_cache = std.StringHashMap([]const u8).init(std.heap.smp_allocator),
+            .stat_cache = std.StringHashMap(StatKind).init(std.heap.smp_allocator),
+            .realpath_cache = std.StringHashMap([]const u8).init(std.heap.smp_allocator),
+            .missing_dir_cache = std.StringHashMap(void).init(std.heap.smp_allocator),
             .result_cache = std.HashMap(
                 ResultKey,
                 Result,
                 ResultKeyContext,
                 std.hash_map.default_max_load_percentage,
-            ).init(allocator),
+            ).init(std.heap.smp_allocator),
             .options_keys = .empty,
             .walk_cache = std.HashMap(
                 WalkKey,
                 []PackageCandidate,
                 WalkKeyContext,
                 std.hash_map.default_max_load_percentage,
-            ).init(allocator),
-            .dir_intern = std.StringHashMap([]const u8).init(allocator),
-            .scope_cache = std.StringHashMap(?*PackageJson).init(allocator),
-            .type_cache = std.StringHashMap(ModuleType).init(allocator),
-            .listing_cache = std.StringHashMap(?*DirListing).init(allocator),
+            ).init(std.heap.smp_allocator),
+            .dir_intern = std.StringHashMap([]const u8).init(std.heap.smp_allocator),
+            .scope_cache = std.StringHashMap(?*PackageJson).init(std.heap.smp_allocator),
+            .type_cache = std.StringHashMap(ModuleType).init(std.heap.smp_allocator),
+            .listing_cache = std.StringHashMap(?*DirListing).init(std.heap.smp_allocator),
         };
     }
 
     fn alloc(self: *Resolver) Allocator {
-        return self.allocator;
+        return Resolver.thread_allocator orelse
+            file_scope.thread_allocator orelse
+            self.allocator;
     }
 
     fn io() std.Io {
         return std.Io.Threaded.global_single_threaded.io();
     }
 
+    fn lock(mutex: *std.Io.Mutex) void {
+        mutex.lockUncancelable(io());
+    }
+
+    fn unlock(mutex: *std.Io.Mutex) void {
+        mutex.unlock(io());
+    }
+
+    /// Map get under the cache's mutex. The lock is released
+    /// before any computation the caller does on a miss.
+    fn cacheGet(
+        mutex: *std.Io.Mutex,
+        map: anytype,
+        key: anytype,
+    ) @TypeOf(map.get(key)) {
+        lock(mutex);
+        defer unlock(mutex);
+        return map.get(key);
+    }
+
+    fn cacheContains(
+        mutex: *std.Io.Mutex,
+        map: anytype,
+        key: anytype,
+    ) bool {
+        lock(mutex);
+        defer unlock(mutex);
+        return map.contains(key);
+    }
+
+    /// Map insert under the cache's mutex, first insert
+    /// wins: returns the stored value, which is an existing
+    /// one when a concurrent computation won the race (so
+    /// pointer identity stays stable), or `value` uncached
+    /// when the insert runs out of memory.
+    fn cachePutFirst(
+        mutex: *std.Io.Mutex,
+        map: anytype,
+        key: anytype,
+        value: anytype,
+    ) @TypeOf(value) {
+        lock(mutex);
+        defer unlock(mutex);
+        const entry = map.getOrPut(key) catch return value;
+        if (!entry.found_existing) entry.value_ptr.* = value;
+        return entry.value_ptr.*;
+    }
+
+    fn setDiagnostic(message: []const u8) void {
+        Resolver.diagnostic_tls = message;
+        file_scope.diagnostic_tls = message;
+    }
+
     fn fail(self: *Resolver, comptime fmt: []const u8, args: anytype) Error {
-        self.diagnostic = std.fmt.allocPrint(self.alloc(), fmt, args) catch "out of memory";
+        setDiagnostic(std.fmt.allocPrint(self.alloc(), fmt, args) catch "out of memory");
         return error.ResolveFailed;
     }
 
@@ -383,8 +497,12 @@ pub const Resolver = struct {
     /// stored copy owns its strings, so caller mutation of the
     /// original slices is detected as a different options value.
     fn optionsId(self: *Resolver, options: Options) Error!u32 {
-        for (self.options_keys.items, 0..) |stored, i| {
-            if (optionsEql(stored, options)) return @intCast(i);
+        {
+            lock(&self.options_mutex);
+            defer unlock(&self.options_mutex);
+            for (self.options_keys.items, 0..) |stored, i| {
+                if (optionsEql(stored, options)) return @intCast(i);
+            }
         }
         const owned: OptionsKey = .{
             .conditions = try self.dupeStrings(options.conditions),
@@ -404,7 +522,14 @@ pub const Resolver = struct {
                 break :blk alias;
             },
         };
-        try self.options_keys.append(self.alloc(), owned);
+        lock(&self.options_mutex);
+        defer unlock(&self.options_mutex);
+        for (self.options_keys.items, 0..) |stored, i| {
+            if (optionsEql(stored, options)) return @intCast(i);
+        }
+        // smp_allocator: buffer growth must not use whichever
+        // thread's arena happens to append.
+        try self.options_keys.append(std.heap.smp_allocator, owned);
         return @intCast(self.options_keys.items.len - 1);
     }
 
@@ -696,10 +821,9 @@ pub const Resolver = struct {
     /// different case), so it falls back to stat, as do symlink
     /// and unknown-kind entries.
     fn statKind(self: *Resolver, path: []const u8) Error!StatKind {
-        if (self.stat_cache.get(path)) |cached| return cached;
+        if (cacheGet(&self.stat_mutex, &self.stat_cache, path)) |cached| return cached;
         if (try self.listingKind(path)) |proven| {
-            self.stat_cache.put(path, proven) catch {};
-            return proven;
+            return cachePutFirst(&self.stat_mutex, &self.stat_cache, path, proven);
         }
         // A path under a proven non-directory is missing
         // without a stat: the node_modules walk probes several
@@ -708,21 +832,18 @@ pub const Resolver = struct {
         // stat of that directory answers all of them.
         if (std.fs.path.dirname(path)) |parent| {
             if (try self.statKind(parent) != .directory) {
-                self.stat_cache.put(path, .missing) catch {};
-                return .missing;
+                return cachePutFirst(&self.stat_mutex, &self.stat_cache, path, @as(StatKind, .missing));
             }
         }
         const stat = std.Io.Dir.cwd().statFile(io(), path, .{}) catch {
-            self.stat_cache.put(path, .missing) catch {};
-            return .missing;
+            return cachePutFirst(&self.stat_mutex, &self.stat_cache, path, @as(StatKind, .missing));
         };
         const kind: StatKind = switch (stat.kind) {
             .file => .file,
             .directory => .directory,
             else => .other,
         };
-        self.stat_cache.put(path, kind) catch {};
-        return kind;
+        return cachePutFirst(&self.stat_mutex, &self.stat_cache, path, kind);
     }
 
     /// Kind proven by the parent directory's listing, or null
@@ -743,13 +864,13 @@ pub const Resolver = struct {
         // it would save when the directory is not otherwise
         // listed (bare-specifier-only importers). Confirmed
         // files build the listing in `canonicalViaDir`.
-        const cached_listing = self.listing_cache.get(real_dir) orelse return null;
+        const cached_listing = cacheGet(&self.listing_mutex, &self.listing_cache, real_dir) orelse return null;
         const listing = cached_listing orelse return null;
         const kind = listing.entries.get(base) orelse return null;
         switch (kind) {
             .file => {
                 const composed = try self.joinDirBase(real_dir, base);
-                self.realpath_cache.put(path, composed) catch {};
+                _ = cachePutFirst(&self.realpath_mutex, &self.realpath_cache, path, composed);
                 return .file;
             },
             .directory => return .directory,
@@ -785,15 +906,13 @@ pub const Resolver = struct {
     /// unknown entry kinds, and names the listing cannot match
     /// (e.g. Unicode case folding) fall back to a full realpath.
     fn canonical(self: *Resolver, path: []const u8) Error![]const u8 {
-        if (self.realpath_cache.get(path)) |cached| return cached;
+        if (cacheGet(&self.realpath_mutex, &self.realpath_cache, path)) |cached| return cached;
         if (try self.canonicalViaDir(path)) |real| {
-            self.realpath_cache.put(path, real) catch {};
-            return real;
+            return cachePutFirst(&self.realpath_mutex, &self.realpath_cache, path, real);
         }
         const real = std.Io.Dir.realPathFileAbsoluteAlloc(io(), path, self.alloc()) catch
             return path;
-        self.realpath_cache.put(path, real) catch {};
-        return real;
+        return cachePutFirst(&self.realpath_mutex, &self.realpath_cache, path, @as([]const u8, real));
     }
 
     fn canonicalViaDir(self: *Resolver, path: []const u8) Error!?[]const u8 {
@@ -849,8 +968,8 @@ pub const Resolver = struct {
         dir: []const u8,
         allow_realpath: bool,
     ) Error!?[]const u8 {
-        if (self.realpath_cache.get(dir)) |cached| return cached;
-        if (self.missing_dir_cache.contains(dir)) return null;
+        if (cacheGet(&self.realpath_mutex, &self.realpath_cache, dir)) |cached| return cached;
+        if (cacheContains(&self.missing_dir_mutex, &self.missing_dir_cache, dir)) return null;
         const parent = std.fs.path.dirname(dir) orelse
             return if (allow_realpath) self.canonicalDir(dir) else null;
         const base = std.fs.path.basename(dir);
@@ -859,14 +978,14 @@ pub const Resolver = struct {
         {
             return if (allow_realpath) self.canonicalDir(dir) else null;
         }
-        const parent_canonical = if (self.realpath_cache.get(parent)) |cached|
+        const parent_canonical = if (cacheGet(&self.realpath_mutex, &self.realpath_cache, parent)) |cached|
             cached
         else if (self.isUnderRoot(dir))
             (try self.canonicalDirFast(parent, allow_realpath)) orelse {
                 // Negative-cache only on proof (the parent is
                 // proven absent), not on a speculative null.
-                if (self.missing_dir_cache.contains(parent)) {
-                    self.missing_dir_cache.put(dir, {}) catch {};
+                if (cacheContains(&self.missing_dir_mutex, &self.missing_dir_cache, parent)) {
+                    cachePutFirst(&self.missing_dir_mutex, &self.missing_dir_cache, dir, {});
                 }
                 return null;
             }
@@ -876,26 +995,25 @@ pub const Resolver = struct {
             self.dirListing(parent_canonical) orelse
                 return self.canonicalDir(dir)
         else blk: {
-            const cached = self.listing_cache.get(parent_canonical) orelse
+            const cached = cacheGet(&self.listing_mutex, &self.listing_cache, parent_canonical) orelse
                 return null;
             break :blk cached orelse return null;
         };
         const kind = listing.entries.get(base) orelse {
-            self.missing_dir_cache.put(dir, {}) catch {};
+            cachePutFirst(&self.missing_dir_mutex, &self.missing_dir_cache, dir, {});
             return null;
         };
         switch (kind) {
             .directory => {
                 const composed = try self.joinDirBase(parent_canonical, base);
-                self.realpath_cache.put(dir, composed) catch {};
-                return composed;
+                return cachePutFirst(&self.realpath_mutex, &self.realpath_cache, dir, composed);
             },
             .sym_link, .unknown => return if (allow_realpath)
                 self.canonicalDir(dir)
             else
                 null,
             else => {
-                self.missing_dir_cache.put(dir, {}) catch {};
+                cachePutFirst(&self.missing_dir_mutex, &self.missing_dir_cache, dir, {});
                 return null;
             },
         }
@@ -916,21 +1034,22 @@ pub const Resolver = struct {
     }
 
     fn canonicalDir(self: *Resolver, dir: []const u8) Error!?[]const u8 {
-        if (self.realpath_cache.get(dir)) |cached| return cached;
-        if (self.missing_dir_cache.contains(dir)) return null;
+        if (cacheGet(&self.realpath_mutex, &self.realpath_cache, dir)) |cached| return cached;
+        if (cacheContains(&self.missing_dir_mutex, &self.missing_dir_cache, dir)) return null;
         const real = std.Io.Dir.realPathFileAbsoluteAlloc(io(), dir, self.alloc()) catch {
-            self.missing_dir_cache.put(dir, {}) catch {};
+            cachePutFirst(&self.missing_dir_mutex, &self.missing_dir_cache, dir, {});
             return null;
         };
-        self.realpath_cache.put(dir, real) catch {};
-        return real;
+        return cachePutFirst(&self.realpath_mutex, &self.realpath_cache, dir, @as([]const u8, real));
     }
 
     fn dirListing(self: *Resolver, real_dir: []const u8) ?*DirListing {
-        if (self.listing_cache.get(real_dir)) |cached| return cached;
+        if (cacheGet(&self.listing_mutex, &self.listing_cache, real_dir)) |cached| return cached;
+        // Fully built before publication; entries are never
+        // mutated afterwards, so reads need no lock. First
+        // insert wins so listing identity is stable.
         const listing = self.readDirListing(real_dir);
-        self.listing_cache.put(real_dir, listing) catch {};
-        return listing;
+        return cachePutFirst(&self.listing_mutex, &self.listing_cache, real_dir, listing);
     }
 
     fn readDirListing(self: *Resolver, real_dir: []const u8) ?*DirListing {
@@ -939,7 +1058,7 @@ pub const Resolver = struct {
             return null;
         defer dir.close(io());
         const listing = self.alloc().create(DirListing) catch return null;
-        listing.* = .{ .entries = std.StringHashMap(std.Io.File.Kind).init(self.alloc()) };
+        listing.* = .{ .entries = std.StringHashMap(std.Io.File.Kind).init(std.heap.smp_allocator) };
         var it = dir.iterate();
         while (true) {
             const entry = (it.next(io()) catch return null) orelse break;
@@ -956,10 +1075,14 @@ pub const Resolver = struct {
     /// Parsed package.json for `dir`, null when absent. Invalid JSON
     /// is a detailed ResolveFailed (matching oxc-resolver).
     fn packageJson(self: *Resolver, dir: []const u8) Error!?*PackageJson {
-        if (self.pkg_cache.get(dir)) |cached| return cached;
-        if (self.pkg_error_cache.get(dir)) |message| {
-            self.diagnostic = message;
-            return error.ResolveFailed;
+        {
+            lock(&self.pkg_mutex);
+            defer unlock(&self.pkg_mutex);
+            if (self.pkg_cache.get(dir)) |cached| return cached;
+            if (self.pkg_error_cache.get(dir)) |message| {
+                setDiagnostic(message);
+                return error.ResolveFailed;
+            }
         }
         const path = try self.join(&.{ dir, "package.json" });
         const text = std.Io.Dir.cwd().readFileAlloc(
@@ -969,10 +1092,7 @@ pub const Resolver = struct {
             .limited(16 * 1024 * 1024),
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => {
-                self.pkg_cache.put(dir, null) catch {};
-                return null;
-            },
+            else => return cachePutFirst(&self.pkg_mutex, &self.pkg_cache, dir, @as(?*PackageJson, null)),
         };
         // Fast path: validating scanner extracting only the
         // consulted fields. Anything it does not handle exactly
@@ -980,8 +1100,7 @@ pub const Resolver = struct {
         // the full std.json parse below, which reproduces the
         // original result and error diagnostics.
         if (self.scanPackageJson(dir, text)) |pkg| {
-            self.pkg_cache.put(dir, pkg) catch {};
-            return pkg;
+            return cachePutFirst(&self.pkg_mutex, &self.pkg_cache, dir, @as(?*PackageJson, pkg));
         } else |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Bail => {},
@@ -993,13 +1112,11 @@ pub const Resolver = struct {
                 "invalid package.json at {s}{s}",
                 .{ try self.relative(path), location },
             );
-            self.pkg_error_cache.put(dir, message) catch {};
-            self.diagnostic = message;
+            setDiagnostic(cachePutFirst(&self.pkg_mutex, &self.pkg_error_cache, dir, @as([]const u8, message)));
             return error.ResolveFailed;
         };
         const pkg = try self.packageJsonFromValue(dir, parsed.value);
-        self.pkg_cache.put(dir, pkg) catch {};
-        return pkg;
+        return cachePutFirst(&self.pkg_mutex, &self.pkg_cache, dir, @as(?*PackageJson, pkg));
     }
 
     /// Extract the consulted fields from a fully parsed
@@ -1058,7 +1175,7 @@ pub const Resolver = struct {
         object: std.json.ObjectMap,
     ) Error!*SubpathIndex {
         const entries = try self.alloc().alloc(SubpathEntry, object.count());
-        var by_key = std.StringHashMap(usize).init(self.alloc());
+        var by_key = std.StringHashMap(usize).init(std.heap.smp_allocator);
         try by_key.ensureTotalCapacity(@intCast(object.count()));
         var it = object.iterator();
         var i: usize = 0;
@@ -1101,14 +1218,21 @@ pub const Resolver = struct {
         index: *SubpathIndex,
         entry_index: usize,
     ) Error!Json {
-        const entry = &index.entries[entry_index];
-        if (entry.parsed) |parsed| return parsed;
-        const raw = entry.raw orelse return .null;
+        {
+            lock(&index.mutex);
+            defer unlock(&index.mutex);
+            if (index.entries[entry_index].parsed) |parsed| return parsed;
+        }
+        const raw = index.entries[entry_index].raw orelse return .null;
         const parsed = std.json.parseFromSlice(Json, self.alloc(), raw, .{}) catch |err|
             switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return self.fail("invalid package.json entry", .{}),
             };
+        lock(&index.mutex);
+        defer unlock(&index.mutex);
+        const entry = &index.entries[entry_index];
+        if (entry.parsed) |existing| return existing;
         entry.parsed = parsed.value;
         return parsed.value;
     }
@@ -1116,7 +1240,14 @@ pub const Resolver = struct {
     /// Whole subpath object as a Json value (condition-object
     /// `exports`), reconstructed once from the index.
     fn indexAsObject(self: *Resolver, index: *SubpathIndex) Error!Json {
-        if (index.as_object) |object| return object;
+        {
+            lock(&index.mutex);
+            defer unlock(&index.mutex);
+            if (index.as_object) |object| return object;
+        }
+        // Built outside the index mutex: entryValue takes it
+        // per entry. Duplicate concurrent builds are fine;
+        // the first published object wins.
         var object = std.json.ObjectMap.empty;
         try object.ensureTotalCapacity(
             self.alloc(),
@@ -1129,8 +1260,64 @@ pub const Resolver = struct {
             );
         }
         const value: Json = .{ .object = object };
+        lock(&index.mutex);
+        defer unlock(&index.mutex);
+        if (index.as_object) |existing| return existing;
         index.as_object = value;
         return value;
+    }
+
+    /// The index's pattern keys, memoized under its mutex.
+    fn indexPatterns(
+        self: *Resolver,
+        index: *SubpathIndex,
+    ) Error![]const SubpathPattern {
+        {
+            lock(&index.mutex);
+            defer unlock(&index.mutex);
+            if (index.patterns) |cached| return cached;
+        }
+        var list: std.ArrayList(SubpathPattern) = .empty;
+        for (index.entries, 0..) |entry, i| {
+            if (std.mem.indexOfScalar(u8, entry.key, '*') != null or
+                std.mem.endsWith(u8, entry.key, "/"))
+            {
+                try list.append(self.alloc(), .{
+                    .key = entry.key,
+                    .entry = i,
+                });
+            }
+        }
+        lock(&index.mutex);
+        defer unlock(&index.mutex);
+        if (index.patterns) |existing| return existing;
+        index.patterns = list.items;
+        return list.items;
+    }
+
+    /// Parsed non-object `exports` value, memoized on the
+    /// package under its mutex so `pkg.exports` itself stays
+    /// immutable after publication.
+    fn exportsValue(
+        self: *Resolver,
+        pkg: *PackageJson,
+        raw: []const u8,
+    ) Error!Json {
+        {
+            lock(&pkg.exports_mutex);
+            defer unlock(&pkg.exports_mutex);
+            if (pkg.exports_value) |value| return value;
+        }
+        const parsed = std.json.parseFromSlice(Json, self.alloc(), raw, .{}) catch |err|
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return self.fail("invalid package.json entry", .{}),
+            };
+        lock(&pkg.exports_mutex);
+        defer unlock(&pkg.exports_mutex);
+        if (pkg.exports_value) |existing| return existing;
+        pkg.exports_value = parsed.value;
+        return parsed.value;
     }
 
     // -----------------------------------------------------------------
@@ -1246,7 +1433,7 @@ pub const Resolver = struct {
         // Caller checked the opening brace.
         scanner.pos += 1;
         var entries: std.ArrayList(SubpathEntry) = .empty;
-        var by_key = std.StringHashMap(usize).init(self.alloc());
+        var by_key = std.StringHashMap(usize).init(std.heap.smp_allocator);
         scanner.skipWs();
         if (scanner.peek() == '}') {
             scanner.pos += 1;
@@ -1304,15 +1491,14 @@ pub const Resolver = struct {
     /// every bare resolution asks for its importer's scope, and
     /// importers cluster in a few directories.
     fn packageScope(self: *Resolver, dir: []const u8) Error!?*PackageJson {
-        if (self.scope_cache.get(dir)) |cached| return cached;
+        if (cacheGet(&self.scope_mutex, &self.scope_cache, dir)) |cached| return cached;
         const scope = if (try self.packageJson(dir)) |pkg|
             pkg
         else if (std.fs.path.dirname(dir)) |parent|
             try self.packageScope(parent)
         else
             null;
-        self.scope_cache.put(dir, scope) catch {};
-        return scope;
+        return cachePutFirst(&self.scope_mutex, &self.scope_cache, dir, scope);
     }
 
     // -----------------------------------------------------------------
@@ -1485,7 +1671,12 @@ pub const Resolver = struct {
         allow_bare: bool,
     ) Error!Target {
         const entry = &index.entries[entry_index];
-        if (entry.parsed == null) {
+        const already_parsed = blk: {
+            lock(&index.mutex);
+            defer unlock(&index.mutex);
+            break :blk entry.parsed != null;
+        };
+        if (!already_parsed) {
             if (entry.raw) |raw| {
                 return self.resolveTargetRaw(
                     options,
@@ -1623,21 +1814,7 @@ pub const Resolver = struct {
             key_rest
         else
             try self.concat(&.{ key_prefix, key_rest });
-        const patterns = index.patterns orelse blk: {
-            var list: std.ArrayList(SubpathPattern) = .empty;
-            for (index.entries, 0..) |entry, i| {
-                if (std.mem.indexOfScalar(u8, entry.key, '*') != null or
-                    std.mem.endsWith(u8, entry.key, "/"))
-                {
-                    try list.append(self.alloc(), .{
-                        .key = entry.key,
-                        .entry = i,
-                    });
-                }
-            }
-            index.patterns = list.items;
-            break :blk list.items;
-        };
+        const patterns = try self.indexPatterns(index);
         var best: ?struct {
             entry: usize,
             capture: []const u8,
@@ -1733,22 +1910,13 @@ pub const Resolver = struct {
                     else => break :blk .no_match,
                 },
                 .raw => |raw| {
-                    const parsed = std.json.parseFromSlice(
-                        Json,
-                        self.alloc(),
-                        raw,
-                        .{},
-                    ) catch |err| switch (err) {
-                        error.OutOfMemory => return error.OutOfMemory,
-                        else => return self.fail("invalid package.json entry", .{}),
-                    };
-                    pkg.exports = .{ .value = parsed.value };
-                    switch (parsed.value) {
+                    const parsed_value = try self.exportsValue(pkg, raw);
+                    switch (parsed_value) {
                         .string, .array => {
                             if (subpath.len != 0) break :blk .no_match;
                             break :blk try self.resolveTarget(
                                 options,
-                                parsed.value,
+                                parsed_value,
                                 null,
                                 false,
                             );
@@ -1887,11 +2055,20 @@ pub const Resolver = struct {
             }
             return null;
         }
-        const pkg = if (candidate.pkg_known) candidate.pkg else blk: {
+        const pkg = blk: {
+            {
+                lock(&candidate.mutex);
+                defer unlock(&candidate.mutex);
+                if (candidate.pkg_known) break :blk candidate.pkg;
+            }
             const read = try self.packageJson(candidate.path);
-            candidate.pkg = read;
-            candidate.pkg_known = true;
-            break :blk read;
+            lock(&candidate.mutex);
+            defer unlock(&candidate.mutex);
+            if (!candidate.pkg_known) {
+                candidate.pkg = read;
+                candidate.pkg_known = true;
+            }
+            break :blk candidate.pkg;
         };
         if (pkg) |package| {
             if (package.exports != null) {
@@ -1919,9 +2096,7 @@ pub const Resolver = struct {
         name: []const u8,
     ) Error![]PackageCandidate {
         const key: WalkKey = .{ .dir = importer_dir, .name = name };
-        const entry = try self.walk_cache.getOrPut(key);
-        if (entry.found_existing) return entry.value_ptr.*;
-        errdefer _ = self.walk_cache.remove(key);
+        if (cacheGet(&self.walk_mutex, &self.walk_cache, key)) |cached| return cached;
         var list: std.ArrayList(PackageCandidate) = .empty;
         var stopped = false;
         var dir = importer_dir;
@@ -1943,12 +2118,14 @@ pub const Resolver = struct {
                 if (try self.appendCandidate(&list, candidate)) break;
             }
         }
-        entry.key_ptr.* = .{
+        const owned_key: WalkKey = .{
             .dir = importer_dir,
             .name = try self.alloc().dupe(u8, name),
         };
-        entry.value_ptr.* = list.items;
-        return list.items;
+        // First insert wins: every thread must share one
+        // candidate list, since candidates carry mutable
+        // pkg state guarded by their own mutexes.
+        return cachePutFirst(&self.walk_mutex, &self.walk_cache, owned_key, list.items);
     }
 
     /// Append one candidate; returns true when the walk cannot
@@ -2134,7 +2311,7 @@ pub const Resolver = struct {
     /// detectModuleType did the same), absent means commonjs.
     /// Cached per directory.
     fn jsModuleType(self: *Resolver, dir: []const u8) Error!ModuleType {
-        if (self.type_cache.get(dir)) |cached| return cached;
+        if (cacheGet(&self.type_mutex, &self.type_cache, dir)) |cached| return cached;
         const pkg = self.packageJson(dir) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.ResolveFailed => null,
@@ -2150,8 +2327,7 @@ pub const Resolver = struct {
             try self.jsModuleType(parent)
         else
             .commonjs;
-        self.type_cache.put(dir, result) catch {};
-        return result;
+        return cachePutFirst(&self.type_mutex, &self.type_cache, dir, result);
     }
 
     // -----------------------------------------------------------------
@@ -2169,10 +2345,9 @@ pub const Resolver = struct {
         if (std.mem.indexOf(u8, importer, "://") != null) return self.root;
         if (std.fs.path.isAbsolute(importer)) {
             const dir = std.fs.path.dirname(importer) orelse return self.root;
-            if (self.dir_intern.get(dir)) |cached| return cached;
+            if (cacheGet(&self.dir_intern_mutex, &self.dir_intern, dir)) |cached| return cached;
             const owned = try self.alloc().dupe(u8, dir);
-            self.dir_intern.put(owned, owned) catch {};
-            return owned;
+            return cachePutFirst(&self.dir_intern_mutex, &self.dir_intern, owned, @as([]const u8, owned));
         }
         // Root-relative importer: dirname(join(root, importer))
         // is join(root, dirname(importer)), except when the final
@@ -2187,11 +2362,10 @@ pub const Resolver = struct {
             return std.fs.path.dirname(absolute) orelse self.root;
         }
         const dir = std.fs.path.dirname(importer) orelse return self.root;
-        if (self.dir_intern.get(dir)) |cached| return cached;
+        if (cacheGet(&self.dir_intern_mutex, &self.dir_intern, dir)) |cached| return cached;
         const joined = try self.join(&.{ self.root, dir });
         const key = try self.alloc().dupe(u8, dir);
-        self.dir_intern.put(key, joined) catch {};
-        return joined;
+        return cachePutFirst(&self.dir_intern_mutex, &self.dir_intern, key, joined);
     }
 
     pub fn resolve(
@@ -2214,29 +2388,22 @@ pub const Resolver = struct {
             .dir = importer_dir,
             .spec = spec,
         };
-        const entry = try self.result_cache.getOrPut(key);
-        if (entry.found_existing) return entry.value_ptr.*;
-        // resolveUncached never touches the result cache, so
-        // `entry` stays valid across it. On failure the
-        // placeholder entry (borrowed key slices) is removed.
-        errdefer _ = self.result_cache.remove(key);
+        if (cacheGet(&self.result_mutex, &self.result_cache, key)) |cached| return cached;
+        // No lock held across resolution: a concurrent
+        // duplicate computation is fine, first insert wins.
         const result = try self.resolveUncached(
             options,
             spec,
             importer_dir,
             0,
         );
-        const owned_spec = self.alloc().dupe(u8, spec) catch {
-            _ = self.result_cache.remove(key);
-            return result;
-        };
-        entry.key_ptr.* = .{
+        const owned_spec = self.alloc().dupe(u8, spec) catch return result;
+        const owned_key: ResultKey = .{
             .options_id = options_id,
             .dir = importer_dir,
             .spec = owned_spec,
         };
-        entry.value_ptr.* = result;
-        return result;
+        return cachePutFirst(&self.result_mutex, &self.result_cache, owned_key, result);
     }
 
     fn resolveUncached(

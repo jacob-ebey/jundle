@@ -707,6 +707,17 @@ const Module = struct {
     /// recorded at link time so emission can rewrite the literal to
     /// the target chunk's path without re-matching records.
     specifier_nodes: std.AutoHashMap(NodeIndex, usize) = undefined,
+    /// Semantic model + module records computed once in
+    /// prepareModule (on discovery workers) and reused by
+    /// linking, shake analysis, and naming. Invalidated (null)
+    /// when a later transform rewrites the tree shape (asset
+    /// transform, server registration, reference routing);
+    /// link-time literal rewrites and directive stripping do
+    /// not invalidate symbols/references.
+    semantic: ?parser.semantic.Semantic = null,
+    records: ?parser.semantic.module_record.Records = null,
+    /// JSX + namespace desugar already ran in prepareModule.
+    jsx_done: bool = false,
     state: enum { empty, building, done } = .empty,
 };
 
@@ -738,14 +749,58 @@ const Node = struct {
 var nodes: std.ArrayList(Node) = .empty;
 var node_by_key: std.StringHashMap(usize) = undefined;
 var client_entry_imports: std.AutoHashMap(usize, std.ArrayList(usize)) = undefined;
-var load_cache: std.StringHashMap([]const u8) = undefined;
-var load_cache_mutex: std.Io.Mutex = .init;
+/// Sharded string cache: 32 independently locked maps, so
+/// discovery workers contend only on same-shard keys and never
+/// hold a lock across file/resolver work. Map buckets use the
+/// thread-safe smp allocator; keys/values live in retained
+/// per-thread arenas until the next build reset.
+fn ShardedCache(comptime V: type) type {
+    return struct {
+        const Self = @This();
+        const Shard = struct {
+            mutex: std.Io.Mutex = .init,
+            map: std.StringHashMap(V) = undefined,
+        };
+        shards: [32]Shard = @splat(.{}),
+        initialized: bool = false,
+
+        fn shardFor(self: *Self, key: []const u8) *Shard {
+            const hash = std.hash.Wyhash.hash(0, key);
+            return &self.shards[@intCast(hash & 31)];
+        }
+        fn reset(self: *Self) void {
+            for (&self.shards) |*shard| {
+                if (self.initialized) shard.map.deinit();
+                shard.map = std.StringHashMap(V).init(std.heap.smp_allocator);
+            }
+            self.initialized = true;
+        }
+        fn get(self: *Self, key: []const u8) ?V {
+            const shard = self.shardFor(key);
+            shard.mutex.lockUncancelable(syncIo());
+            defer shard.mutex.unlock(syncIo());
+            return shard.map.get(key);
+        }
+        /// Insert if absent; returns the stored value (an
+        /// existing entry wins a race).
+        fn putIfAbsent(self: *Self, key: []const u8, value: V) V {
+            const shard = self.shardFor(key);
+            shard.mutex.lockUncancelable(syncIo());
+            defer shard.mutex.unlock(syncIo());
+            if (shard.map.get(key)) |existing| return existing;
+            shard.map.put(key, value) catch {};
+            return value;
+        }
+    };
+}
+
+var load_cache: ShardedCache([]const u8) = .{};
+var resolve_cache: ShardedCache(Resolved) = .{};
 var module_resolver: resolver_mod.Resolver = undefined;
-/// Dedicated arena for the resolver and the resolve cache. Both
-/// are only touched under resolve_mutex while discovery workers
-/// run (main thread only otherwise), so a plain arena is safe
-/// there; allocating them from the main arena would race the
-/// main thread's own arena allocations.
+/// Fallback arena for resolver allocations on threads that have
+/// not installed a per-thread allocator (see resolver.zig
+/// thread_allocator); discovery/parallel workers allocate from
+/// their retained worker arenas instead.
 var resolver_arena_state: ?std.heap.ArenaAllocator = null;
 
 fn resolverAlloc() Allocator {
@@ -1208,20 +1263,12 @@ fn importBindingSpan(module: *Module, local: ?[]const u8) ?ast.Span {
 /// reads proceed in parallel; racing readers of one file both
 /// read and the first stored copy wins.
 fn hostLoad(path: []const u8) BuildError!?[]const u8 {
-    {
-        load_cache_mutex.lockUncancelable(syncIo());
-        defer load_cache_mutex.unlock(syncIo());
-        if (load_cache.get(path)) |cached| return cached;
-    }
+    if (load_cache.get(path)) |cached| return cached;
     const source = host.loadFile(alloc(), config.root, path) orelse {
         if (host.takeError()) |message| return fail("{s}", .{message});
         return null;
     };
-    load_cache_mutex.lockUncancelable(syncIo());
-    defer load_cache_mutex.unlock(syncIo());
-    if (load_cache.get(path)) |cached| return cached;
-    load_cache.put(path, source) catch {};
-    return source;
+    return load_cache.putIfAbsent(path, source);
 }
 
 /// Plugin hooks may be async on the host; the core blocks on the
@@ -1367,7 +1414,8 @@ fn resolveSpecifier(
 ) BuildError!Resolved {
     // Without plugin resolve hooks resolution is pure within a
     // build; cache it (discovery workers + sequential DFS share
-    // results, guarded by resolve_mutex while workers run).
+    // results in a sharded cache; resolution itself runs
+    // concurrently on discovery workers).
     // Externals/manifests depend only on the specifier and the
     // native resolver only on the importer's directory, so the
     // key uses the importer directory: every file in a directory
@@ -1397,16 +1445,9 @@ fn resolveSpecifier(
         attrs.type_ orelse "",
         attrs.env orelse "",
     });
-    // Key allocation above is per-caller-arena and stays outside
-    // the lock; the cache map and the resolver's own caches
-    // (resolver arena) are only touched under resolve_mutex.
-    const locked = discovery_enabled;
-    if (locked) resolve_mutex.lockUncancelable(syncIo());
-    defer if (locked) resolve_mutex.unlock(syncIo());
     if (resolve_cache.get(key)) |cached| return cached;
     const resolved = try resolveSpecifierUncached(bundle, env, spec, importer, attrs);
-    try resolve_cache.put(key, resolved);
-    return resolved;
+    return resolve_cache.putIfAbsent(key, resolved);
 }
 
 fn resolveSpecifierUncached(
@@ -1461,6 +1502,7 @@ fn resolveSpecifierUncached(
     }
     const start = profile.begin();
     defer profile.end(.resolve, start);
+    resolver_mod.thread_allocator = alloc();
     const result = module_resolver.resolve(.{
         .conditions = resolution.conditions,
         .extensions = resolution.extensions,
@@ -1470,7 +1512,7 @@ fn resolveSpecifierUncached(
         error.OutOfMemory => return error.OutOfMemory,
         error.ResolveFailed => return fail(
             "Failed to resolve \"{s}\" from \"{s}\": {s}.",
-            .{ spec, importer, module_resolver.diagnostic },
+            .{ spec, importer, resolver_mod.diagnosticText() },
         ),
     };
     return .{
@@ -1661,13 +1703,14 @@ const Prepared = struct {
     effective_type: ModuleType,
     synthetic_type: ?ModuleType = null,
     was_commonjs: bool = false,
+    semantic: ?parser.semantic.Semantic = null,
+    records: ?parser.semantic.module_record.Records = null,
+    jsx_done: bool = false,
     err: ?BuildError = null,
     message: []const u8 = "",
 };
 
 var prepared_cache: std.StringHashMap(Prepared) = undefined;
-var resolve_cache: std.StringHashMap(Resolved) = undefined;
-var resolve_mutex: std.Io.Mutex = .init;
 
 /// Background discovery queue state (see scanAndEnqueueImports /
 /// discoveryWorker below). prepared_cache, discovery_seen, and
@@ -1817,12 +1860,42 @@ fn prepareModule(
         }
     }
 
+    // JSX + namespace desugar + erasable check + semantic
+    // analysis run here, on discovery workers, instead of on
+    // the sequential DFS in buildParsedModule/linkModule; the
+    // semantic model and records are then reused by linking,
+    // shake, and naming (one analysis per module, not two).
+    // Only for modules that will actually be built: a CommonJS
+    // module without the plugin errors before any of this.
+    var semantic_out: ?parser.semantic.Semantic = null;
+    var records_out: ?parser.semantic.module_record.Records = null;
+    var jsx_done = false;
+    if (effective_type == .module) {
+        try checkErasableTree(file, source, tree);
+        {
+            const start = profile.begin();
+            defer profile.end(.jsx, start);
+            _ = transforms.transformJsx(tree) catch |err| switch (err) {
+                error.OutOfMemory => return oom(error.OutOfMemory),
+                error.InvalidJsx => return fail("Invalid JSX in {s}", .{file}),
+            };
+        }
+        try desugarNamespaceExports(tree);
+        jsx_done = true;
+        const semantic = analyzeSemantic(tree) catch |err| return oom(err);
+        semantic_out = semantic;
+        records_out = parser.semantic.module_record.collect(tree, &semantic) catch |err| return oom(err);
+    }
+
     return .{
         .tree = tree,
         .source = source,
         .effective_type = effective_type,
         .synthetic_type = synthetic_type_out,
         .was_commonjs = was_commonjs,
+        .semantic = semantic_out,
+        .records = records_out,
+        .jsx_done = jsx_done,
     };
 }
 
@@ -1892,6 +1965,9 @@ fn loadAndTransform(
         if (modulePtr(index)) |module| {
             module.synthetic_type = prepared.synthetic_type;
             module.was_commonjs = prepared.was_commonjs;
+            module.semantic = prepared.semantic;
+            module.records = prepared.records;
+            module.jsx_done = prepared.jsx_done;
             module.tree = prepared.tree;
             module.source = prepared.source;
         }
@@ -1966,6 +2042,9 @@ fn loadAndTransform(
     if (modulePtr(index)) |module| {
         module.synthetic_type = prepared.synthetic_type;
         module.was_commonjs = prepared.was_commonjs;
+        module.semantic = prepared.semantic;
+        module.records = prepared.records;
+        module.jsx_done = prepared.jsx_done;
     }
     if (effective_type == .commonjs) {
         return fail(
@@ -2316,6 +2395,10 @@ fn directiveOf(tree: *ast.Tree, stmt: NodeIndex) ?Directive {
 fn checkErasable(index: usize, file: []const u8) BuildError!void {
     const tree = modulePtr(index).?.tree.?;
     const source = modulePtr(index).?.source;
+    return checkErasableTree(file, source, tree);
+}
+
+fn checkErasableTree(file: []const u8, source: []const u8, tree: *ast.Tree) BuildError!void {
     const count = tree.nodes.len;
     var i: usize = 0;
     while (i < count) : (i += 1) {
@@ -2344,17 +2427,22 @@ fn buildParsedModule(
     server_transformed: bool,
 ) BuildError!void {
     const tree = modulePtr(index).?.tree.?;
-    try checkErasable(index, file);
-    // JSX + desugar always both run (PORT.md §10.4 fix).
-    {
-        const start = profile.begin();
-        defer profile.end(.jsx, start);
-        _ = transforms.transformJsx(tree) catch |err| switch (err) {
-            error.OutOfMemory => return oom(error.OutOfMemory),
-            error.InvalidJsx => return fail("Invalid JSX in {s}", .{file}),
-        };
+    if (!modulePtr(index).?.jsx_done) {
+        try checkErasable(index, file);
+        // JSX + desugar always both run (PORT.md §10.4 fix).
+        {
+            const start = profile.begin();
+            defer profile.end(.jsx, start);
+            _ = transforms.transformJsx(tree) catch |err| switch (err) {
+                error.OutOfMemory => return oom(error.OutOfMemory),
+                error.InvalidJsx => return fail("Invalid JSX in {s}", .{file}),
+            };
+        }
+        try desugarNamespaceExports(tree);
+        modulePtr(index).?.jsx_done = true;
+        modulePtr(index).?.semantic = null;
+        modulePtr(index).?.records = null;
     }
-    try desugarNamespaceExports(tree);
 
     // Directive scan: sequential, first routing directive wins.
     var is_client = false;
@@ -2442,6 +2530,8 @@ fn buildParsedModule(
             null;
         if (ctx != null and server_ctx != null and std.mem.eql(u8, ctx.?, server_ctx.?)) {
             try registerServerReferences(index);
+            modulePtr(index).?.semantic = null;
+            modulePtr(index).?.records = null;
             // Re-run parse-stage transforms on generated code is not
             // needed (plain JS, no JSX/desugar forms), but linking
             // below sees the appended import/registrations.
@@ -2541,8 +2631,10 @@ fn registerServerReferences(index: usize) BuildError!void {
         }
         if (changed) try setBody(tree, body.items);
     }
-    const records = try analyzeRecords(tree);
-    const semantic = analyzeSemantic(tree) catch |err| return oom(err);
+    const semantic = modulePtr(index).?.semantic orelse
+        analyzeSemantic(tree) catch |err| return oom(err);
+    const records = modulePtr(index).?.records orelse
+        parser.semantic.module_record.collect(tree, &semantic) catch |err| return oom(err);
     const plugin = reactPlugin().?;
     var out: std.ArrayList(u8) = .empty;
     const writer = bufWriter(&out);
@@ -2657,6 +2749,10 @@ fn routeCrossContext(
             module.tree = tree;
             module.source = generated;
             module.client = false;
+            // Cached semantic/records describe the original
+            // tree; their string ids are meaningless here.
+            module.semantic = null;
+            module.records = null;
         }
         // Generated code: JSX + desugar both run (§10.4 fix), no
         // directive scan / define / plugin pipeline.
@@ -3048,7 +3144,7 @@ fn assetTransform(
     // Uncollected capital export (client only).
     var uncollected = false;
     if (kind == .client) {
-        const records = try analyzeRecords(tree);
+        const records = modulePtr(index).?.records orelse try analyzeRecords(tree);
         for (records.exports) |record| {
             if (record.type_only) continue;
             const name = tree.string(record.name);
@@ -3057,6 +3153,10 @@ fn assetTransform(
         }
     }
     if (collected.components.len == 0 and !uncollected) return;
+    // Helper injection rewrites the tree: cached semantic
+    // model/records no longer describe it.
+    modulePtr(index).?.semantic = null;
+    modulePtr(index).?.records = null;
 
     const suffix = helperSuffix(file);
     const helper = try std.fmt.allocPrint(alloc(), "preinitAssets{s}", .{suffix});
@@ -3168,8 +3268,7 @@ fn assetTransform(
 /// Processing a job loads the file natively (hostLoad: parallel
 /// reads, shared cache), prepares it, scans its top-level
 /// import/re-export declarations, resolves each specifier
-/// (resolve_mutex serializes resolveSpecifier and the resolver
-/// caches; the main thread takes the same lock), and enqueues
+/// (resolver caches are internally sharded/locked), and enqueues
 /// non-external, non-manifest, non-virtual, non-bare-JSON
 /// targets. Scan/resolve failures are swallowed: the DFS
 /// reproduces them in order with diagnostics (resolve failures
@@ -3529,8 +3628,16 @@ fn linkModule(
     // generated JSX-runtime / asset / reference imports) for
     // background discovery before this thread's semantic pass.
     scanAndEnqueueImports(bundle, env, file, tree, modulePtr(index).?.source);
-    const semantic = analyzeSemantic(tree) catch |err| return oom(err);
-    const records = parser.semantic.module_record.collect(tree, &semantic) catch |err| return oom(err);
+    const semantic = modulePtr(index).?.semantic orelse blk: {
+        const analyzed = analyzeSemantic(tree) catch |err| return oom(err);
+        modulePtr(index).?.semantic = analyzed;
+        break :blk analyzed;
+    };
+    const records = modulePtr(index).?.records orelse blk: {
+        const collected = parser.semantic.module_record.collect(tree, &semantic) catch |err| return oom(err);
+        modulePtr(index).?.records = collected;
+        break :blk collected;
+    };
 
     var refs: std.ArrayList(ImportRef) = .empty;
     var strip = std.AutoHashMap(NodeIndex, void).init(alloc());
@@ -3830,8 +3937,10 @@ fn getAnalysis(index: usize) BuildError!?*Analysis {
 fn computeAnalysis(index: usize) BuildError!?*Analysis {
     const module = modulePtr(index) orelse return null;
     const tree = module.tree orelse return null;
-    const semantic = analyzeSemantic(tree) catch |err| return oom(err);
-    const records = parser.semantic.module_record.collect(tree, &semantic) catch |err| return oom(err);
+    const semantic = module.semantic orelse
+        analyzeSemantic(tree) catch |err| return oom(err);
+    const records = module.records orelse
+        parser.semantic.module_record.collect(tree, &semantic) catch |err| return oom(err);
     const root_scope = semantic.scopeOf(tree.root);
     const body = bodyOf(tree);
     var body_set = std.AutoHashMap(NodeIndex, void).init(alloc());
@@ -5793,12 +5902,19 @@ const ChunkNames = struct {
     /// the same desired name in N modules (e.g. `Component` in
     /// 10k generated components) rescans $2..$N for each module.
     next_suffix: std.StringHashMap(usize),
+    /// Guards claim() during parallel emission (namespace
+    /// synthesis claims names); claimed/next_suffix buckets use
+    /// the smp allocator so growth under the lock cannot race
+    /// the owning arena.
+    claim_mutex: std.Io.Mutex = .init,
 
     fn claim(
         self: *ChunkNames,
         desired: []const u8,
         avoid_modules: []const usize,
     ) BuildError![]const u8 {
+        self.claim_mutex.lockUncancelable(syncIo());
+        defer self.claim_mutex.unlock(syncIo());
         var n: usize = self.next_suffix.get(desired) orelse 1;
         // Smallest candidate seen in this scan that is not claimed
         // (it was skipped only for being forbidden in an avoid
@@ -5905,6 +6021,8 @@ fn ensureSemantic(index: usize) BuildError!Semantic {
     const tree = module.tree.?;
     const semantic = if (analyses.get(index)) |analysis|
         analysis.semantic
+    else if (module.semantic) |cached|
+        cached
     else
         analyzeSemantic(tree) catch |err| return oom(err);
     emit_semantics[index] = semantic;
@@ -5927,14 +6045,14 @@ fn assignChunkNames(chunk_index: usize) BuildError!void {
     const names = try alloc().create(ChunkNames);
     names.* = .{
         .chunk_index = chunk_index,
-        .claimed = std.StringHashMap(void).init(alloc()),
+        .claimed = std.StringHashMap(void).init(std.heap.smp_allocator),
         .by_binding = std.AutoHashMap(BindingKey, []const u8).init(alloc()),
         .by_name = std.AutoHashMap(usize, std.StringHashMap([]const u8)).init(alloc()),
         .default_names = std.AutoHashMap(usize, []const u8).init(alloc()),
         .import_by_local = std.AutoHashMap(usize, std.StringHashMap(usize)).init(alloc()),
         .in_chunk = std.AutoHashMap(usize, void).init(alloc()),
         .forbidden = std.AutoHashMap(usize, std.StringHashMap(void)).init(alloc()),
-        .next_suffix = std.StringHashMap(usize).init(alloc()),
+        .next_suffix = std.StringHashMap(usize).init(std.heap.smp_allocator),
     };
     for (chunk.modules) |index| {
         try names.in_chunk.put(index, {});
@@ -6125,129 +6243,145 @@ fn sanitizedBase(file: []const u8) BuildError![]const u8 {
 fn applyRenames(chunk_index: usize) BuildError!void {
     const chunk = chunks.items[chunk_index];
     const names = chunk_names[chunk_index];
-    for (chunk.modules) |index| {
-        const module = modulePtr(index).?;
-        const tree = module.tree.?;
-        const semantic = moduleSemantic(index).?;
-        const root_scope = emit_root_scopes[index].?;
+    // Per-module renames are disjoint (own tree, read-only name
+    // tables). Parallelize within the chunk only when emission
+    // is not already parallel across chunks.
+    if (chunks.items.len == 1 and chunk.modules.len > 64) {
+        const Ctx = struct {
+            names: *ChunkNames,
+            modules: []const usize,
+            fn run(ctx: @This(), i: usize) BuildError!void {
+                try renameModule(ctx.names, ctx.modules[i]);
+            }
+        };
+        try parallelFor(chunk.modules.len, Ctx{ .names = names, .modules = chunk.modules }, Ctx.run);
+        return;
+    }
+    for (chunk.modules) |index| try renameModule(names, index);
+}
 
-        const Pending = struct { symbol: SymbolId, wide: []const u8, original: []const u8 };
-        var pending: std.ArrayList(Pending) = .empty;
-        for (try rootSymbols(index, semantic)) |symbol| {
-            const wide = names.by_binding.get(.{ .module = index, .symbol = symbol }) orelse continue;
-            const original = tree.string(semantic.symbols[@backingInt(symbol)].name);
-            if (std.mem.eql(u8, wide, original)) continue;
-            try pending.append(alloc(), .{ .symbol = symbol, .wide = wide, .original = original });
+fn renameModule(names: *ChunkNames, index: usize) BuildError!void {
+    const module = modulePtr(index).?;
+    const tree = module.tree.?;
+    const semantic = moduleSemantic(index).?;
+    const root_scope = emit_root_scopes[index].?;
+
+    const Pending = struct { symbol: SymbolId, wide: []const u8, original: []const u8 };
+    var pending: std.ArrayList(Pending) = .empty;
+    for (try rootSymbols(index, semantic)) |symbol| {
+        const wide = names.by_binding.get(.{ .module = index, .symbol = symbol }) orelse continue;
+        const original = tree.string(semantic.symbols[@backingInt(symbol)].name);
+        if (std.mem.eql(u8, wide, original)) continue;
+        try pending.append(alloc(), .{ .symbol = symbol, .wide = wide, .original = original });
+    }
+    if (pending.items.len == 0) return;
+
+    // Duplicate final names are allowed only when every entry
+    // is an import aliasing one defining binding (jsx/jsxs).
+    for (pending.items) |entry| {
+        var duplicates = false;
+        var all_imports = entryIsImport(names, index, entry.original);
+        for (pending.items) |other| {
+            if (other.symbol == entry.symbol) continue;
+            if (!std.mem.eql(u8, other.wide, entry.wide)) continue;
+            duplicates = true;
+            if (!entryIsImport(names, index, other.original)) all_imports = false;
         }
-        if (pending.items.len == 0) continue;
-
-        // Duplicate final names are allowed only when every entry
-        // is an import aliasing one defining binding (jsx/jsxs).
+        if (duplicates and !all_imports) {
+            return fail(
+                "Failed to rename {s} to {s} in {s}: renaming would redeclare '{s}'",
+                .{ entry.original, entry.wide, nodes.items[index].key, entry.wide },
+            );
+        }
+    }
+    // A final name must not collide with a root binding that
+    // keeps its name (import aliases excepted).
+    for (try rootSymbols(index, semantic)) |symbol| {
+        const original = tree.string(semantic.symbols[@backingInt(symbol)].name);
+        var is_pending = false;
         for (pending.items) |entry| {
-            var duplicates = false;
-            var all_imports = entryIsImport(names, index, entry.original);
-            for (pending.items) |other| {
-                if (other.symbol == entry.symbol) continue;
-                if (!std.mem.eql(u8, other.wide, entry.wide)) continue;
-                duplicates = true;
-                if (!entryIsImport(names, index, other.original)) all_imports = false;
-            }
-            if (duplicates and !all_imports) {
-                return fail(
-                    "Failed to rename {s} to {s} in {s}: renaming would redeclare '{s}'",
-                    .{ entry.original, entry.wide, nodes.items[index].key, entry.wide },
-                );
-            }
+            if (entry.symbol == symbol) is_pending = true;
         }
-        // A final name must not collide with a root binding that
-        // keeps its name (import aliases excepted).
-        for (try rootSymbols(index, semantic)) |symbol| {
-            const original = tree.string(semantic.symbols[@backingInt(symbol)].name);
-            var is_pending = false;
-            for (pending.items) |entry| {
-                if (entry.symbol == symbol) is_pending = true;
-            }
-            if (is_pending) continue;
-            for (pending.items) |entry| {
-                if (!std.mem.eql(u8, entry.wide, original)) continue;
-                if (entryIsImport(names, index, entry.original)) continue;
-                return fail(
-                    "Failed to rename {s} to {s} in {s}: renaming would redeclare '{s}'",
-                    .{ entry.original, entry.wide, nodes.items[index].key, entry.wide },
-                );
-            }
-        }
-
+        if (is_pending) continue;
         for (pending.items) |entry| {
-            if ((std.mem.eql(u8, entry.wide, "eval") or
-                std.mem.eql(u8, entry.wide, "arguments")) and
-                semantic.decls(entry.symbol).len > 0)
+            if (!std.mem.eql(u8, entry.wide, original)) continue;
+            if (entryIsImport(names, index, entry.original)) continue;
+            return fail(
+                "Failed to rename {s} to {s} in {s}: renaming would redeclare '{s}'",
+                .{ entry.original, entry.wide, nodes.items[index].key, entry.wide },
+            );
+        }
+    }
+
+    for (pending.items) |entry| {
+        if ((std.mem.eql(u8, entry.wide, "eval") or
+            std.mem.eql(u8, entry.wide, "arguments")) and
+            semantic.decls(entry.symbol).len > 0)
+        {
+            return fail(
+                "Failed to rename {s} to {s} in {s}: renaming would declare '{s}' in strict mode code",
+                .{ entry.original, entry.wide, nodes.items[index].key, entry.wide },
+            );
+        }
+        for (semantic.uses(entry.symbol)) |use_id| {
+            const reference = semantic.reference(use_id);
+            if (tree.data(reference.node) == .jsx_identifier and
+                entry.wide.len > 0 and
+                !(entry.wide[0] >= 'A' and entry.wide[0] <= 'Z') and
+                entry.wide[0] != '_' and entry.wide[0] != '$')
             {
                 return fail(
-                    "Failed to rename {s} to {s} in {s}: renaming would declare '{s}' in strict mode code",
-                    .{ entry.original, entry.wide, nodes.items[index].key, entry.wide },
+                    "Failed to rename {s} to {s} in {s}: renaming would read this tag as an intrinsic element",
+                    .{ entry.original, entry.wide, nodes.items[index].key },
                 );
             }
-            for (semantic.uses(entry.symbol)) |use_id| {
-                const reference = semantic.reference(use_id);
-                if (tree.data(reference.node) == .jsx_identifier and
-                    entry.wide.len > 0 and
-                    !(entry.wide[0] >= 'A' and entry.wide[0] <= 'Z') and
-                    entry.wide[0] != '_' and entry.wide[0] != '$')
+            // Shadow: a nested binding with the wide name would
+            // capture this use after renaming.
+            if (semantic.lookup(reference.scope, entry.wide, reference.flags.space)) |found| {
+                const found_scope = semantic.symbols[@backingInt(found)].scope;
+                if (found != entry.symbol and found_scope != root_scope and
+                    scopeContains(semantic, root_scope, found_scope))
                 {
-                    return fail(
-                        "Failed to rename {s} to {s} in {s}: renaming would read this tag as an intrinsic element",
-                        .{ entry.original, entry.wide, nodes.items[index].key },
+                    return failAt(
+                        nodes.items[index].file,
+                        module.source,
+                        tree.span(reference.node),
+                        "Failed to rename {s} to {s}: renaming would let another '{s}' shadow this use",
+                        .{ entry.original, entry.wide, entry.wide },
                     );
                 }
-                // Shadow: a nested binding with the wide name would
-                // capture this use after renaming.
-                if (semantic.lookup(reference.scope, entry.wide, reference.flags.space)) |found| {
-                    const found_scope = semantic.symbols[@backingInt(found)].scope;
-                    if (found != entry.symbol and found_scope != root_scope and
-                        scopeContains(semantic, root_scope, found_scope))
-                    {
-                        return failAt(
-                            nodes.items[index].file,
-                            module.source,
-                            tree.span(reference.node),
-                            "Failed to rename {s} to {s}: renaming would let another '{s}' shadow this use",
-                            .{ entry.original, entry.wide, entry.wide },
-                        );
-                    }
-                }
-            }
-            // Capture: an unresolved use of the wide name would
-            // become bound to the renamed declaration.
-            for (semantic.references) |reference| {
-                if (reference.symbol != .none) continue;
-                if (reference.flags.type_position) continue;
-                if (!std.mem.eql(u8, tree.string(reference.name), entry.wide)) continue;
-                if (!scopeContains(semantic, root_scope, reference.scope)) continue;
-                return failAt(
-                    nodes.items[index].file,
-                    module.source,
-                    tree.span(reference.node),
-                    "Failed to rename {s} to {s}: renaming would capture this use of '{s}'",
-                    .{ entry.original, entry.wide, entry.wide },
-                );
             }
         }
+        // Capture: an unresolved use of the wide name would
+        // become bound to the renamed declaration.
+        for (semantic.references) |reference| {
+            if (reference.symbol != .none) continue;
+            if (reference.flags.type_position) continue;
+            if (!std.mem.eql(u8, tree.string(reference.name), entry.wide)) continue;
+            if (!scopeContains(semantic, root_scope, reference.scope)) continue;
+            return failAt(
+                nodes.items[index].file,
+                module.source,
+                tree.span(reference.node),
+                "Failed to rename {s} to {s}: renaming would capture this use of '{s}'",
+                .{ entry.original, entry.wide, entry.wide },
+            );
+        }
+    }
 
-        for (pending.items) |entry| {
-            const wide_string = try tree.addString(entry.wide);
-            for (semantic.decls(entry.symbol)) |decl| {
-                switch (tree.data(decl)) {
-                    .binding_identifier, .identifier_name, .string_literal => tree.setName(decl, wide_string),
-                    else => {},
-                }
+    for (pending.items) |entry| {
+        const wide_string = try tree.addString(entry.wide);
+        for (semantic.decls(entry.symbol)) |decl| {
+            switch (tree.data(decl)) {
+                .binding_identifier, .identifier_name, .string_literal => tree.setName(decl, wide_string),
+                else => {},
             }
-            for (semantic.uses(entry.symbol)) |use_id| {
-                const reference = semantic.reference(use_id);
-                switch (tree.data(reference.node)) {
-                    .identifier_reference, .jsx_identifier, .identifier_name => tree.setName(reference.node, wide_string),
-                    else => {},
-                }
+        }
+        for (semantic.uses(entry.symbol)) |use_id| {
+            const reference = semantic.reference(use_id);
+            switch (tree.data(reference.node)) {
+                .identifier_reference, .jsx_identifier, .identifier_name => tree.setName(reference.node, wide_string),
+                else => {},
             }
         }
     }
@@ -6550,6 +6684,8 @@ fn generateManifestModules() BuildError!void {
             }) catch |err| return oom(err);
             module.tree = tree;
             module.source = body.items;
+            module.semantic = null;
+            module.records = null;
             module.placeholders.clearRetainingCapacity();
             module.specifier_nodes.clearRetainingCapacity();
             try setImports(index, refs.items);
@@ -7593,49 +7729,77 @@ fn emitChunk(chunk_index: usize) BuildError!EmitResult {
     try applyRenames(chunk_index);
 
     const Part = struct { code: []const u8, map: ?parser.codegen.SourceMap };
-    var parts: std.ArrayList(Part) = .empty;
-    var i = chunk.modules.len;
-    while (i > 0) {
-        i -= 1;
-        const index = chunk.modules[i];
-        const module = modulePtr(index) orelse continue;
-        const tree = module.tree orelse continue;
-        try rewriteDeclarations(chunk_index, index);
-        {
-            const start = profile.begin();
-            defer profile.end(.strip_types, start);
-            transforms.stripTypes(tree) catch |err| return oom(err);
-        }
-        try expandPlaceholders(index, tree);
-        const result = generateCode(tree, .{
-            .minify = true,
-            .format = .compact,
-            .quotes = .shortest,
-            .source_map = if (bundle.source_maps == .off) null else .{
-                .file = chunk.name,
-                .source_file_name = nodes.items[index].file,
-                .sources_content = module.source,
-            },
-        }) catch |err| return oom(err);
-        for (result.diagnostics) |diag| {
-            if (diag.help) |help| {
+    // Modules emit in reverse chunk order (dependencies first).
+    // Per-module rewrite/strip/codegen is disjoint (own tree;
+    // name tables read-only except claim(), which locks), so a
+    // single-chunk build parallelizes across modules into
+    // ordered slots; multi-chunk builds already parallelize
+    // across chunks in build().
+    const slots = try alloc().alloc(?Part, chunk.modules.len);
+    @memset(slots, null);
+    const EmitCtx = struct {
+        chunk_index: usize,
+        chunk_name: []const u8,
+        source_maps: @TypeOf(bundle.source_maps),
+        modules: []const usize,
+        slots: []?Part,
+        fn run(ctx: @This(), slot: usize) BuildError!void {
+            const index = ctx.modules[ctx.modules.len - 1 - slot];
+            const module = modulePtr(index) orelse return;
+            const tree = module.tree orelse return;
+            try rewriteDeclarations(ctx.chunk_index, index);
+            {
+                const start = profile.begin();
+                defer profile.end(.strip_types, start);
+                transforms.stripTypes(tree) catch |err| return oom(err);
+            }
+            try expandPlaceholders(index, tree);
+            const result = generateCode(tree, .{
+                .minify = true,
+                .format = .compact,
+                .quotes = .shortest,
+                .source_map = if (ctx.source_maps == .off) null else .{
+                    .file = ctx.chunk_name,
+                    .source_file_name = nodes.items[index].file,
+                    .sources_content = module.source,
+                },
+            }) catch |err| return oom(err);
+            for (result.diagnostics) |diag| {
+                if (diag.help) |help| {
+                    return failAt(
+                        nodes.items[index].file,
+                        module.source,
+                        diag.span,
+                        "Code generation failed: {s} ({s})",
+                        .{ diag.message, help },
+                    );
+                }
                 return failAt(
                     nodes.items[index].file,
                     module.source,
                     diag.span,
-                    "Code generation failed: {s} ({s})",
-                    .{ diag.message, help },
+                    "Code generation failed: {s}",
+                    .{diag.message},
                 );
             }
-            return failAt(
-                nodes.items[index].file,
-                module.source,
-                diag.span,
-                "Code generation failed: {s}",
-                .{diag.message},
-            );
+            ctx.slots[slot] = .{ .code = result.code, .map = result.map };
         }
-        try parts.append(alloc(), .{ .code = result.code, .map = result.map });
+    };
+    const emit_ctx = EmitCtx{
+        .chunk_index = chunk_index,
+        .chunk_name = chunk.name,
+        .source_maps = bundle.source_maps,
+        .modules = chunk.modules,
+        .slots = slots,
+    };
+    if (chunks.items.len == 1 and chunk.modules.len > 64) {
+        try parallelFor(chunk.modules.len, emit_ctx, EmitCtx.run);
+    } else {
+        for (0..chunk.modules.len) |slot| try EmitCtx.run(emit_ctx, slot);
+    }
+    var parts: std.ArrayList(Part) = .empty;
+    for (slots) |slot| {
+        if (slot) |part| try parts.append(alloc(), part);
     }
 
     var code: std.ArrayList(u8) = .empty;
@@ -7814,19 +7978,18 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
     nodes = .empty;
     node_by_key = std.StringHashMap(usize).init(alloc());
     client_entry_imports = std.AutoHashMap(usize, std.ArrayList(usize)).init(alloc());
+    load_cache.reset();
+    resolve_cache.reset();
     if (discovery_maps_initialized) {
-        load_cache.deinit();
         prepared_cache.deinit();
         discovery_seen.deinit();
     }
-    load_cache = std.StringHashMap([]const u8).init(std.heap.smp_allocator);
     prepared_cache = std.StringHashMap(Prepared).init(std.heap.smp_allocator);
     discovery_seen = std.StringHashMap(void).init(std.heap.smp_allocator);
     discovery_maps_initialized = true;
     discovery_queue.clearRetainingCapacity();
     discovery_queue_head = 0;
     discovery_stopped = false;
-    resolve_cache = std.StringHashMap(Resolved).init(resolverAlloc());
     analyses = std.AutoHashMap(usize, *Analysis).init(alloc());
     pkg_side_effects_cache = std.StringHashMap(?PkgSideEffects).init(alloc());
     chunks = .empty;

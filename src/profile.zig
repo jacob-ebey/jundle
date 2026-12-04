@@ -6,8 +6,9 @@
 //! stage's *_ms can exceed wall time for that stage. Phase metrics
 //! (config/graph_load/shake/chunk/assign_names/emit/...) are wall
 //! time on the main thread; work metrics (parse/semantic/codegen/
-//! transforms/rpc_*) sum every call. rpc_* is time the core spent
-//! blocked waiting for the JS host, so core CPU ≈ core_total - rpc.
+//! transforms/file_*) sum every call. rpc_* is time the core spent
+//! blocked waiting for the JS host; file_* is native file I/O
+//! (open/read/close + UTF-8 validation), cumulative across threads.
 
 const std = @import("std");
 
@@ -32,10 +33,10 @@ pub const Metric = enum {
     codegen,
     source_maps,
     rpc_total,
-    rpc_load,
+    file_load,
     rpc_plugin,
     resolve,
-    rpc_write,
+    file_write,
 };
 
 const metric_count = @typeInfo(Metric).@"enum".field_names.len;

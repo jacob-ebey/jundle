@@ -186,13 +186,25 @@ fn ioErrorMessage(
 /// (WHATWG decoder). Keep that: valid UTF-8 (the fast path, no
 /// copy) is untouched; only invalid input is rewritten.
 fn lossyUtf8(allocator: std.mem.Allocator, data: []const u8) ![]const u8 {
+    // ASCII fast path: most sources are pure ASCII; a word-at-a
+    // -time high-bit scan avoids the UTF-8 state machine, and
+    // valid input is returned with no copy either way.
+    var at: usize = 0;
+    while (at + 8 <= data.len) : (at += 8) {
+        const word = std.mem.readInt(u64, data[at..][0..8], .little);
+        if (word & 0x8080_8080_8080_8080 != 0) break;
+    } else {
+        while (at < data.len) : (at += 1) {
+            if (data[at] >= 0x80) break;
+        } else return data;
+    }
     if (std.unicode.utf8ValidateSlice(data)) return data;
     var out: std.ArrayList(u8) = .empty;
     var needed: usize = 0;
     var codepoint: u32 = 0;
     var lower: u8 = 0x80;
     var upper: u8 = 0xBF;
-    var at: usize = 0;
+    at = 0;
     while (at < data.len) {
         const byte = data[at];
         if (needed == 0) {
@@ -259,28 +271,63 @@ fn lossyUtf8(allocator: std.mem.Allocator, data: []const u8) ![]const u8 {
 /// Other failures return null with takeError() set. Scheme/bare
 /// virtual ids still probe the filesystem, exactly as the host
 /// did: a real file by that name loads, a miss is null.
-/// Profiled under rpc_load (metric name retained from the RPC
-/// era; it now measures native reads).
+/// Profiled under file_load: native open/read/close plus
+/// UTF-8 validation, cumulative across discovery threads (so
+/// it can exceed wall time; it is not host RPC).
+var root_dir_mutex: std.Io.Mutex = .init;
+var root_dir_cached: ?std.Io.Dir = null;
+var root_dir_root: []const u8 = "";
+
+/// Cached handle for the build root, so loading a module is an
+/// openat relative to the root instead of a full absolute-path
+/// traversal (and a path.resolve allocation) per file. The root
+/// is fixed within a build; a different root closes and
+/// reopens. The returned handle is used outside the lock —
+/// safe because the root cannot change while a build runs.
+fn rootDir(root: []const u8) ?std.Io.Dir {
+    root_dir_mutex.lockUncancelable(io());
+    defer root_dir_mutex.unlock(io());
+    if (root_dir_cached) |dir| {
+        if (std.mem.eql(u8, root_dir_root, root)) return dir;
+        dir.close(io());
+        root_dir_cached = null;
+    }
+    const dir = std.Io.Dir.openDirAbsolute(io(), root, .{}) catch return null;
+    root_dir_root = std.heap.smp_allocator.dupe(u8, root) catch "";
+    root_dir_cached = dir;
+    return dir;
+}
+
 pub fn loadFile(allocator: std.mem.Allocator, root: []const u8, path: []const u8) ?[]const u8 {
     const start = profile.begin();
-    defer profile.end(.rpc_load, start);
+    defer profile.end(.file_load, start);
     if (std.mem.indexOfScalar(u8, path, 0) != null) return null;
-    const abs = std.fs.path.resolve(allocator, &.{ root, path }) catch {
-        pending_error = "out of memory";
-        return null;
-    };
-    const data = std.Io.Dir.cwd().readFileAlloc(io(), abs, allocator, .unlimited) catch |err| switch (err) {
+    const absolute = std.fs.path.isAbsolute(path);
+    const root_handle = if (absolute) null else rootDir(root);
+    const dir = root_handle orelse std.Io.Dir.cwd();
+    const sub_path = if (absolute or root_handle != null)
+        path
+    else
+        std.fs.path.resolve(allocator, &.{ root, path }) catch {
+            pending_error = "out of memory";
+            return null;
+        };
+    const data = dir.readFileAlloc(io(), sub_path, allocator, .unlimited) catch |err| switch (err) {
         error.FileNotFound, error.NotDir, error.IsDir => return null,
         error.OutOfMemory => {
             pending_error = "out of memory";
             return null;
         },
         else => {
+            const abs = if (absolute)
+                path
+            else
+                std.fs.path.resolve(allocator, &.{ root, path }) catch path;
             pending_error = ioErrorMessage(allocator, "load", path, err, "open", abs);
             return null;
         },
     };
-    profile.addBytes(.rpc_load, data.len);
+    profile.addBytes(.file_load, data.len);
     return lossyUtf8(allocator, data) catch {
         pending_error = "out of memory";
         return null;
@@ -293,7 +340,7 @@ pub fn loadFile(allocator: std.mem.Allocator, root: []const u8, path: []const u8
 /// null on success. The parent mkdir is only attempted after an
 /// ENOENT open (the common case is an existing outDir), matching
 /// the host's mkdir-recursive + writeFile outcome without the
-/// per-file mkdir. Profiled under rpc_write (see loadFile).
+/// per-file mkdir. Profiled under file_write.
 pub fn writeFile(
     allocator: std.mem.Allocator,
     root: []const u8,
@@ -301,8 +348,8 @@ pub fn writeFile(
     contents: []const u8,
 ) ?[]const u8 {
     const start = profile.begin();
-    defer profile.end(.rpc_write, start);
-    profile.addBytes(.rpc_write, contents.len);
+    defer profile.end(.file_write, start);
+    profile.addBytes(.file_write, contents.len);
     if (std.mem.indexOfScalar(u8, path, 0) != null) {
         return ioErrorMessage(allocator, "write", path, error.BadPathName, "open", path);
     }

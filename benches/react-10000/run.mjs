@@ -36,8 +36,8 @@ function oneBuild(env) {
 
 // Parse `jundle-profile core|host key=value ...` lines into a
 // phase table, slowest first. file_load/file_write are native
-// core I/O (profile keys rpc_load/rpc_write, retained from the
-// RPC era); plugin RPC is host.rpc_P / core.rpc_plugin.
+// core I/O, cumulative across threads; plugin RPC is
+// host.rpc_P / core.rpc_plugin.
 function printPhaseProfile() {
   const { ms, stderr } = oneBuild({ JUNDLE_PROFILE: "1" });
   const metrics = new Map();
@@ -54,8 +54,6 @@ function printPhaseProfile() {
     return;
   }
   const labels = {
-    "core.rpc_load": "core.file_load",
-    "core.rpc_write": "core.file_write",
     "host.rpc_P": "host.plugin_rpc",
   };
   const rows = [...metrics.entries()]
