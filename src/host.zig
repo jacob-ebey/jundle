@@ -21,6 +21,7 @@
 //! Core -> host final: 'M' [manifestJson] or 'E' [errorMessage].
 
 const std = @import("std");
+const profile = @import("profile.zig");
 
 var stdin_file: ?std.Io.File = null;
 var stdout_file: ?std.Io.File = null;
@@ -103,6 +104,17 @@ pub fn takeError() ?[]const u8 {
 /// The host may take arbitrarily long (async plugin hooks); the
 /// read simply blocks.
 fn request(allocator: std.mem.Allocator, tag: u8, fields: []const []const u8) ?[]const u8 {
+    const start = profile.begin();
+    defer {
+        profile.end(.rpc_total, start);
+        profile.end(switch (tag) {
+            'L' => .rpc_load,
+            'P' => .rpc_plugin,
+            'S' => .rpc_resolve,
+            'R' => .rpc_create_resolver,
+            else => .rpc_total,
+        }, start);
+    }
     writeFrame(tag, fields) catch return null;
     const frame = readFrame(allocator) catch return null;
     if (frame.tag == 'n') return null;
@@ -119,6 +131,9 @@ pub fn loadFile(allocator: std.mem.Allocator, path: []const u8) ?[]const u8 {
 }
 
 pub fn writeFile(path: []const u8, contents: []const u8) void {
+    const start = profile.begin();
+    defer profile.end(.rpc_write, start);
+    profile.addBytes(.rpc_write, contents.len);
     writeFrame('W', &.{ path, contents }) catch {};
 }
 

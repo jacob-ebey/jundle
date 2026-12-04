@@ -28,16 +28,101 @@ const Allocator = std.mem.Allocator;
 const NodeIndex = ast.NodeIndex;
 
 const host = @import("host.zig");
+const profile = @import("profile.zig");
 
 // ---------------------------------------------------------------------
 // Arena + errors
 // ---------------------------------------------------------------------
 
 var arena_state: ?std.heap.ArenaAllocator = null;
-var last_error: []const u8 = "";
+threadlocal var last_error: []const u8 = "";
+
+/// Per-worker arenas for parallel stages. Objects allocated by a
+/// worker (chunk names, analyses, emitted code) outlive the join,
+/// so arenas are retained until the next build resets them.
+threadlocal var worker_arena: ?*std.heap.ArenaAllocator = null;
+var worker_arenas: std.ArrayList(*std.heap.ArenaAllocator) = .empty;
+var worker_arenas_mutex: std.atomic.Mutex = .unlocked;
 
 fn alloc() Allocator {
+    if (worker_arena) |arena| return arena.allocator();
     return arena_state.?.allocator();
+}
+
+/// Run `func(ctx, index)` for index in [0, count) on a thread pool
+/// (sequentially when threads=1). Tasks must write only disjoint
+/// slots / per-module state; results are therefore identical to
+/// the sequential loop regardless of scheduling. On error, the
+/// lowest-index failure wins, matching sequential order.
+fn parallelFor(
+    count: usize,
+    ctx: anytype,
+    comptime func: fn (@TypeOf(ctx), usize) BuildError!void,
+) BuildError!void {
+    const workers = @min(workerCount(), count);
+    if (workers <= 1) {
+        for (0..count) |index| try func(ctx, index);
+        return;
+    }
+    const errors = try alloc().alloc(?BuildError, count);
+    @memset(errors, null);
+    const messages = try alloc().alloc([]const u8, count);
+    @memset(messages, "");
+    const Shared = struct {
+        ctx: @TypeOf(ctx),
+        count: usize,
+        next: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+        stopped: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        errors: []?BuildError,
+        messages: [][]const u8,
+
+        fn run(shared: *@This()) void {
+            const arena = std.heap.smp_allocator.create(std.heap.ArenaAllocator) catch return;
+            arena.* = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+            {
+                while (!worker_arenas_mutex.tryLock()) std.Thread.yield() catch {};
+                defer worker_arenas_mutex.unlock();
+                worker_arenas.append(std.heap.smp_allocator, arena) catch {};
+            }
+            worker_arena = arena;
+            defer worker_arena = null;
+            while (!shared.stopped.load(.monotonic)) {
+                const index = shared.next.fetchAdd(1, .monotonic);
+                if (index >= shared.count) return;
+                func(shared.ctx, index) catch |err| {
+                    shared.errors[index] = err;
+                    shared.messages[index] = last_error;
+                    shared.stopped.store(true, .monotonic);
+                    return;
+                };
+            }
+        }
+    };
+    var shared = Shared{
+        .ctx = ctx,
+        .count = count,
+        .errors = errors,
+        .messages = messages,
+    };
+    var threads: std.ArrayList(?std.Thread) = .empty;
+    for (0..workers) |_| {
+        const thread = std.Thread.spawn(.{}, Shared.run, .{&shared}) catch null;
+        try threads.append(alloc(), thread);
+    }
+    // Spawn failures run on this thread rather than failing the
+    // build; the atomic queue keeps work disjoint either way.
+    for (threads.items) |thread| {
+        if (thread == null) Shared.run(&shared);
+    }
+    for (threads.items) |thread| {
+        if (thread) |t| t.join();
+    }
+    for (errors, 0..) |maybe_error, index| {
+        if (maybe_error) |err| {
+            last_error = messages[index];
+            return err;
+        }
+    }
 }
 
 pub fn errorMessage() []const u8 {
@@ -68,7 +153,7 @@ const DiagContext = struct {
     source: []const u8,
     span: ast.Span,
 };
-var diag_context: ?DiagContext = null;
+threadlocal var diag_context: ?DiagContext = null;
 
 fn locationOf(file: []const u8, source: []const u8, span: ast.Span) []const u8 {
     var line: usize = 1;
@@ -123,6 +208,28 @@ fn oom(err: anyerror) BuildError {
     }
     last_error = "out of memory";
     return error.OutOfMemory;
+}
+
+// Profiled wrappers around the hot yuku entry points.
+fn parseTree(source: []const u8, options: parser.Options) Allocator.Error!ast.Tree {
+    const start = profile.begin();
+    defer profile.end(.parse, start);
+    profile.addBytes(.parse, source.len);
+    return parser.parse(std.heap.smp_allocator, source, options);
+}
+
+fn analyzeSemantic(tree: *ast.Tree) Allocator.Error!parser.semantic.Semantic {
+    const start = profile.begin();
+    defer profile.end(.semantic, start);
+    return parser.semantic.analyze(tree, .{ .check = false });
+}
+
+fn generateCode(tree: *ast.Tree, options: parser.codegen.Options) Allocator.Error!parser.codegen.Result {
+    const start = profile.begin();
+    defer profile.end(.codegen, start);
+    const result = try parser.codegen.generate(alloc(), tree, options);
+    profile.addBytes(.codegen, result.code.len);
+    return result;
 }
 
 // ---------------------------------------------------------------------
@@ -182,6 +289,15 @@ const Config = struct {
     module_side_effects: ?bool = null,
     /// tsconfig compilerOptions.esModuleInterop (host-read).
     es_module_interop: bool = false,
+    /// Worker threads for independent stages; 0 = auto (CPU count).
+    threads: usize = 0,
+    /// Which user-plugin hooks exist; absent hooks never cross RPC.
+    plugin_hooks: struct {
+        resolve: bool = true,
+        load: bool = true,
+        transform: bool = true,
+        module_side_effects: bool = true,
+    } = .{},
 };
 
 var config: Config = undefined;
@@ -432,6 +548,19 @@ fn parseConfig(root: Json) BuildError!Config {
         .plugins = plugins.items,
         .treeshake = jsonBool(jsonGet(root, "treeshake"), true),
         .es_module_interop = jsonBool(jsonGet(root, "esModuleInterop"), false),
+        .threads = if (jsonGet(root, "threads")) |v|
+            if (v == .integer and v.integer > 0) @intCast(v.integer) else 0
+        else
+            0,
+        .plugin_hooks = blk: {
+            const hooks = jsonGet(root, "pluginHooks");
+            break :blk .{
+                .resolve = jsonBool(jsonGet(hooks orelse .null, "resolve"), true),
+                .load = jsonBool(jsonGet(hooks orelse .null, "load"), true),
+                .transform = jsonBool(jsonGet(hooks orelse .null, "transform"), true),
+                .module_side_effects = jsonBool(jsonGet(hooks orelse .null, "moduleSideEffects"), true),
+            };
+        },
         .module_side_effects = if (jsonGet(root, "moduleSideEffects")) |v|
             if (v == .bool) v.bool else null
         else
@@ -953,6 +1082,17 @@ fn hostLoad(path: []const u8) BuildError!?[]const u8 {
 /// response frame. A hook throw/rejection arrives as an 'e' frame
 /// and becomes a build error with the host's detailed message.
 fn hostPlugin(hook: []const u8, payload: []const u8) BuildError!?[]const u8 {
+    const present = if (std.mem.eql(u8, hook, "resolve"))
+        config.plugin_hooks.resolve
+    else if (std.mem.eql(u8, hook, "load"))
+        config.plugin_hooks.load
+    else if (std.mem.eql(u8, hook, "transform"))
+        config.plugin_hooks.transform
+    else if (std.mem.eql(u8, hook, "moduleSideEffects"))
+        config.plugin_hooks.module_side_effects
+    else
+        true;
+    if (!present) return null;
     const result = host.runPluginHooks(alloc(), hook, payload);
     if (host.takeError()) |message| return fail("{s}", .{message});
     return result;
@@ -1120,6 +1260,32 @@ fn resolveSpecifier(
     importer: []const u8,
     attrs: ImportAttrs,
 ) BuildError!Resolved {
+    // Without plugin resolve hooks resolution is pure within a
+    // build; cache it (prefetch + sequential DFS share results).
+    if (config.plugin_hooks.resolve) {
+        return resolveSpecifierUncached(bundle, env, spec, importer, attrs);
+    }
+    const key = try std.fmt.allocPrint(alloc(), "{d}\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}", .{
+        bundle,
+        env orelse "",
+        spec,
+        importer,
+        attrs.type_ orelse "",
+        attrs.env orelse "",
+    });
+    if (resolve_cache.get(key)) |cached| return cached;
+    const resolved = try resolveSpecifierUncached(bundle, env, spec, importer, attrs);
+    try resolve_cache.put(key, resolved);
+    return resolved;
+}
+
+fn resolveSpecifierUncached(
+    bundle: usize,
+    env: ?[]const u8,
+    spec: []const u8,
+    importer: []const u8,
+    attrs: ImportAttrs,
+) BuildError!Resolved {
     const resolution = resolutionFor(bundle, env);
     if (try isExternal(resolution, spec)) {
         return .{ .external = true, .id = spec, .module_type = .external };
@@ -1245,7 +1411,7 @@ fn cloneSubtree(tree: *ast.Tree, src: *ast.Tree, index: NodeIndex) BuildError!No
 /// Parse generated source and clone its top-level statements into
 /// `tree`, returning the cloned statement indices.
 fn cloneGenerated(tree: *ast.Tree, source: []const u8) BuildError![]const NodeIndex {
-    var generated = parser.parse(alloc(), source, .{
+    var generated = parseTree(source, .{
         .lang = .js,
         .source_type = .module,
         .preserve_parens = false,
@@ -1324,7 +1490,7 @@ fn exportBinding(
 // ---------------------------------------------------------------------
 
 fn analyzeRecords(tree: *ast.Tree) BuildError!parser.semantic.module_record.Records {
-    const semantic = parser.semantic.analyze(tree, .{ .check = false }) catch |err| return oom(err);
+    const semantic = analyzeSemantic(tree) catch |err| return oom(err);
     return parser.semantic.module_record.collect(tree, &semantic) catch |err| return oom(err);
 }
 
@@ -1350,6 +1516,149 @@ fn validateJsonModule(file: []const u8, source: []const u8) BuildError!void {
             if (token == .end_of_document) break;
         }
         return fail("{s}: invalid JSON module: the file contents are not valid JSON.", .{file});
+    };
+}
+
+const Prepared = struct {
+    tree: *ast.Tree,
+    source: []const u8,
+    effective_type: ModuleType,
+    synthetic_type: ?ModuleType = null,
+    was_commonjs: bool = false,
+    err: ?BuildError = null,
+    message: []const u8 = "",
+};
+
+var prepared_cache: std.StringHashMap(Prepared) = undefined;
+var resolve_cache: std.StringHashMap(Resolved) = undefined;
+
+/// Parse + define + plugin pipeline for one module, without
+/// touching graph state. Safe to run on a worker thread when no
+/// user transform hook exists (the only RPC in the pipeline);
+/// speculative sibling preparation uses that to parallelize
+/// graph loading while node creation stays sequential DFS.
+fn prepareModule(
+    bundle: usize,
+    env: ?[]const u8,
+    file: []const u8,
+    variant: ?[]const u8,
+    source_in: []const u8,
+    effective_in: ModuleType,
+) BuildError!Prepared {
+    var source = source_in;
+    var effective_type = effective_in;
+    var synthetic_type_out: ?ModuleType = null;
+    var was_commonjs = false;
+    // JSON/text synthetic modules: default export only. The type
+    // attribute wins over extension and resolved type; a plugin
+    // load hook may also declare json/text. JSON goes through
+    // JSON.parse at runtime so semantics match ParseJSONModule
+    // exactly (e.g. "__proto__" is an own property, not a
+    // prototype mutation, as an object literal would do).
+    const synthetic: ?ModuleType = if (variant) |v|
+        std.meta.stringToEnum(ModuleType, v)
+    else if (effective_type == .json or effective_type == .text)
+        effective_type
+    else
+        null;
+    if (synthetic) |synthetic_type| {
+        synthetic_type_out = synthetic_type;
+        if (synthetic_type == .json) {
+            try validateJsonModule(file, source);
+            source = try std.fmt.allocPrint(
+                alloc(),
+                "export default JSON.parse({s});\n",
+                .{try jsonStringLiteral(source)},
+            );
+        } else {
+            source = try std.fmt.allocPrint(
+                alloc(),
+                "export default {s};\n",
+                .{try jsonStringLiteral(source)},
+            );
+        }
+        effective_type = .module;
+    } else if (std.mem.endsWith(u8, file, ".css")) {
+        // Matches jundle-js today: CSS parses to an empty program.
+        // A real CSS module type is future work (flagged in report).
+        source = "";
+        effective_type = .module;
+    }
+
+    const tree = try alloc().create(ast.Tree);
+    tree.* = parseTree(source, .{
+        .lang = if (synthetic != null) .js else .fromPath(file),
+        .source_type = .module,
+        .preserve_parens = false,
+    }) catch |err| return oom(err);
+
+    try checkParseDiagnostics(file, source, tree);
+
+    // Define fold, core, before plugins (PORT.md §0/§2).
+    {
+        const start = profile.begin();
+        defer profile.end(.define, start);
+        _ = transforms.applyDefines(tree, config.bundles[bundle].define) catch |err| return oom(err);
+    }
+
+    // Plugin pipeline in order. Built-ins run in Zig; unknown
+    // plugins may provide a source transform via the host hook.
+    for (config.plugins) |plugin| {
+        if (std.mem.eql(u8, plugin.name, "jundle:cjs-to-esm")) {
+            if (effective_type == .commonjs) {
+                {
+                    const start = profile.begin();
+                    defer profile.end(.cjs, start);
+                    cjs.convert(tree, .{
+                        .synthetic_default = config.es_module_interop,
+                    }) catch |err| return oom(err);
+                }
+                effective_type = .module;
+                was_commonjs = true;
+            }
+        } else if (std.mem.eql(u8, plugin.name, "jundle:react")) {
+            // Asset transforms run in buildParsedModule, where
+            // directive/context are known.
+        } else if (config.plugin_hooks.transform) {
+            var payload: std.ArrayList(u8) = .empty;
+            const writer = bufWriter(&payload);
+            try writer.writeAll("{\"plugin\":");
+            try jsonEscape(writer, plugin.name);
+            try writer.writeAll(",\"id\":");
+            try jsonEscape(writer, file);
+            try writer.writeAll(",\"moduleType\":");
+            try jsonEscape(writer, @tagName(effective_type));
+            try writer.writeAll(",\"environment\":");
+            if (env) |e| try jsonEscape(writer, e) else try writer.writeAll("null");
+            try writer.writeAll(",\"bundleName\":");
+            try jsonEscape(writer, config.bundles[bundle].name);
+            try writer.writeAll("}\n");
+            // Current source: printed tree (define already applied).
+            const printed = generateCode(tree, .{}) catch |err| return oom(err);
+            try writer.writeAll(printed.code);
+            if (try hostPlugin("transform", payload.items)) |result| {
+                // Result: "<moduleType>\n<source>".
+                const nl = std.mem.indexOfScalar(u8, result, '\n') orelse
+                    return fail("plugin transform hook returned malformed result for {s}", .{file});
+                effective_type = std.meta.stringToEnum(ModuleType, result[0..nl]) orelse
+                    return fail("plugin transform hook returned unknown moduleType \"{s}\" for {s}", .{ result[0..nl], file });
+                const transformed = result[nl + 1 ..];
+                tree.* = parseTree(transformed, .{
+                    .lang = .fromPath(file),
+                    .source_type = .module,
+                    .preserve_parens = false,
+                }) catch |err| return oom(err);
+                source = transformed;
+            }
+        }
+    }
+
+    return .{
+        .tree = tree,
+        .source = source,
+        .effective_type = effective_type,
+        .synthetic_type = synthetic_type_out,
+        .was_commonjs = was_commonjs,
     };
 }
 
@@ -1407,6 +1716,39 @@ fn loadAndTransform(
         );
     }
 
+    // Speculatively prepared sibling (see prefetchSiblings)?
+    const prepared_key = try keyOfVariant(bundle, env, file, variant);
+    if (prepared_cache.fetchRemove(prepared_key)) |entry| {
+        const prepared = entry.value;
+        if (prepared.err) |err| {
+            last_error = prepared.message;
+            return err;
+        }
+        if (modulePtr(index)) |module| {
+            module.synthetic_type = prepared.synthetic_type;
+            module.was_commonjs = prepared.was_commonjs;
+            module.tree = prepared.tree;
+            module.source = prepared.source;
+        }
+        if (prepared.effective_type == .commonjs) {
+            return fail(
+                "\"{s}\" is a CommonJS module, but the cjsToEsm plugin is not enabled. " ++
+                    "Add cjsToEsm() from \"jundle/plugins/cjs-to-esm\" to the plugins array " ++
+                    "to bundle CommonJS modules, or mark it external.",
+                .{file},
+            );
+        }
+        if (prepared.effective_type != .module) {
+            return fail("Module type {s} not supported for {s}", .{ @tagName(prepared.effective_type), file });
+        }
+        var child_chain: std.ArrayList(usize) = .empty;
+        for (chain) |ancestor| try child_chain.append(alloc(), ancestor);
+        try child_chain.append(alloc(), index);
+        try buildParsedModule(index, bundle, env, file, child_chain.items, false);
+        if (modulePtr(index)) |module| module.state = .done;
+        return index;
+    }
+
     // Load source.
     var source: []const u8 = undefined;
     var effective_type = module_type;
@@ -1447,102 +1789,14 @@ fn loadAndTransform(
         };
     }
 
-    // JSON/text synthetic modules: default export only. The type
-    // attribute wins over extension and resolved type; a plugin
-    // load hook may also declare json/text. JSON goes through
-    // JSON.parse at runtime so semantics match ParseJSONModule
-    // exactly (e.g. "__proto__" is an own property, not a
-    // prototype mutation, as an object literal would do).
-    const synthetic: ?ModuleType = if (variant) |v|
-        std.meta.stringToEnum(ModuleType, v)
-    else if (effective_type == .json or effective_type == .text)
-        effective_type
-    else
-        null;
-    if (synthetic) |synthetic_type| {
-        if (modulePtr(index)) |module| module.synthetic_type = synthetic_type;
-        if (synthetic_type == .json) {
-            try validateJsonModule(file, source);
-            source = try std.fmt.allocPrint(
-                alloc(),
-                "export default JSON.parse({s});\n",
-                .{try jsonStringLiteral(source)},
-            );
-        } else {
-            source = try std.fmt.allocPrint(
-                alloc(),
-                "export default {s};\n",
-                .{try jsonStringLiteral(source)},
-            );
-        }
-        effective_type = .module;
-    } else if (std.mem.endsWith(u8, file, ".css")) {
-        // Matches jundle-js today: CSS parses to an empty program.
-        // A real CSS module type is future work (flagged in report).
-        source = "";
-        effective_type = .module;
+    const prepared = try prepareModule(bundle, env, file, variant, source, effective_type);
+    source = prepared.source;
+    effective_type = prepared.effective_type;
+    const tree = prepared.tree;
+    if (modulePtr(index)) |module| {
+        module.synthetic_type = prepared.synthetic_type;
+        module.was_commonjs = prepared.was_commonjs;
     }
-
-    const tree = try alloc().create(ast.Tree);
-    tree.* = parser.parse(alloc(), source, .{
-        .lang = if (synthetic != null) .js else .fromPath(file),
-        .source_type = .module,
-        .preserve_parens = false,
-    }) catch |err| return oom(err);
-
-    try checkParseDiagnostics(file, source, tree);
-
-    // Define fold, core, before plugins (PORT.md §0/§2).
-    _ = transforms.applyDefines(tree, config.bundles[bundle].define) catch |err| return oom(err);
-
-    // Plugin pipeline in order. Built-ins run in Zig; unknown
-    // plugins may provide a source transform via the host hook.
-    for (config.plugins) |plugin| {
-        if (std.mem.eql(u8, plugin.name, "jundle:cjs-to-esm")) {
-            if (effective_type == .commonjs) {
-                cjs.convert(tree, .{
-                    .synthetic_default = config.es_module_interop,
-                }) catch |err| return oom(err);
-                effective_type = .module;
-                if (modulePtr(index)) |module| module.was_commonjs = true;
-            }
-        } else if (std.mem.eql(u8, plugin.name, "jundle:react")) {
-            // Asset transforms run in buildParsedModule, where
-            // directive/context are known.
-        } else {
-            var payload: std.ArrayList(u8) = .empty;
-            const writer = bufWriter(&payload);
-            try writer.writeAll("{\"plugin\":");
-            try jsonEscape(writer, plugin.name);
-            try writer.writeAll(",\"id\":");
-            try jsonEscape(writer, file);
-            try writer.writeAll(",\"moduleType\":");
-            try jsonEscape(writer, @tagName(effective_type));
-            try writer.writeAll(",\"environment\":");
-            if (env) |e| try jsonEscape(writer, e) else try writer.writeAll("null");
-            try writer.writeAll(",\"bundleName\":");
-            try jsonEscape(writer, config.bundles[bundle].name);
-            try writer.writeAll("}\n");
-            // Current source: printed tree (define already applied).
-            const printed = parser.codegen.generate(alloc(), tree, .{}) catch |err| return oom(err);
-            try writer.writeAll(printed.code);
-            if (try hostPlugin("transform", payload.items)) |result| {
-                // Result: "<moduleType>\n<source>".
-                const nl = std.mem.indexOfScalar(u8, result, '\n') orelse
-                    return fail("plugin transform hook returned malformed result for {s}", .{file});
-                effective_type = std.meta.stringToEnum(ModuleType, result[0..nl]) orelse
-                    return fail("plugin transform hook returned unknown moduleType \"{s}\" for {s}", .{ result[0..nl], file });
-                const transformed = result[nl + 1 ..];
-                tree.* = parser.parse(alloc(), transformed, .{
-                    .lang = .fromPath(file),
-                    .source_type = .module,
-                    .preserve_parens = false,
-                }) catch |err| return oom(err);
-                source = transformed;
-            }
-        }
-    }
-
     if (effective_type == .commonjs) {
         return fail(
             "\"{s}\" is a CommonJS module, but the cjsToEsm plugin is not enabled. " ++
@@ -1922,10 +2176,14 @@ fn buildParsedModule(
     const tree = modulePtr(index).?.tree.?;
     try checkErasable(index, file);
     // JSX + desugar always both run (PORT.md §10.4 fix).
-    _ = transforms.transformJsx(tree) catch |err| switch (err) {
-        error.OutOfMemory => return oom(error.OutOfMemory),
-        error.InvalidJsx => return fail("Invalid JSX in {s}", .{file}),
-    };
+    {
+        const start = profile.begin();
+        defer profile.end(.jsx, start);
+        _ = transforms.transformJsx(tree) catch |err| switch (err) {
+            error.OutOfMemory => return oom(error.OutOfMemory),
+            error.InvalidJsx => return fail("Invalid JSX in {s}", .{file}),
+        };
+    }
     try desugarNamespaceExports(tree);
 
     // Directive scan: sequential, first routing directive wins.
@@ -2114,7 +2372,7 @@ fn registerServerReferences(index: usize) BuildError!void {
         if (changed) try setBody(tree, body.items);
     }
     const records = try analyzeRecords(tree);
-    const semantic = parser.semantic.analyze(tree, .{ .check = false }) catch |err| return oom(err);
+    const semantic = analyzeSemantic(tree) catch |err| return oom(err);
     const plugin = reactPlugin().?;
     var out: std.ArrayList(u8) = .empty;
     const writer = bufWriter(&out);
@@ -2220,7 +2478,7 @@ fn routeCrossContext(
         else
             try serverReferenceSource(plugin, file, split);
         const tree = try alloc().create(ast.Tree);
-        tree.* = parser.parse(alloc(), generated, .{
+        tree.* = parseTree(generated, .{
             .lang = .js,
             .source_type = .module,
             .preserve_parens = false,
@@ -2232,10 +2490,14 @@ fn routeCrossContext(
         }
         // Generated code: JSX + desugar both run (§10.4 fix), no
         // directive scan / define / plugin pipeline.
-        _ = transforms.transformJsx(tree) catch |err| switch (err) {
-            error.OutOfMemory => return oom(error.OutOfMemory),
-            error.InvalidJsx => return fail("Invalid JSX in generated reference for {s}", .{file}),
-        };
+        {
+            const start = profile.begin();
+            defer profile.end(.jsx, start);
+            _ = transforms.transformJsx(tree) catch |err| switch (err) {
+                error.OutOfMemory => return oom(error.OutOfMemory),
+                error.InvalidJsx => return fail("Invalid JSX in generated reference for {s}", .{file}),
+            };
+        }
         try desugarNamespaceExports(tree);
         try internPlaceholders(index);
         try linkModule(index, bundle, env, file, chain);
@@ -2721,6 +2983,126 @@ fn assetTransform(
 // Linking (PORT.md §2)
 // ---------------------------------------------------------------------
 
+/// Speculatively parse/transform static-import siblings in
+/// parallel. Node creation and linking stay sequential DFS in
+/// import order, so output is identical; this only warms the
+/// resolve/load/prepared caches. Disabled when user plugin
+/// resolve/load/transform hooks exist (their call order is
+/// observable), and errors are swallowed here — the sequential
+/// path reproduces them in DFS order with diagnostics.
+fn prefetchSiblings(
+    index: usize,
+    bundle: usize,
+    env: ?[]const u8,
+    file: []const u8,
+    tree: *ast.Tree,
+    records: parser.semantic.module_record.Records,
+) void {
+    if (workerCount() <= 1) return;
+    if (config.plugin_hooks.resolve or config.plugin_hooks.load or
+        config.plugin_hooks.transform) return;
+    const Job = struct {
+        key: []const u8,
+        env: ?[]const u8,
+        file: []const u8,
+        module_type: ModuleType,
+        type_attr: ?[]const u8,
+        source: []const u8,
+        prepared: ?Prepared = null,
+    };
+    var jobs: std.ArrayList(Job) = .empty;
+    var seen = std.StringHashMap(void).init(alloc());
+    var total_bytes: usize = 0;
+    for (bodyOf(tree)) |stmt| {
+        const decl = switch (tree.data(stmt)) {
+            .import_declaration => |d| d,
+            else => continue,
+        };
+        var all_type_only = true;
+        var has_records = false;
+        for (records.imports) |record| {
+            if (record.kind == .augmentation or record.kind == .dynamic or
+                record.kind == .require) continue;
+            const matches = record.node == stmt or blk: {
+                for (tree.extra(decl.specifiers)) |spec_node| {
+                    if (spec_node == record.node) break :blk true;
+                }
+                break :blk false;
+            };
+            if (!matches) continue;
+            has_records = true;
+            if (!record.type_only) all_type_only = false;
+        }
+        if (!has_records or all_type_only) continue;
+        const spec = nodeName(tree, decl.source);
+        if (parseKey(spec) != null) continue;
+        const attrs = importAttributes(tree, stmt);
+        validateTypeAttr(attrs, file, modulePtr(index).?.source) catch continue;
+        const effective_env = attrs.env orelse env;
+        manifestGate(spec, bundle, effective_env) catch continue;
+        diag_context = .{ .file = file, .source = modulePtr(index).?.source, .span = tree.span(decl.source) };
+        const resolved = resolveSpecifier(bundle, effective_env, spec, file, attrs) catch {
+            diag_context = null;
+            continue;
+        };
+        diag_context = null;
+        if (resolved.external or isManifestSpecifier(resolved.id)) continue;
+        if (attrs.type_ == null and resolved.module_type == .json) continue;
+        const variant: ?[]const u8 = attrs.type_ orelse switch (resolved.module_type) {
+            .json => "json",
+            .text => "text",
+            else => null,
+        };
+        const key = keyOfVariant(bundle, effective_env, resolved.id, variant) catch continue;
+        if (node_by_key.contains(key) or prepared_cache.contains(key) or
+            seen.contains(key)) continue;
+        seen.put(key, {}) catch continue;
+        const source = (hostLoad(resolved.id) catch continue) orelse continue;
+        total_bytes += source.len;
+        jobs.append(alloc(), .{
+            .key = key,
+            .env = effective_env,
+            .file = resolved.id,
+            .module_type = resolved.module_type,
+            .type_attr = attrs.type_,
+            .source = source,
+        }) catch continue;
+    }
+    if (jobs.items.len < 2 or total_bytes < 16384) return;
+    const Ctx = struct {
+        bundle: usize,
+        jobs: []Job,
+        fn run(ctx: @This(), i: usize) BuildError!void {
+            const job = &ctx.jobs[i];
+            const variant: ?[]const u8 = job.type_attr orelse switch (job.module_type) {
+                .json => "json",
+                .text => "text",
+                else => null,
+            };
+            job.prepared = prepareModule(
+                ctx.bundle,
+                job.env,
+                job.file,
+                variant,
+                job.source,
+                job.module_type,
+            ) catch |err| Prepared{
+                .tree = undefined,
+                .source = job.source,
+                .effective_type = job.module_type,
+                .err = err,
+                .message = last_error,
+            };
+        }
+    };
+    parallelFor(jobs.items.len, Ctx{ .bundle = bundle, .jobs = jobs.items }, Ctx.run) catch return;
+    for (jobs.items) |job| {
+        if (job.prepared) |prepared| {
+            prepared_cache.put(job.key, prepared) catch {};
+        }
+    }
+}
+
 fn linkModule(
     index: usize,
     bundle: usize,
@@ -2729,8 +3111,9 @@ fn linkModule(
     chain: []const usize,
 ) BuildError!void {
     const tree = modulePtr(index).?.tree.?;
-    const semantic = parser.semantic.analyze(tree, .{ .check = false }) catch |err| return oom(err);
+    const semantic = analyzeSemantic(tree) catch |err| return oom(err);
     const records = parser.semantic.module_record.collect(tree, &semantic) catch |err| return oom(err);
+    prefetchSiblings(index, bundle, env, file, tree, records);
 
     var refs: std.ArrayList(ImportRef) = .empty;
     var strip = std.AutoHashMap(NodeIndex, void).init(alloc());
@@ -3022,9 +3405,15 @@ fn topLevelStatementOf(
 
 fn getAnalysis(index: usize) BuildError!?*Analysis {
     if (analyses.get(index)) |cached| return cached;
+    const analysis = (try computeAnalysis(index)) orelse return null;
+    try analyses.put(index, analysis);
+    return analysis;
+}
+
+fn computeAnalysis(index: usize) BuildError!?*Analysis {
     const module = modulePtr(index) orelse return null;
     const tree = module.tree orelse return null;
-    const semantic = parser.semantic.analyze(tree, .{ .check = false }) catch |err| return oom(err);
+    const semantic = analyzeSemantic(tree) catch |err| return oom(err);
     const records = parser.semantic.module_record.collect(tree, &semantic) catch |err| return oom(err);
     const root_scope = semantic.scopeOf(tree.root);
     const body = bodyOf(tree);
@@ -3178,7 +3567,6 @@ fn getAnalysis(index: usize) BuildError!?*Analysis {
         .dynamic_target = dynamic_target,
         .default_export_stmt = default_export_stmt,
     };
-    try analyses.put(index, analysis);
     return analysis;
 }
 
@@ -3752,6 +4140,29 @@ const Shake = struct {
 };
 
 fn shake() BuildError!void {
+    // Precompute per-module analyses in parallel; the worklist
+    // itself stays sequential and deterministic.
+    if (workerCount() > 1) {
+        var indices: std.ArrayList(usize) = .empty;
+        for (nodes.items, 0..) |node, index| {
+            if (node.kind == .module and node.kind.module.tree != null) {
+                try indices.append(alloc(), index);
+            }
+        }
+        const slots = try alloc().alloc(?*Analysis, indices.items.len);
+        @memset(slots, null);
+        const Ctx = struct {
+            indices: []const usize,
+            slots: []?*Analysis,
+            fn run(ctx: @This(), i: usize) BuildError!void {
+                ctx.slots[i] = try computeAnalysis(ctx.indices[i]);
+            }
+        };
+        try parallelFor(indices.items.len, Ctx{ .indices = indices.items, .slots = slots }, Ctx.run);
+        for (indices.items, slots) |index, slot| {
+            if (slot) |analysis| try analyses.put(index, analysis);
+        }
+    }
     var state = Shake{
         .live_modules = std.AutoHashMap(usize, void).init(alloc()),
         .live_exports = std.AutoHashMap(usize, std.StringHashMap(void)).init(alloc()),
@@ -3819,11 +4230,32 @@ fn shake() BuildError!void {
         }
     }
 
-    for (nodes.items, 0..) |node, index| {
-        if (node.kind != .module) continue;
-        if (modulePtr(index).?.dropped) continue;
-        if (!state.live_modules.contains(index) and !state.keep_modules.contains(index)) continue;
-        try eliminate(&state, index);
+    {
+        var indices: std.ArrayList(usize) = .empty;
+        for (nodes.items, 0..) |node, index| {
+            if (node.kind != .module) continue;
+            if (modulePtr(index).?.dropped) continue;
+            if (!state.live_modules.contains(index) and !state.keep_modules.contains(index)) continue;
+            try indices.append(alloc(), index);
+        }
+        const deferred = try alloc().alloc([]const ImportRef, indices.items.len);
+        const Ctx = struct {
+            state: *Shake,
+            indices: []const usize,
+            deferred: [][]const ImportRef,
+            fn run(ctx: @This(), i: usize) BuildError!void {
+                try eliminate(ctx.state, ctx.indices[i], &ctx.deferred[i]);
+            }
+        };
+        try parallelFor(
+            indices.items.len,
+            Ctx{ .state = &state, .indices = indices.items, .deferred = deferred },
+            Ctx.run,
+        );
+        // Dependents relink sequentially in node order.
+        for (indices.items, deferred) |index, imports| {
+            try setImports(index, imports);
+        }
     }
 }
 
@@ -4019,8 +4451,9 @@ fn declaredNames(tree: *ast.Tree, decl: NodeIndex) BuildError![]const []const u8
     return names.items;
 }
 
-fn eliminate(state: *Shake, index: usize) BuildError!void {
+fn eliminate(state: *Shake, index: usize, deferred_imports: ?*[]const ImportRef) BuildError!void {
     const module = modulePtr(index) orelse return;
+    if (deferred_imports) |slot| slot.* = module.imports;
     const tree = module.tree.?;
     if (tree.diagnostics.items.len > 0) return;
     const analysis = (try getAnalysis(index)) orelse return;
@@ -4301,7 +4734,11 @@ fn eliminate(state: *Shake, index: usize) BuildError!void {
 
     try setBody(tree, new_body.items);
     modulePtr(index).?.exports = new_exports.items;
-    try setImports(index, new_imports.items);
+    if (deferred_imports) |slot| {
+        slot.* = new_imports.items;
+    } else {
+        try setImports(index, new_imports.items);
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -5006,9 +5443,9 @@ const ChunkNames = struct {
     }
 };
 
-var chunk_names: std.ArrayList(*ChunkNames) = .empty;
-var emit_semantics: std.AutoHashMap(usize, Semantic) = undefined;
-var emit_root_scopes: std.AutoHashMap(usize, ScopeId) = undefined;
+var chunk_names: []*ChunkNames = &.{};
+var emit_semantics: []?Semantic = &.{};
+var emit_root_scopes: []?ScopeId = &.{};
 
 /// Semantic model for naming/renaming. Reuses the shake analysis
 /// when present (node indices are stable under elimination; stale
@@ -5016,24 +5453,24 @@ var emit_root_scopes: std.AutoHashMap(usize, ScopeId) = undefined;
 /// analyzes fresh. Manifest modules are re-analyzed after their
 /// generated body replaces the placeholder (see below).
 fn moduleSemantic(index: usize) ?Semantic {
-    return emit_semantics.get(index);
+    return if (index < emit_semantics.len) emit_semantics[index] else null;
 }
 
 fn ensureSemantic(index: usize) BuildError!Semantic {
-    if (emit_semantics.get(index)) |semantic| return semantic;
+    if (emit_semantics[index]) |semantic| return semantic;
     const module = modulePtr(index).?;
     const tree = module.tree.?;
     const semantic = if (analyses.get(index)) |analysis|
         analysis.semantic
     else
-        parser.semantic.analyze(tree, .{ .check = false }) catch |err| return oom(err);
-    try emit_semantics.put(index, semantic);
-    try emit_root_scopes.put(index, semantic.scopeOf(tree.root));
+        analyzeSemantic(tree) catch |err| return oom(err);
+    emit_semantics[index] = semantic;
+    emit_root_scopes[index] = semantic.scopeOf(tree.root);
     return semantic;
 }
 
 fn rootSymbols(index: usize, semantic: Semantic) BuildError![]const SymbolId {
-    const root_scope = emit_root_scopes.get(index).?;
+    const root_scope = emit_root_scopes[index].?;
     var symbols: std.ArrayList(SymbolId) = .empty;
     for (semantic.symbols, 0..) |symbol, i| {
         if (symbol.scope != root_scope) continue;
@@ -5059,7 +5496,7 @@ fn assignChunkNames(chunk_index: usize) BuildError!void {
         try names.in_chunk.put(index, {});
         const semantic = try ensureSemantic(index);
         const tree = modulePtr(index).?.tree.?;
-        const root_scope = emit_root_scopes.get(index).?;
+        const root_scope = emit_root_scopes[index].?;
         var forbidden = std.StringHashMap(void).init(alloc());
         for (semantic.symbols) |symbol| {
             if (symbol.scope == root_scope) continue;
@@ -5079,7 +5516,7 @@ fn assignChunkNames(chunk_index: usize) BuildError!void {
         }
         try names.import_by_local.put(index, by_local);
     }
-    try chunk_names.append(alloc(), names);
+    chunk_names[chunk_index] = names;
 
     // Same-chunk importers per target module: an export binding's
     // wide name must be safe where it is aliased, not just where
@@ -5100,7 +5537,7 @@ fn assignChunkNames(chunk_index: usize) BuildError!void {
     for (chunk.modules) |index| {
         const module = modulePtr(index).?;
         const semantic = moduleSemantic(index).?;
-        const root_scope = emit_root_scopes.get(index).?;
+        const root_scope = emit_root_scopes[index].?;
         var avoid: std.ArrayList(usize) = .empty;
         try avoid.append(alloc(), index);
         if (importers_of.get(index)) |importers| {
@@ -5225,12 +5662,12 @@ fn sanitizedBase(file: []const u8) BuildError![]const u8 {
 /// to move).
 fn applyRenames(chunk_index: usize) BuildError!void {
     const chunk = chunks.items[chunk_index];
-    const names = chunk_names.items[chunk_index];
+    const names = chunk_names[chunk_index];
     for (chunk.modules) |index| {
         const module = modulePtr(index).?;
         const tree = module.tree.?;
         const semantic = moduleSemantic(index).?;
-        const root_scope = emit_root_scopes.get(index).?;
+        const root_scope = emit_root_scopes[index].?;
 
         const Pending = struct { symbol: SymbolId, wide: []const u8, original: []const u8 };
         var pending: std.ArrayList(Pending) = .empty;
@@ -5405,7 +5842,7 @@ fn facadeAddExport(
     name: []const u8,
     original: bool,
 ) BuildError!void {
-    const names = chunk_names.items[chunk_index];
+    const names = chunk_names[chunk_index];
     if (try names.wideForModuleExport(module_index, name)) |wide| {
         try facadeSet(chunk_index, if (original) name else wide, wide);
     } else if (!facadeHas(chunk_index, name)) {
@@ -5644,7 +6081,7 @@ fn generateManifestModules() BuildError!void {
             try writer.writeAll("};\n");
 
             const tree = try alloc().create(ast.Tree);
-            tree.* = parser.parse(alloc(), body.items, .{
+            tree.* = parseTree(body.items, .{
                 .lang = .js,
                 .source_type = .module,
                 .preserve_parens = false,
@@ -5657,8 +6094,8 @@ fn generateManifestModules() BuildError!void {
             // The shake analysis describes the placeholder stub;
             // naming must analyze the generated body.
             _ = analyses.remove(index);
-            _ = emit_semantics.remove(index);
-            _ = emit_root_scopes.remove(index);
+            emit_semantics[index] = null;
+            emit_root_scopes[index] = null;
         }
     }
 }
@@ -5975,7 +6412,7 @@ const SynthGroup = struct {
 fn rewriteDeclarations(chunk_index: usize, index: usize) BuildError!void {
     const module = modulePtr(index) orelse return;
     const tree = module.tree.?;
-    const names = chunk_names.items[chunk_index];
+    const names = chunk_names[chunk_index];
 
     // Dynamic import / require specifiers recorded at link time.
     var spec_it = module.specifier_nodes.iterator();
@@ -6102,7 +6539,7 @@ fn rewriteDeclarations(chunk_index: usize, index: usize) BuildError!void {
                             if (def_chunk != null and def_chunk.? == owner_chunk) return false;
                             var imported = imported_in;
                             const specifier: []const u8 = if (def_chunk) |dc| blk: {
-                                if (try chunk_names.items[dc].wideForModuleExport(
+                                if (try chunk_names[dc].wideForModuleExport(
                                     resolved.node,
                                     imported,
                                 )) |wide| imported = wide;
@@ -6213,7 +6650,7 @@ fn rewriteDeclarations(chunk_index: usize, index: usize) BuildError!void {
                         switch (tree.data(spec_node)) {
                             .import_namespace_specifier => try specifiers.append(alloc(), spec_node),
                             .import_default_specifier => |spec| {
-                                const wide = try chunk_names.items[tc].wideForModuleExport(target, "default");
+                                const wide = try chunk_names[tc].wideForModuleExport(target, "default");
                                 if (wide) |w| {
                                     try specifiers.append(alloc(), try tree.addNode(.{
                                         .import_specifier = .{
@@ -6227,7 +6664,7 @@ fn rewriteDeclarations(chunk_index: usize, index: usize) BuildError!void {
                             },
                             .import_specifier => |spec| {
                                 const imported_name = nodeName(tree, spec.imported);
-                                const wide = try chunk_names.items[tc].wideForModuleExport(
+                                const wide = try chunk_names[tc].wideForModuleExport(
                                     target,
                                     imported_name,
                                 );
@@ -6318,7 +6755,7 @@ fn rewriteDeclarations(chunk_index: usize, index: usize) BuildError!void {
                     var specifiers: std.ArrayList(NodeIndex) = .empty;
                     for (provided.items) |name| {
                         if (!facadeHas(chunk_index, name)) continue;
-                        const wide = try chunk_names.items[target_chunk].wideForModuleExport(
+                        const wide = try chunk_names[target_chunk].wideForModuleExport(
                             target,
                             name,
                         );
@@ -6354,7 +6791,7 @@ fn rewriteDeclarations(chunk_index: usize, index: usize) BuildError!void {
                         else => continue,
                     };
                     const imported_name = nodeName(tree, spec.local);
-                    if (try chunk_names.items[target_chunk].wideForModuleExport(
+                    if (try chunk_names[target_chunk].wideForModuleExport(
                         target,
                         imported_name,
                     )) |wide| {
@@ -6682,7 +7119,13 @@ fn sourceMapJson(chunk_name: []const u8, map: MergedMap) BuildError![]const u8 {
 
 // --- Chunk emission ---------------------------------------------------
 
-fn emitChunk(chunk_index: usize) BuildError!?[]const u8 {
+const EmitFile = struct { path: []const u8, contents: []const u8 };
+const EmitResult = struct {
+    map_file: ?[]const u8 = null,
+    files: []const EmitFile = &.{},
+};
+
+fn emitChunk(chunk_index: usize) BuildError!EmitResult {
     const chunk = chunks.items[chunk_index];
     const bundle = &config.bundles[chunk.bundle];
     try applyRenames(chunk_index);
@@ -6696,9 +7139,13 @@ fn emitChunk(chunk_index: usize) BuildError!?[]const u8 {
         const module = modulePtr(index) orelse continue;
         const tree = module.tree orelse continue;
         try rewriteDeclarations(chunk_index, index);
-        transforms.stripTypes(tree) catch |err| return oom(err);
+        {
+            const start = profile.begin();
+            defer profile.end(.strip_types, start);
+            transforms.stripTypes(tree) catch |err| return oom(err);
+        }
         try expandPlaceholders(index, tree);
-        const result = parser.codegen.generate(alloc(), tree, .{
+        const result = generateCode(tree, .{
             .minify = true,
             .format = .compact,
             .quotes = .shortest,
@@ -6768,10 +7215,19 @@ fn emitChunk(chunk_index: usize) BuildError!?[]const u8 {
         );
     }
 
+    var files: std.ArrayList(EmitFile) = .empty;
     var map_file: ?[]const u8 = null;
     if (bundle.source_maps != .off and maps.items.len > 0) {
-        const merged = try mergeSourceMaps(maps.items);
-        const map_json = try sourceMapJson(chunk.name, merged);
+        const merged = blk: {
+            const start = profile.begin();
+            defer profile.end(.source_maps, start);
+            break :blk try mergeSourceMaps(maps.items);
+        };
+        const map_json = blk: {
+            const start = profile.begin();
+            defer profile.end(.source_maps, start);
+            break :blk try sourceMapJson(chunk.name, merged);
+        };
         if (bundle.source_maps == .inline_) {
             const encoded = try alloc().alloc(
                 u8,
@@ -6790,7 +7246,7 @@ fn emitChunk(chunk_index: usize) BuildError!?[]const u8 {
                 "{s}/{s}",
                 .{ bundle.out_dir, map_file.? },
             );
-            host.writeFile(map_path, map_json);
+            try files.append(alloc(), .{ .path = map_path, .contents = map_json });
         }
     }
 
@@ -6799,8 +7255,8 @@ fn emitChunk(chunk_index: usize) BuildError!?[]const u8 {
         "{s}/{s}",
         .{ bundle.out_dir, chunk.name },
     );
-    host.writeFile(out_path, code.items);
-    return map_file;
+    try files.append(alloc(), .{ .path = out_path, .contents = code.items });
+    return .{ .map_file = map_file, .files = files.items };
 }
 
 /// Server entry -> client chunk ids that page needs, deps first.
@@ -6848,6 +7304,11 @@ fn visitClientChunk(
     }
 }
 
+fn workerCount() usize {
+    if (config.threads > 0) return config.threads;
+    return @min(std.Thread.getCpuCount() catch 1, 16);
+}
+
 // ---------------------------------------------------------------------
 // Build entry
 // ---------------------------------------------------------------------
@@ -6861,22 +7322,41 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
     node_by_key = std.StringHashMap(usize).init(alloc());
     client_entry_imports = std.AutoHashMap(usize, std.ArrayList(usize)).init(alloc());
     load_cache = std.StringHashMap([]const u8).init(alloc());
+    prepared_cache = std.StringHashMap(Prepared).init(alloc());
+    resolve_cache = std.StringHashMap(Resolved).init(alloc());
     resolver_cache = std.StringHashMap(u32).init(alloc());
     analyses = std.AutoHashMap(usize, *Analysis).init(alloc());
     pkg_side_effects_cache = std.StringHashMap(?PkgSideEffects).init(alloc());
     chunks = .empty;
     module_chunk = std.AutoHashMap(usize, usize).init(alloc());
-    chunk_names = .empty;
+    chunk_names = &.{};
     facades = .empty;
-    emit_semantics = std.AutoHashMap(usize, Semantic).init(alloc());
-    emit_root_scopes = std.AutoHashMap(usize, ScopeId).init(alloc());
+    emit_semantics = &.{};
+    emit_root_scopes = &.{};
+    for (worker_arenas.items) |arena| {
+        arena.deinit();
+        std.heap.smp_allocator.destroy(arena);
+    }
+    worker_arenas.clearRetainingCapacity();
 
+    const core_start = profile.now();
     const parsed = std.json.parseFromSlice(Json, alloc(), config_json, .{}) catch
         return fail("invalid config JSON", .{});
-    config = try parseConfig(parsed.value);
+    profile.reset(jsonBool(jsonGet(parsed.value, "profile"), false));
+    config.threads = 0;
+    defer {
+        profile.record(.core_total, profile.now() - core_start);
+        profile.print(nodes.items.len, chunks.items.len, workerCount());
+    }
+    {
+        const start = profile.begin();
+        defer profile.end(.config, start);
+        config = try parseConfig(parsed.value);
+    }
 
     // Entries, sequentially in bundle/insertion order (deterministic;
     // PORT.md §10.1).
+    const graph_start = profile.begin();
     for (config.bundles, 0..) |*bundle, bundle_idx| {
         for (bundle.entries) |entry| {
             const resolved = try resolveSpecifier(bundle_idx, entry.environment, entry.request, "", .{});
@@ -6898,20 +7378,67 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
         }
     }
 
-    try validateDefaultInterop();
-    try validateSyntheticExports();
-    if (config.treeshake) try shake();
-    try chunkAll();
-    try generateManifestModules();
-    for (chunks.items, 0..) |_, chunk_index| {
-        try assignChunkNames(chunk_index);
+    profile.end(.graph_load, graph_start);
+    {
+        const start = profile.begin();
+        defer profile.end(.validate, start);
+        try validateDefaultInterop();
+        try validateSyntheticExports();
     }
-    try computeFacades();
+    if (config.treeshake) {
+        const start = profile.begin();
+        defer profile.end(.shake, start);
+        try shake();
+    }
+    {
+        const start = profile.begin();
+        defer profile.end(.chunk, start);
+        try chunkAll();
+    }
+    emit_semantics = try alloc().alloc(?Semantic, nodes.items.len);
+    @memset(emit_semantics, null);
+    emit_root_scopes = try alloc().alloc(?ScopeId, nodes.items.len);
+    @memset(emit_root_scopes, null);
+    {
+        const start = profile.begin();
+        defer profile.end(.manifest_modules, start);
+        try generateManifestModules();
+    }
+    chunk_names = try alloc().alloc(*ChunkNames, chunks.items.len);
+    {
+        const start = profile.begin();
+        defer profile.end(.assign_names, start);
+        const Ctx = struct {
+            fn run(_: @This(), chunk_index: usize) BuildError!void {
+                try assignChunkNames(chunk_index);
+            }
+        };
+        try parallelFor(chunks.items.len, Ctx{}, Ctx.run);
+    }
+    {
+        const start = profile.begin();
+        defer profile.end(.facades, start);
+        try computeFacades();
+    }
 
-    var map_files = std.AutoHashMap(usize, ?[]const u8).init(alloc());
-    for (chunks.items, 0..) |_, chunk_index| {
-        try map_files.put(chunk_index, try emitChunk(chunk_index));
+    const emit_results = try alloc().alloc(EmitResult, chunks.items.len);
+    {
+        const start = profile.begin();
+        defer profile.end(.emit, start);
+        const Ctx = struct {
+            results: []EmitResult,
+            fn run(ctx: @This(), chunk_index: usize) BuildError!void {
+                ctx.results[chunk_index] = try emitChunk(chunk_index);
+            }
+        };
+        try parallelFor(chunks.items.len, Ctx{ .results = emit_results }, Ctx.run);
+        // Writes cross in chunk order; host writes them async.
+        for (emit_results) |result| {
+            for (result.files) |file| host.writeFile(file.path, file.contents);
+        }
     }
+    const manifest_start = profile.begin();
+    defer profile.end(.manifest_json, manifest_start);
 
     // Manifest JSON.
     var manifest: std.ArrayList(u8) = .empty;
@@ -6935,7 +7462,7 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
             try writer.writeAll(",\"file\":");
             try jsonEscape(writer, chunk.name);
             try writer.writeAll(",\"mapFile\":");
-            if (map_files.get(chunk_index) orelse null) |map_file| {
+            if (emit_results[chunk_index].map_file) |map_file| {
                 try jsonEscape(writer, map_file);
             } else {
                 try writer.writeAll("null");

@@ -45,7 +45,15 @@ function binaryPath(): string {
  * non-canonical root (e.g. macOS /var -> /private/var temp dirs)
  * would produce ../../.. module keys and diagnostic paths.
  */
+const canonicalCache = new Map<string, string>();
 function canonicalPath(file: string): string {
+  const cached = canonicalCache.get(file);
+  if (cached) return cached;
+  const result = canonicalPathUncached(file);
+  canonicalCache.set(file, result);
+  return result;
+}
+function canonicalPathUncached(file: string): string {
   let absolute = path.resolve(file);
   const suffix: string[] = [];
   for (;;) {
@@ -61,8 +69,14 @@ function canonicalPath(file: string): string {
 }
 
 /** Root-relative, `/`-separated path for the Zig core. */
+const rootRelativeCache = new Map<string, string>();
 function rootRelativePath(root: string, file: string): string {
-  return path.relative(root, canonicalPath(file)).split(path.sep).join("/");
+  const key = `${root}\0${file}`;
+  const cached = rootRelativeCache.get(key);
+  if (cached !== undefined) return cached;
+  const result = path.relative(root, canonicalPath(file)).split(path.sep).join("/");
+  rootRelativeCache.set(key, result);
+  return result;
 }
 
 /**
@@ -285,7 +299,10 @@ async function serializeConfig(config: JundleConfig): Promise<{
     );
   }
   const root = canonicalPath(resolved.root ?? process.cwd());
+  const threads = Number.parseInt(process.env.JUNDLE_THREADS ?? "", 10);
   const json = JSON.stringify({
+    profile: Boolean(process.env.JUNDLE_PROFILE),
+    threads: Number.isFinite(threads) && threads > 0 ? threads : undefined,
     esModuleInterop: readEsModuleInterop(root),
     clientBundle: resolved.clientBundle,
     serverBundle: resolved.serverBundle,
@@ -318,6 +335,18 @@ async function serializeConfig(config: JundleConfig): Promise<{
       outDir: bundle.outDir,
       sourceMaps: bundle.sourceMaps,
     })),
+    pluginHooks: {
+      resolve: plugins.some((p) => !["jundle:cjs-to-esm", "jundle:react"].includes(p.name) && p.resolve),
+      load: plugins.some((p) => !["jundle:cjs-to-esm", "jundle:react"].includes(p.name) && p.load),
+      transform: plugins.some(
+        (p) =>
+          !["jundle:cjs-to-esm", "jundle:react"].includes(p.name) &&
+          (p.transform || (p as { transformSource?: unknown }).transformSource),
+      ),
+      moduleSideEffects: plugins.some(
+        (p) => !["jundle:cjs-to-esm", "jundle:react"].includes(p.name) && p.moduleSideEffects,
+      ),
+    },
     plugins: plugins.map((plugin) => ({
       name: plugin.name,
       options: (plugin as { options?: unknown }).options ?? {},
@@ -326,7 +355,15 @@ async function serializeConfig(config: JundleConfig): Promise<{
   return { json, plugins, root };
 }
 
+const moduleTypeCache = new Map<string, string>();
 function detectModuleType(file: string): string {
+  const cached = moduleTypeCache.get(file);
+  if (cached) return cached;
+  const result = detectModuleTypeUncached(file);
+  moduleTypeCache.set(file, result);
+  return result;
+}
+function detectModuleTypeUncached(file: string): string {
   if (file.endsWith(".cjs") || file.endsWith(".cts")) return "commonjs";
   if (file.endsWith(".mjs") || file.endsWith(".mts")) return "module";
   if (file.endsWith(".json")) return "json";
@@ -372,19 +409,79 @@ function encodeFrame(tag: string, fields: (string | Buffer)[]): Buffer {
 export async function build(
   config: JundleConfig,
 ): Promise<{ manifest: BuildManifest }> {
+  const profileEnabled = Boolean(process.env.JUNDLE_PROFILE);
+  const profileStart = performance.now();
+  const rpcStats = new Map<string, { count: number; ms: number }>();
+  let serializeMs = 0;
+  let spawnMs = 0;
+  let firstFrameMs = 0;
   const builtinNames = new Set(["jundle:cjs-to-esm", "jundle:react"]);
   const resolvers = new Map<string, { id: number; factory: ResolverFactory }>();
   const resolversById = new Map<number, ResolverFactory>();
+  const resolveCache = new Map<string, string | null>();
+  const mkdirCache = new Map<string, Promise<void>>();
+  const pendingWrites: Promise<void>[] = [];
+  let writeWaitMs = 0;
   let nextResolverId = 1;
 
-  const { json: configJson, plugins, root } = await serializeConfig(config);
+  const serialized = await serializeConfig(config);
+  serializeMs = performance.now() - profileStart;
+  const { json: configJson, plugins, root } = serialized;
   // Core ids of plugin virtual modules, so load/transform hooks
   // receive them verbatim instead of as resolved filesystem paths.
   const virtualIds = new Set<string>();
+  const spawnStart = performance.now();
   const child = spawn(binaryPath(), [], { stdio: ["pipe", "pipe", "inherit"] });
+  spawnMs = performance.now() - spawnStart;
 
   const result = await new Promise<BuildManifest>((resolvePromise, reject) => {
-    let buffer = Buffer.alloc(0);
+    // Frame parser over a chunk queue: payload bytes are copied
+    // once, when a complete frame is consumed, not on every pipe
+    // chunk (large writeFile frames arrive in many chunks).
+    const chunks: Buffer[] = [];
+    let buffered = 0;
+    let chunkOffset = 0;
+    const peekUInt32 = (): number => {
+      const first = chunks[0];
+      if (first.length - chunkOffset >= 4) return first.readUInt32LE(chunkOffset);
+      const tmp = Buffer.alloc(4);
+      let at = 0;
+      for (let i = 0; at < 4; i++) {
+        const part = chunks[i].subarray(i === 0 ? chunkOffset : 0);
+        const take = Math.min(4 - at, part.length);
+        part.copy(tmp, at, 0, take);
+        at += take;
+      }
+      return tmp.readUInt32LE(0);
+    };
+    const consume = (length: number): Buffer => {
+      buffered -= length;
+      const first = chunks[0];
+      if (first.length - chunkOffset >= length) {
+        const out = first.subarray(chunkOffset, chunkOffset + length);
+        chunkOffset += length;
+        if (chunkOffset === first.length) {
+          chunks.shift();
+          chunkOffset = 0;
+        }
+        return out;
+      }
+      const parts: Buffer[] = [];
+      let remaining = length;
+      while (remaining > 0) {
+        const part = chunks[0].subarray(chunkOffset);
+        const take = Math.min(remaining, part.length);
+        parts.push(part.subarray(0, take));
+        remaining -= take;
+        if (take === part.length) {
+          chunks.shift();
+          chunkOffset = 0;
+        } else {
+          chunkOffset += take;
+        }
+      }
+      return Buffer.concat(parts, length);
+    };
     let settled = false;
     const fail = (error: Error) => {
       if (!settled) {
@@ -435,9 +532,21 @@ export async function build(
           break;
         }
         case "W": {
+          // Async writes overlap core emission/manifest work; the
+          // manifest frame waits for them before build() returns.
           const dest = path.resolve(root, field(0));
-          fs.mkdirSync(path.dirname(dest), { recursive: true });
-          fs.writeFileSync(dest, frame.fields[1] ?? Buffer.alloc(0));
+          const dir = path.dirname(dest);
+          const data = frame.fields[1] ?? Buffer.alloc(0);
+          let mkdir = mkdirCache.get(dir);
+          if (!mkdir) {
+            mkdir = fs.promises.mkdir(dir, { recursive: true }).then(() => {});
+            mkdirCache.set(dir, mkdir);
+          }
+          const write = mkdir.then(() => fs.promises.writeFile(dest, data));
+          // M frame awaits these; avoid unhandled rejection if a
+          // write fails before it arrives.
+          write.catch(() => {});
+          pendingWrites.push(write);
           break;
         }
         case "P": {
@@ -481,6 +590,11 @@ export async function build(
             const dir = importer
               ? path.dirname(path.resolve(root, importer))
               : root;
+            const cacheKey = `${id}\0${dir}\0${spec}`;
+            if (resolveCache.has(cacheKey)) {
+              respond(resolveCache.get(cacheKey) ?? null);
+              break;
+            }
             const resolved = resolversById.get(id)!.sync(dir, spec);
             if (!resolved.path) {
               if (process.env.JUNDLE_DEBUG) {
@@ -492,14 +606,15 @@ export async function build(
                   resolved.error ?? "",
                 );
               }
+              resolveCache.set(cacheKey, null);
               respond(null);
             } else {
               const moduleType =
                 (resolved as { moduleType?: string }).moduleType ??
                 detectModuleType(resolved.path);
-              respond(
-                `${moduleType}\t${rootRelativePath(root, resolved.path)}`,
-              );
+              const response = `${moduleType}\t${rootRelativePath(root, resolved.path)}`;
+              resolveCache.set(cacheKey, response);
+              respond(response);
             }
           } catch (error) {
             respondError(error);
@@ -507,9 +622,15 @@ export async function build(
           break;
         }
         case "M": {
+          // Mark settled before awaiting writes: the core may exit
+          // while they flush, and that is not a failure.
           settled = true;
+          const manifest = JSON.parse(field(0)) as BuildManifest;
+          const waitStart = performance.now();
+          await Promise.all(pendingWrites);
+          writeWaitMs = performance.now() - waitStart;
           child.stdin.end();
-          resolvePromise(JSON.parse(field(0)) as BuildManifest);
+          resolvePromise(manifest);
           break;
         }
         case "E": {
@@ -672,13 +793,14 @@ export async function build(
 
     let queue: Promise<void> = Promise.resolve();
     child.stdout.on("data", (chunk: Buffer) => {
-      buffer = Buffer.concat([buffer, chunk]);
+      chunks.push(chunk);
+      buffered += chunk.length;
       for (;;) {
-        if (buffer.length < 4) return;
-        const payloadLen = buffer.readUInt32LE(0);
-        if (buffer.length < 4 + payloadLen) return;
-        const payload = buffer.subarray(4, 4 + payloadLen);
-        buffer = buffer.subarray(4 + payloadLen);
+        if (buffered < 4) return;
+        const payloadLen = peekUInt32();
+        if (buffered < 4 + payloadLen) return;
+        consume(4);
+        const payload = consume(payloadLen);
         const fields: Buffer[] = [];
         let at = 1;
         while (at < payload.length) {
@@ -688,8 +810,20 @@ export async function build(
           at += fieldLen;
         }
         const frame = { tag: String.fromCharCode(payload[0]), fields };
+        if (profileEnabled && firstFrameMs === 0) {
+          firstFrameMs = performance.now() - spawnStart;
+        }
         queue = queue
-          .then(() => handle(frame))
+          .then(async () => {
+            const start = performance.now();
+            await handle(frame);
+            if (profileEnabled) {
+              const stat = rpcStats.get(frame.tag) ?? { count: 0, ms: 0 };
+              stat.count++;
+              stat.ms += performance.now() - start;
+              rpcStats.set(frame.tag, stat);
+            }
+          })
           .catch((error: unknown) => {
             fail(error instanceof Error ? error : new Error(String(error)));
           });
@@ -699,5 +833,15 @@ export async function build(
     child.stdin.write(encodeFrame("C", [configJson]));
   });
 
+  if (profileEnabled) {
+    const rpc = [...rpcStats.entries()]
+      .map(([tag, stat]) => `rpc_${tag}_ms=${stat.ms.toFixed(3)} rpc_${tag}_count=${stat.count}`)
+      .join(" ");
+    console.error(
+      `jundle-profile host total_ms=${(performance.now() - profileStart).toFixed(3)} ` +
+        `config_ms=${serializeMs.toFixed(3)} spawn_ms=${spawnMs.toFixed(3)} ` +
+        `spawn_to_first_frame_ms=${firstFrameMs.toFixed(3)} write_wait_ms=${writeWaitMs.toFixed(3)} ${rpc}`,
+    );
+  }
   return { manifest: result };
 }
