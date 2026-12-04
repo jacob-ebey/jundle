@@ -26,3 +26,14 @@ environments), multiple bundles/contexts, CJS conversion,
 tree-shaking, chunking, renaming/deconfliction, source maps,
 RSC transforms. Those are the real port; this proves the
 host-binding shape and the yuku-as-library integration.
+
+## Resolver bindings (2026-12-03)
+
+Host bindings now: `loadFile`, `writeFile`, `runPluginHooks`,
+`createResolver(optionsJson) -> id`, and
+`resolve(id, specifier, importer) -> path`. The host maps these
+to oxc-resolver (`ResolverFactory` per id, sync resolve); options
+cross once as JSON, each resolve crosses as two short strings and
+returns one path string. All graph/transform/emit work stays in
+Zig. Bare specifiers work (fixture imports `greeter` from
+node_modules exports).

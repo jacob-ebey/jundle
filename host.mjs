@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { ResolverFactory } from "oxc-resolver";
 
 const root = new URL("./fixture/", import.meta.url).pathname;
 const bytes = fs.readFileSync(new URL("./zig-out/bin/jundle.wasm", import.meta.url));
@@ -26,8 +27,25 @@ const plugins = [
   },
 ];
 
+const resolvers = new Map();
+let nextResolverId = 1;
+
 const { instance } = await WebAssembly.instantiate(bytes, {
   host: {
+    createResolver(ptr, len) {
+      const options = JSON.parse(readStr(ptr, len));
+      const id = nextResolverId++;
+      resolvers.set(id, new ResolverFactory(options));
+      return id;
+    },
+    resolve(id, specPtr, specLen, importerPtr, importerLen, outLen) {
+      const spec = readStr(specPtr, specLen);
+      const importer = readStr(importerPtr, importerLen);
+      const dir = path.dirname(path.join(root, importer));
+      const result = resolvers.get(id).sync(dir, spec);
+      if (!result.path) return 0;
+      return writeResult(path.relative(root, result.path), outLen);
+    },
     loadFile(ptr, len, outLen) {
       const p = readStr(ptr, len);
       try {

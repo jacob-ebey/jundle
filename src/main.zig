@@ -17,6 +17,16 @@ const gpa = std.heap.wasm_allocator;
 extern "host" fn loadFile(path_ptr: [*]const u8, path_len: usize, out_len: *usize) ?[*]u8;
 extern "host" fn writeFile(path_ptr: [*]const u8, path_len: usize, data_ptr: [*]const u8, data_len: usize) void;
 extern "host" fn runPluginHooks(hook_ptr: [*]const u8, hook_len: usize, payload_ptr: [*]const u8, payload_len: usize, out_len: *usize) ?[*]u8;
+extern "host" fn createResolver(options_ptr: [*]const u8, options_len: usize) u32;
+extern "host" fn resolve(resolver_id: u32, spec_ptr: [*]const u8, spec_len: usize, importer_ptr: [*]const u8, importer_len: usize, out_len: *usize) ?[*]u8;
+
+var resolver_id: u32 = 0;
+
+fn hostResolve(spec: []const u8, importer: []const u8) ?[]u8 {
+    var len: usize = 0;
+    const ptr = resolve(resolver_id, spec.ptr, spec.len, importer.ptr, importer.len, &len) orelse return null;
+    return ptr[0..len];
+}
 
 export fn alloc(len: usize) ?[*]u8 {
     return (gpa.alloc(u8, len) catch return null).ptr;
@@ -46,23 +56,6 @@ const Module = struct {
 var modules: std.ArrayList(Module) = .empty;
 var seen: std.StringHashMap(void) = undefined;
 
-fn resolveRelative(alloc_: std.mem.Allocator, importer: []const u8, spec: []const u8) ![]const u8 {
-    const dir = std.fs.path.dirname(importer) orelse ".";
-    const joined = try std.fs.path.join(alloc_, &.{ dir, spec });
-    // Normalize ./ and ../ segments.
-    var parts: std.ArrayList([]const u8) = .empty;
-    var it = std.mem.splitScalar(u8, joined, '/');
-    while (it.next()) |part| {
-        if (part.len == 0 or std.mem.eql(u8, part, ".")) continue;
-        if (std.mem.eql(u8, part, "..")) {
-            _ = parts.pop();
-        } else {
-            try parts.append(alloc_, part);
-        }
-    }
-    return std.mem.join(alloc_, "/", parts.items);
-}
-
 fn loadModule(path: []const u8) !void {
     if (seen.contains(path)) return;
     try seen.put(path, {});
@@ -88,22 +81,28 @@ fn loadModule(path: []const u8) !void {
         switch (tree.data(stmt)) {
             .import_declaration => |decl| {
                 const spec = tree.string(tree.data(decl.source).string_literal.value);
-                if (std.mem.startsWith(u8, spec, ".")) {
-                    try imports.append(gpa, try resolveRelative(gpa, path, spec));
+                if (hostResolve(spec, path)) |resolved| {
+                    if (!std.mem.startsWith(u8, resolved, "!")) {
+                        try imports.append(gpa, resolved);
+                    }
                 }
             },
             .export_named_declaration => |decl| {
                 if (decl.source != .null) {
                     const spec = tree.string(tree.data(decl.source).string_literal.value);
-                    if (std.mem.startsWith(u8, spec, ".")) {
-                        try imports.append(gpa, try resolveRelative(gpa, path, spec));
+                    if (hostResolve(spec, path)) |resolved| {
+                        if (!std.mem.startsWith(u8, resolved, "!")) {
+                            try imports.append(gpa, resolved);
+                        }
                     }
                 }
             },
             .export_all_declaration => |decl| {
                 const spec = tree.string(tree.data(decl.source).string_literal.value);
-                if (std.mem.startsWith(u8, spec, ".")) {
-                    try imports.append(gpa, try resolveRelative(gpa, path, spec));
+                if (hostResolve(spec, path)) |resolved| {
+                    if (!std.mem.startsWith(u8, resolved, "!")) {
+                        try imports.append(gpa, resolved);
+                    }
                 }
             },
             else => {},
@@ -150,6 +149,8 @@ export fn build(entry_ptr: [*]const u8, entry_len: usize, out_ptr: [*]const u8, 
     const entry = entry_ptr[0..entry_len];
     const out = out_ptr[0..out_len];
     seen = std.StringHashMap(void).init(gpa);
+    const options = "{\"conditionNames\":[\"node\",\"import\",\"default\"],\"extensions\":[\".js\",\".mjs\",\".cjs\",\".json\",\".ts\",\".tsx\",\".jsx\"]}";
+    resolver_id = createResolver(options.ptr, options.len);
 
     loadModule(entry) catch return -1;
 

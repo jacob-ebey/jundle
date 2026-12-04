@@ -1,0 +1,23 @@
+{
+  "name": "jundle-zig",
+  "version": "1.0.0",
+  "description": "Spike: port the jundle bundler to Zig, using yuku as a Zig library (parser + semantic + codegen in-process, no serialization boundary).",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jacob-test-profile/jundle-zig.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "bugs": {
+    "url": "https://github.com/jacob-test-profile/jundle-zig/issues"
+  },
+  "homepage": "https://github.com/jacob-test-profile/jundle-zig#readme",
+  "dependencies": {
+    "oxc-resolver": "^11.25.0"
+  }
+}
