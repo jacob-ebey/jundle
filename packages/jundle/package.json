@@ -11,5 +11,8 @@
   },
   "dependencies": {
     "oxc-resolver": "catalog:"
+  },
+  "scripts": {
+    "build": "node -e \"require('fs').accessSync('zig-out/bin/jundle.wasm')\""
   }
 }
