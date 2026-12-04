@@ -14,9 +14,8 @@
 //!   importer) -> "<moduleType>\t<path-or-request>" | null, where
 //!   moduleType is external|module|commonjs|json|wasm|addon|text.
 //!
-//! Shake/chunk/emit are separate work: emit here is one
-//! concatenated chunk per bundle with correct module inclusion,
-//! clearly marked TEMPORARY in the output manifest code below.
+//! Tree-shaking, chunking, renaming/deconfliction, facades, and
+//! emission (PORT.md §3-5, §7) live below the graph builder.
 
 const std = @import("std");
 const parser = @import("parser");
@@ -183,6 +182,7 @@ const Config = struct {
     bundles: []Bundle,
     plugins: []const Plugin,
     treeshake: bool,
+    module_side_effects: ?bool = null,
 };
 
 var config: Config = undefined;
@@ -423,6 +423,10 @@ fn parseConfig(root: Json) BuildError!Config {
         .bundles = bundles.items,
         .plugins = plugins.items,
         .treeshake = jsonBool(jsonGet(root, "treeshake"), true),
+        .module_side_effects = if (jsonGet(root, "moduleSideEffects")) |v|
+            if (v == .bool) v.bool else null
+        else
+            null,
     };
 }
 
@@ -459,7 +463,7 @@ const ExportRef = struct {
 /// string-literal nodes are recorded here keyed by node index and
 /// expanded at emit.
 const Placeholder = union(enum) {
-    client_reference: usize, // split-point node
+    client_reference: struct { target: usize, export_name: ?[]const u8 },
     server_reference: struct { target: usize, export_name: ?[]const u8 },
     client_entries: usize, // server-entry node
     client_entry_deps: usize,
@@ -476,6 +480,11 @@ const Module = struct {
     split_point: bool = false,
     reference_target: ?usize = null,
     server_entry: bool = false,
+    dropped: bool = false,
+    /// Dynamic-import / require specifier literal node -> target node,
+    /// recorded at link time so emission can rewrite the literal to
+    /// the target chunk's path without re-matching records.
+    specifier_nodes: std.AutoHashMap(NodeIndex, usize) = undefined,
     state: enum { empty, building, done } = .empty,
 };
 
@@ -547,6 +556,7 @@ fn getOrCreateNode(bundle: ?usize, env: ?[]const u8, file: []const u8) BuildErro
         .file = file,
         .kind = if (bundle == null) .external else .{ .module = .{
             .placeholders = std.AutoHashMap(NodeIndex, Placeholder).init(alloc()),
+            .specifier_nodes = std.AutoHashMap(NodeIndex, usize).init(alloc()),
         } },
     });
     try node_by_key.put(key, index);
@@ -628,54 +638,71 @@ fn markReference(index: usize, target: usize) BuildError!void {
     module.reference_target = target;
 }
 
-/// resolveExport per PORT.md §1, with seen-set cycle protection.
-const ResolvedExport = struct { node: usize, ref: ?ExportRef };
+/// resolveExport per PORT.md §1, with seen-set cycle protection and
+/// the resolution chain (every hop is a live export for shaking).
+const ResolvedExport = struct {
+    node: usize,
+    ref: ExportRef,
+    chain: []const Hop,
+    const Hop = struct { node: usize, name: []const u8 };
+};
 
 fn resolveExport(index: usize, name: []const u8) BuildError!?ResolvedExport {
     var seen = std.StringHashMap(void).init(alloc());
-    return resolveExportInner(index, name, &seen);
+    return resolveExportInner(index, name, &seen, &.{});
 }
 
-fn resolveExportInner(index: usize, name: []const u8, seen: *std.StringHashMap(void)) BuildError!?ResolvedExport {
+fn resolveExportInner(
+    index: usize,
+    name: []const u8,
+    seen: *std.StringHashMap(void),
+    chain: []const ResolvedExport.Hop,
+) BuildError!?ResolvedExport {
     const seen_key = try std.fmt.allocPrint(alloc(), "{s}#{s}", .{ nodes.items[index].key, name });
     if (seen.contains(seen_key)) return null;
     try seen.put(seen_key, {});
+    var hops: std.ArrayList(ResolvedExport.Hop) = .empty;
+    for (chain) |hop| try hops.append(alloc(), hop);
+    try hops.append(alloc(), .{ .node = index, .name = name });
 
-    const module = modulePtr(index) orelse return .{ .node = index, .ref = null };
+    const module = modulePtr(index) orelse return null;
     for (module.exports) |ref| {
         if (ref.type_only) continue;
         if (ref.name == null or !std.mem.eql(u8, ref.name.?, name)) continue;
-        switch (ref.kind) {
-            .re_export, .namespace => {
-                if (ref.from) |from| {
-                    const target = followReference(from);
-                    if (nodes.items[target].kind == .external) {
-                        return .{ .node = target, .ref = ref };
-                    }
-                    return resolveExportInner(target, ref.from_name orelse name, seen);
-                }
-                return .{ .node = index, .ref = ref };
-            },
-            else => {
-                // Local binding that is a static import: recurse.
-                if (ref.local) |local| {
-                    for (module.imports) |import_ref| {
-                        if (import_ref.kind != .static) continue;
-                        for (import_ref.bindings) |binding| {
-                            if (binding.type_only) continue;
-                            if (!std.mem.eql(u8, binding.local, local)) continue;
-                            if (std.mem.eql(u8, binding.imported, "*")) continue;
-                            const target = followReference(import_ref.target);
-                            if (nodes.items[target].kind == .external) {
-                                return .{ .node = target, .ref = ref };
-                            }
-                            return resolveExportInner(target, binding.imported, seen);
-                        }
-                    }
-                }
-                return .{ .node = index, .ref = ref };
-            },
+        if (ref.kind == .re_export and ref.from != null and ref.from_name != null) {
+            const target = followReference(ref.from.?);
+            if (nodes.items[target].kind == .external) {
+                return .{ .node = target, .ref = ref, .chain = hops.items };
+            }
+            var branch_seen = try seen.clone();
+            return resolveExportInner(target, ref.from_name.?, &branch_seen, hops.items);
         }
+        // Local binding that is a static import: recurse into the
+        // defining module. A namespace import is the exception: the
+        // namespace object is this module's own binding.
+        if (ref.local) |local| {
+            for (module.imports) |import_ref| {
+                if (import_ref.kind != .static) continue;
+                for (import_ref.bindings) |binding| {
+                    if (binding.type_only) continue;
+                    if (!std.mem.eql(u8, binding.local, local)) continue;
+                    if (std.mem.eql(u8, binding.imported, "*")) continue;
+                    const target = followReference(import_ref.target);
+                    if (nodes.items[target].kind == .external) {
+                        var synthesized = ref;
+                        synthesized.kind = .re_export;
+                        synthesized.local = null;
+                        synthesized.from = import_ref.target;
+                        synthesized.from_name = binding.imported;
+                        synthesized.specifier = import_ref.specifier;
+                        return .{ .node = target, .ref = synthesized, .chain = hops.items };
+                    }
+                    var branch_seen = try seen.clone();
+                    return resolveExportInner(target, binding.imported, &branch_seen, hops.items);
+                }
+            }
+        }
+        return .{ .node = index, .ref = ref, .chain = hops.items };
     }
     if (!std.mem.eql(u8, name, "default")) {
         var external_fallback: ?ResolvedExport = null;
@@ -685,12 +712,16 @@ fn resolveExportInner(index: usize, name: []const u8, seen: *std.StringHashMap(v
             const target = followReference(from);
             if (nodes.items[target].kind == .external) {
                 if (external_fallback == null) {
-                    external_fallback = .{ .node = target, .ref = ref };
+                    var synthesized = ref;
+                    synthesized.kind = .re_export;
+                    synthesized.name = name;
+                    synthesized.from_name = name;
+                    external_fallback = .{ .node = target, .ref = synthesized, .chain = hops.items };
                 }
                 continue;
             }
             var branch_seen = try seen.clone();
-            if (try resolveExportInner(target, name, &branch_seen)) |found| {
+            if (try resolveExportInner(target, name, &branch_seen, hops.items)) |found| {
                 return found;
             }
         }
@@ -1494,7 +1525,10 @@ fn internPlaceholders(index: usize) BuildError!void {
                 const key = if (hash) |h| rest[0..h] else rest;
                 const target = node_by_key.get(key) orelse index;
                 break :blk switch (entry.kind) {
-                    .client_ref => .{ .client_reference = target },
+                    .client_ref => .{ .client_reference = .{
+                        .target = target,
+                        .export_name = if (hash) |h| rest[h + 1 ..] else null,
+                    } },
                     .server_ref => .{ .server_reference = .{
                         .target = target,
                         .export_name = if (hash) |h| rest[h + 1 ..] else null,
@@ -2250,22 +2284,27 @@ fn linkModule(
         diag_context = .{ .file = file, .source = modulePtr(index).?.source, .span = tree.span(record.node) };
         const target = try resolveAndLoad(bundle, env, spec, file, chain);
         diag_context = null;
-        if (nodes.items[target].kind != .external) {
-            // Rewrite the specifier literal in place.
-            switch (tree.data(record.node)) {
-                .import_expression => |expr| {
-                    if (tree.data(expr.source) == .string_literal) {
+        // Record the specifier literal for emission rewriting, and
+        // rewrite it to the graph key unless external.
+        switch (tree.data(record.node)) {
+            .import_expression => |expr| {
+                if (tree.data(expr.source) == .string_literal) {
+                    try modulePtr(index).?.specifier_nodes.put(expr.source, target);
+                    if (nodes.items[target].kind != .external) {
                         try setStringLiteral(tree, expr.source, nodes.items[target].key);
                     }
-                },
-                .call_expression => |call| {
-                    const args = tree.extra(call.arguments);
-                    if (args.len == 1 and tree.data(args[0]) == .string_literal) {
+                }
+            },
+            .call_expression => |call| {
+                const args = tree.extra(call.arguments);
+                if (args.len == 1 and tree.data(args[0]) == .string_literal) {
+                    try modulePtr(index).?.specifier_nodes.put(args[0], target);
+                    if (nodes.items[target].kind != .external) {
                         try setStringLiteral(tree, args[0], nodes.items[target].key);
                     }
-                },
-                else => {},
-            }
+                }
+            },
+            else => {},
         }
         try refs.append(alloc(), .{
             .target = target,
@@ -2342,6 +2381,1355 @@ fn linkModule(
     }
     if (modulePtr(index)) |module| module.exports = exports.items;
     try setImports(index, refs.items);
+}
+
+// ---------------------------------------------------------------------
+// Tree-shaking (PORT.md §3)
+//
+// One worklist loop: entries seed it, live exports and live
+// statements feed each other, each (module, export) flips dead ->
+// live at most once. Dynamic imports and namespace imports are
+// narrowed by actual usage; an opaque use marks all exports.
+// Elimination then removes dead pure statements, de-exports dead
+// exports, filters dead import specifiers, and reconciles the
+// graph's import/export refs in the same walk. Dropped modules are
+// flagged, not removed, so node indices stay stable.
+//
+// Purity is sound where jundle-js was not (Jacob decision): class
+// heritage, decorators, and static blocks evaluate; member access
+// can run a getter; destructuring patterns read properties and
+// evaluate defaults; spread iterates; `delete` and `void` are not
+// pure. None of those are dropped as pure.
+// ---------------------------------------------------------------------
+
+const Semantic = parser.semantic.Semantic;
+const SymbolId = parser.semantic.SymbolId;
+const ScopeId = parser.semantic.ScopeId;
+
+const Analysis = struct {
+    semantic: Semantic,
+    root_scope: ScopeId,
+    body: []const NodeIndex,
+    /// Top-level statement -> root bindings it references (non-type).
+    stmt_refs: std.AutoHashMap(NodeIndex, []const SymbolId),
+    /// Root binding -> declaring top-level statements.
+    binding_stmts: std.AutoHashMap(SymbolId, []const NodeIndex),
+    /// Import binding -> index into the module's imports (pre-elimination).
+    import_binding: std.AutoHashMap(SymbolId, usize),
+    /// Static import ref index -> declaration statement.
+    import_decl: std.AutoHashMap(usize, NodeIndex),
+    /// Declaration statement -> static import ref index.
+    decl_import: std.AutoHashMap(NodeIndex, usize),
+    /// Top-level statement -> dynamic import expressions it contains.
+    stmt_dynamics: std.AutoHashMap(NodeIndex, []const NodeIndex),
+    /// Dynamic import expression -> target node.
+    dynamic_target: std.AutoHashMap(NodeIndex, usize),
+    default_export_stmt: ?NodeIndex,
+    side_effect_free: ?bool = null,
+};
+
+var analyses: std.AutoHashMap(usize, *Analysis) = undefined;
+var pkg_side_effects_cache: std.StringHashMap(?PkgSideEffects) = undefined;
+
+const PkgSideEffects = struct {
+    root: []const u8,
+    /// null = package.json found but declares nothing.
+    value: ?union(enum) { boolean: bool, globs: []const []const u8 },
+};
+
+fn topLevelStatementOf(
+    tree: *ast.Tree,
+    semantic: Semantic,
+    body_set: *const std.AutoHashMap(NodeIndex, void),
+    node: NodeIndex,
+) ?NodeIndex {
+    _ = tree;
+    var current = node;
+    while (true) {
+        if (body_set.contains(current)) return current;
+        current = semantic.parentOf(current) orelse return null;
+    }
+}
+
+fn getAnalysis(index: usize) BuildError!?*Analysis {
+    if (analyses.get(index)) |cached| return cached;
+    const module = modulePtr(index) orelse return null;
+    const tree = module.tree orelse return null;
+    const semantic = parser.semantic.analyze(tree, .{ .check = false }) catch |err| return oom(err);
+    const records = parser.semantic.module_record.collect(tree, &semantic) catch |err| return oom(err);
+    const root_scope = semantic.scopeOf(tree.root);
+    const body = bodyOf(tree);
+    var body_set = std.AutoHashMap(NodeIndex, void).init(alloc());
+    for (body) |stmt| try body_set.put(stmt, {});
+
+    var binding_stmts_lists = std.AutoHashMap(SymbolId, std.ArrayList(NodeIndex)).init(alloc());
+    var stmt_refs_lists = std.AutoHashMap(NodeIndex, std.ArrayList(SymbolId)).init(alloc());
+    // Root bindings in first-declaration order (semantic.symbols
+    // order); bindings(scope) iteration is unordered.
+    for (semantic.symbols, 0..) |symbol, i| {
+        if (symbol.scope != root_scope) continue;
+        const id: SymbolId = @fromBackingInt(@intCast(i));
+        for (semantic.decls(id)) |decl| {
+            const stmt = topLevelStatementOf(tree, semantic, &body_set, decl) orelse continue;
+            const entry = try binding_stmts_lists.getOrPut(id);
+            if (!entry.found_existing) entry.value_ptr.* = .empty;
+            var exists = false;
+            for (entry.value_ptr.items) |existing| {
+                if (existing == stmt) exists = true;
+            }
+            if (!exists) try entry.value_ptr.append(alloc(), stmt);
+        }
+        for (semantic.uses(id)) |use_id| {
+            const reference = semantic.reference(use_id);
+            if (reference.flags.type_position) continue;
+            const stmt = topLevelStatementOf(tree, semantic, &body_set, reference.node) orelse continue;
+            const entry = try stmt_refs_lists.getOrPut(stmt);
+            if (!entry.found_existing) entry.value_ptr.* = .empty;
+            var exists = false;
+            for (entry.value_ptr.items) |existing| {
+                if (existing == id) exists = true;
+            }
+            if (!exists) try entry.value_ptr.append(alloc(), id);
+        }
+    }
+
+    var import_binding = std.AutoHashMap(SymbolId, usize).init(alloc());
+    for (module.imports, 0..) |ref, ref_index| {
+        for (ref.bindings) |binding| {
+            if (semantic.binding(root_scope, binding.local)) |symbol| {
+                try import_binding.put(symbol, ref_index);
+            }
+        }
+    }
+
+    // Match import declarations to static refs: source (original
+    // specifier or graph key) plus distinct local names.
+    var import_decl = std.AutoHashMap(usize, NodeIndex).init(alloc());
+    var decl_import = std.AutoHashMap(NodeIndex, usize).init(alloc());
+    var used_refs = std.AutoHashMap(usize, void).init(alloc());
+    for (body) |stmt| {
+        const decl = switch (tree.data(stmt)) {
+            .import_declaration => |d| d,
+            else => continue,
+        };
+        const source = nodeName(tree, decl.source);
+        var locals: std.ArrayList([]const u8) = .empty;
+        for (tree.extra(decl.specifiers)) |spec_node| {
+            const local_node = switch (tree.data(spec_node)) {
+                inline .import_specifier, .import_default_specifier, .import_namespace_specifier => |spec| spec.local,
+                else => continue,
+            };
+            const local = nodeName(tree, local_node);
+            var exists = false;
+            for (locals.items) |existing| {
+                if (std.mem.eql(u8, existing, local)) exists = true;
+            }
+            if (!exists) try locals.append(alloc(), local);
+        }
+        for (module.imports, 0..) |ref, ref_index| {
+            if (ref.kind != .static or used_refs.contains(ref_index)) continue;
+            if (!std.mem.eql(u8, ref.specifier, source) and
+                !std.mem.eql(u8, nodes.items[ref.target].key, source)) continue;
+            if (ref.bindings.len != locals.items.len) continue;
+            var all_local = true;
+            for (ref.bindings) |binding| {
+                var found = false;
+                for (locals.items) |local| {
+                    if (std.mem.eql(u8, local, binding.local)) found = true;
+                }
+                if (!found) all_local = false;
+            }
+            if (!all_local) continue;
+            try used_refs.put(ref_index, {});
+            try import_decl.put(ref_index, stmt);
+            try decl_import.put(stmt, ref_index);
+            break;
+        }
+    }
+
+    // Dynamic imports zip with dynamic refs by specifier, in order.
+    var stmt_dynamics_lists = std.AutoHashMap(NodeIndex, std.ArrayList(NodeIndex)).init(alloc());
+    var dynamic_target = std.AutoHashMap(NodeIndex, usize).init(alloc());
+    var dynamic_used = std.StringHashMap(usize).init(alloc());
+    for (records.imports) |record| {
+        if (record.kind != .dynamic) continue;
+        const specifier = tree.string(record.specifier);
+        const nth = dynamic_used.get(specifier) orelse 0;
+        try dynamic_used.put(specifier, nth + 1);
+        var seen: usize = 0;
+        var target: ?usize = null;
+        for (module.imports) |ref| {
+            if (ref.kind != .dynamic) continue;
+            if (!std.mem.eql(u8, ref.specifier, specifier)) continue;
+            if (seen == nth) {
+                target = ref.target;
+                break;
+            }
+            seen += 1;
+        }
+        const resolved_target = target orelse continue;
+        const stmt = topLevelStatementOf(tree, semantic, &body_set, record.node) orelse continue;
+        try dynamic_target.put(record.node, resolved_target);
+        const entry = try stmt_dynamics_lists.getOrPut(stmt);
+        if (!entry.found_existing) entry.value_ptr.* = .empty;
+        try entry.value_ptr.append(alloc(), record.node);
+    }
+
+    var default_export_stmt: ?NodeIndex = null;
+    for (body) |stmt| {
+        if (tree.data(stmt) == .export_default_declaration) {
+            default_export_stmt = stmt;
+            break;
+        }
+    }
+
+    const analysis = try alloc().create(Analysis);
+    var binding_stmts = std.AutoHashMap(SymbolId, []const NodeIndex).init(alloc());
+    var bs_it = binding_stmts_lists.iterator();
+    while (bs_it.next()) |entry| try binding_stmts.put(entry.key_ptr.*, entry.value_ptr.items);
+    var stmt_refs = std.AutoHashMap(NodeIndex, []const SymbolId).init(alloc());
+    var sr_it = stmt_refs_lists.iterator();
+    while (sr_it.next()) |entry| try stmt_refs.put(entry.key_ptr.*, entry.value_ptr.items);
+    var stmt_dynamics = std.AutoHashMap(NodeIndex, []const NodeIndex).init(alloc());
+    var sd_it = stmt_dynamics_lists.iterator();
+    while (sd_it.next()) |entry| try stmt_dynamics.put(entry.key_ptr.*, entry.value_ptr.items);
+    analysis.* = .{
+        .semantic = semantic,
+        .root_scope = root_scope,
+        .body = body,
+        .stmt_refs = stmt_refs,
+        .binding_stmts = binding_stmts,
+        .import_binding = import_binding,
+        .import_decl = import_decl,
+        .decl_import = decl_import,
+        .stmt_dynamics = stmt_dynamics,
+        .dynamic_target = dynamic_target,
+        .default_export_stmt = default_export_stmt,
+    };
+    try analyses.put(index, analysis);
+    return analysis;
+}
+
+// --- Purity -----------------------------------------------------------
+
+fn patternPure(tree: *ast.Tree, pattern: NodeIndex) bool {
+    // Destructuring reads properties (getters, iterators) and
+    // evaluates defaults: only a plain binding identifier is pure.
+    return switch (tree.data(pattern)) {
+        .binding_identifier => |id| id.decorators.len == 0,
+        else => false,
+    };
+}
+
+fn paramsPure(tree: *ast.Tree, params: NodeIndex) bool {
+    // Parameter decorators evaluate at definition time.
+    if (params == .null) return true;
+    const formal = switch (tree.data(params)) {
+        .formal_parameters => |p| p,
+        else => return true,
+    };
+    for (tree.extra(formal.items)) |item| {
+        const pattern = switch (tree.data(item)) {
+            .formal_parameter => |p| p.pattern,
+            else => continue,
+        };
+        if (patternDecorated(tree, pattern)) return false;
+    }
+    if (formal.rest != .null and patternDecorated(tree, formal.rest)) return false;
+    return true;
+}
+
+fn patternDecorated(tree: *ast.Tree, pattern: NodeIndex) bool {
+    return switch (tree.data(pattern)) {
+        inline .binding_identifier, .assignment_pattern, .binding_rest_element, .array_pattern, .object_pattern => |p| p.decorators.len != 0,
+        else => false,
+    };
+}
+
+fn classPure(tree: *ast.Tree, class: ast.Class) bool {
+    if (class.declare) return true;
+    if (class.decorators.len != 0) return false;
+    // Heritage evaluates (and can throw / run proxies).
+    if (class.super_class != .null) return false;
+    const body = switch (tree.data(class.body)) {
+        .class_body => |b| b,
+        else => return false,
+    };
+    for (tree.extra(body.body)) |member| {
+        switch (tree.data(member)) {
+            .static_block => return false,
+            .method_definition => |method| {
+                if (method.decorators.len != 0) return false;
+                if (method.computed) return false;
+                const func = switch (tree.data(method.value)) {
+                    .function => |f| f,
+                    else => continue,
+                };
+                if (!paramsPure(tree, func.params)) return false;
+            },
+            .property_definition => |property| {
+                if (property.decorators.len != 0) return false;
+                if (property.computed) return false;
+                // Static field initializers evaluate at class
+                // definition; instance fields do not.
+                if (property.static and property.value != .null and
+                    !isPureExpression(tree, property.value, 0)) return false;
+            },
+            else => {},
+        }
+    }
+    return true;
+}
+
+fn isPureStatement(tree: *ast.Tree, stmt: NodeIndex) bool {
+    return switch (tree.data(stmt)) {
+        .import_declaration, .export_all_declaration, .empty_statement => true,
+        .export_named_declaration => |decl| if (decl.declaration != .null)
+            isPureStatement(tree, decl.declaration)
+        else
+            true,
+        .export_default_declaration => |decl| switch (tree.data(decl.declaration)) {
+            .function => |func| paramsPure(tree, func.params),
+            .class => |class| classPure(tree, class),
+            .ts_interface_declaration => true,
+            else => isPureExpression(tree, decl.declaration, 0),
+        },
+        .variable_declaration => |decl| blk: {
+            if (decl.declare) break :blk true;
+            if (decl.kind == .using or decl.kind == .await_using) break :blk false;
+            for (tree.extra(decl.declarators)) |declarator_node| {
+                const declarator = tree.data(declarator_node).variable_declarator;
+                if (!patternPure(tree, declarator.id)) break :blk false;
+                if (declarator.init != .null and
+                    !isPureExpression(tree, declarator.init, 0)) break :blk false;
+            }
+            break :blk true;
+        },
+        .function => |func| func.declare or paramsPure(tree, func.params),
+        .class => |class| classPure(tree, class),
+        .expression_statement => |expr| isPureExpression(tree, expr.expression, 0),
+        .ts_interface_declaration, .ts_type_alias_declaration => true,
+        .ts_module_declaration => |decl| decl.body == .null,
+        else => false,
+    };
+}
+
+fn isPureExpression(tree: *ast.Tree, expr: NodeIndex, depth: usize) bool {
+    if (depth > 512) return false;
+    return switch (tree.data(expr)) {
+        .string_literal,
+        .numeric_literal,
+        .bigint_literal,
+        .boolean_literal,
+        .null_literal,
+        .regexp_literal,
+        .identifier_reference,
+        .this_expression,
+        .super,
+        .meta_property,
+        => true,
+        .template_literal => |template| blk: {
+            for (tree.extra(template.expressions)) |sub| {
+                if (!isPureExpression(tree, sub, depth + 1)) break :blk false;
+            }
+            break :blk true;
+        },
+        .array_expression => |array| blk: {
+            for (tree.extra(array.elements)) |element| {
+                if (element == .null) continue;
+                // Spread iterates and reads properties.
+                if (tree.data(element) == .spread_element) break :blk false;
+                if (!isPureExpression(tree, element, depth + 1)) break :blk false;
+            }
+            break :blk true;
+        },
+        .object_expression => |object| blk: {
+            for (tree.extra(object.properties)) |property_node| {
+                const property = switch (tree.data(property_node)) {
+                    .object_property => |p| p,
+                    // Spread copies via getters.
+                    else => break :blk false,
+                };
+                if (property.computed and
+                    !isPureExpression(tree, property.key, depth + 1)) break :blk false;
+                // Defining a getter/setter/method does not run it.
+                if (property.method or property.kind != .init) {
+                    const func = switch (tree.data(property.value)) {
+                        .function => |f| f,
+                        else => continue,
+                    };
+                    if (!paramsPure(tree, func.params)) break :blk false;
+                    continue;
+                }
+                if (!isPureExpression(tree, property.value, depth + 1)) break :blk false;
+            }
+            break :blk true;
+        },
+        .unary_expression => |unary| unary.operator != .delete and
+            unary.operator != .void and
+            isPureExpression(tree, unary.argument, depth + 1),
+        .binary_expression => |binary| isPureExpression(tree, binary.left, depth + 1) and
+            isPureExpression(tree, binary.right, depth + 1),
+        .logical_expression => |logical| isPureExpression(tree, logical.left, depth + 1) and
+            isPureExpression(tree, logical.right, depth + 1),
+        .conditional_expression => |conditional| isPureExpression(tree, conditional.@"test", depth + 1) and
+            isPureExpression(tree, conditional.consequent, depth + 1) and
+            isPureExpression(tree, conditional.alternate, depth + 1),
+        .sequence_expression => |sequence| blk: {
+            for (tree.extra(sequence.expressions)) |sub| {
+                if (!isPureExpression(tree, sub, depth + 1)) break :blk false;
+            }
+            break :blk true;
+        },
+        .arrow_function_expression => |arrow| paramsPure(tree, arrow.params),
+        .function => |func| paramsPure(tree, func.params),
+        .class => |class| classPure(tree, class),
+        .parenthesized_expression => |paren| isPureExpression(tree, paren.expression, depth + 1),
+        inline .ts_as_expression, .ts_satisfies_expression, .ts_non_null_expression, .ts_type_assertion, .ts_instantiation_expression => |wrapper| isPureExpression(tree, wrapper.expression, depth + 1),
+        // Member access can run a getter; calls/new/assignment/
+        // update/await/yield/tagged templates/dynamic import/JSX/
+        // optional chains all evaluate effects.
+        else => false,
+    };
+}
+
+// --- Side-effect freedom ----------------------------------------------
+
+fn matchGlobSegment(pattern: []const u8, text: []const u8) bool {
+    // `*` = [^/]*, `?` = [^/]; classic wildcard DP over bytes.
+    var prev = alloc().alloc(bool, text.len + 1) catch return false;
+    var curr = alloc().alloc(bool, text.len + 1) catch return false;
+    @memset(prev, false);
+    prev[0] = true;
+    for (pattern) |pc| {
+        @memset(curr, false);
+        if (pc == '*') {
+            curr[0] = prev[0];
+            for (text, 0..) |tc, i| {
+                curr[i + 1] = prev[i + 1] or (curr[i] and tc != '/');
+            }
+        } else if (pc == '?') {
+            for (text, 0..) |tc, i| {
+                curr[i + 1] = prev[i] and tc != '/';
+            }
+        } else {
+            for (text, 0..) |tc, i| {
+                curr[i + 1] = prev[i] and tc == pc;
+            }
+        }
+        const swap = prev;
+        prev = curr;
+        curr = swap;
+    }
+    return prev[text.len];
+}
+
+fn matchGlobSegments(pattern: []const []const u8, path: []const []const u8) bool {
+    if (pattern.len == 0) return path.len == 0;
+    if (std.mem.eql(u8, pattern[0], "**")) {
+        for (0..path.len + 1) |skip| {
+            if (matchGlobSegments(pattern[1..], path[skip..])) return true;
+        }
+        return false;
+    }
+    if (path.len == 0) return false;
+    return matchGlobSegment(pattern[0], path[0]) and
+        matchGlobSegments(pattern[1..], path[1..]);
+}
+
+fn matchSideEffectsGlob(glob: []const u8, rel: []const u8) BuildError!bool {
+    const normalized = if (std.mem.startsWith(u8, glob, "./")) glob[2..] else glob;
+    const target = if (std.mem.indexOfScalar(u8, normalized, '/') != null)
+        rel
+    else
+        std.fs.path.basename(rel);
+    var pattern_parts: std.ArrayList([]const u8) = .empty;
+    var pattern_it = std.mem.splitScalar(u8, normalized, '/');
+    while (pattern_it.next()) |part| try pattern_parts.append(alloc(), part);
+    var path_parts: std.ArrayList([]const u8) = .empty;
+    var path_it = std.mem.splitScalar(u8, target, '/');
+    while (path_it.next()) |part| try path_parts.append(alloc(), part);
+    return matchGlobSegments(pattern_parts.items, path_parts.items);
+}
+
+fn packageSideEffects(file: []const u8) BuildError!?PkgSideEffects {
+    var dir = std.fs.path.dirname(file) orelse "";
+    var visited: std.ArrayList([]const u8) = .empty;
+    var depth: usize = 0;
+    while (depth < 64) : (depth += 1) {
+        if (pkg_side_effects_cache.get(dir)) |cached| {
+            for (visited.items) |d| try pkg_side_effects_cache.put(d, cached);
+            return cached;
+        }
+        try visited.append(alloc(), dir);
+        const pkg_path = if (dir.len == 0)
+            "package.json"
+        else
+            try std.fmt.allocPrint(alloc(), "{s}/package.json", .{dir});
+        if (hostLoad(pkg_path)) |text| {
+            const parsed = std.json.parseFromSlice(Json, alloc(), text, .{}) catch {
+                // Unparseable package.json: keep walking up.
+                dir = parentDir(dir);
+                continue;
+            };
+            var result: PkgSideEffects = .{ .root = dir, .value = null };
+            if (jsonGet(parsed.value, "sideEffects")) |value| {
+                if (value == .bool) {
+                    result.value = .{ .boolean = value.bool };
+                } else if (value == .string) {
+                    const globs = try alloc().alloc([]const u8, 1);
+                    globs[0] = value.string;
+                    result.value = .{ .globs = globs };
+                } else if (value == .array) {
+                    var globs: std.ArrayList([]const u8) = .empty;
+                    for (value.array.items) |item| {
+                        if (item == .string) try globs.append(alloc(), item.string);
+                    }
+                    result.value = .{ .globs = globs.items };
+                }
+            }
+            for (visited.items) |d| try pkg_side_effects_cache.put(d, result);
+            return result;
+        }
+        if (dir.len == 0) break;
+        dir = parentDir(dir);
+    }
+    for (visited.items) |d| try pkg_side_effects_cache.put(d, null);
+    return null;
+}
+
+fn parentDir(dir: []const u8) []const u8 {
+    if (std.fs.path.dirname(dir)) |parent| return parent;
+    if (dir.len == 0) return "..";
+    return "";
+}
+
+/// Whether the module has side effects: config > plugin hook >
+/// nearest package.json "sideEffects" > AST purity. A declared
+/// `true` decides (jundle-js fell through to the AST; PORT.md
+/// §10.12). The first package.json stops the walk even without the
+/// field: it is the package boundary, and an outer package's
+/// declaration must not apply to this package's files.
+fn isSideEffectFree(index: usize) BuildError!bool {
+    const analysis = (try getAnalysis(index)) orelse return true;
+    if (analysis.side_effect_free) |cached| return cached;
+    const file = nodes.items[index].file;
+    var decided: ?bool = null; // has side effects
+    if (config.module_side_effects) |configured| {
+        decided = configured;
+    } else {
+        var payload: std.ArrayList(u8) = .empty;
+        const writer = bufWriter(&payload);
+        try writer.writeAll("{\"id\":");
+        try jsonEscape(writer, file);
+        try writer.writeByte('}');
+        if (hostPlugin("moduleSideEffects", payload.items)) |result| {
+            const parsed = std.json.parseFromSlice(Json, alloc(), result, .{}) catch
+                return fail("plugin moduleSideEffects hook returned invalid JSON", .{});
+            if (parsed.value == .bool) decided = parsed.value.bool;
+        }
+    }
+    if (decided == null) {
+        if (try packageSideEffects(file)) |pkg| {
+            if (pkg.value) |value| {
+                switch (value) {
+                    .boolean => |b| decided = b,
+                    .globs => |globs| {
+                        const rel = if (pkg.root.len == 0)
+                            file
+                        else if (std.mem.startsWith(u8, file, pkg.root) and
+                            file.len > pkg.root.len and file[pkg.root.len] == '/')
+                            file[pkg.root.len + 1 ..]
+                        else
+                            file;
+                        decided = false;
+                        for (globs) |glob| {
+                            if (try matchSideEffectsGlob(glob, rel)) decided = true;
+                        }
+                    },
+                }
+            }
+        }
+    }
+    const free = if (decided) |has_effects| !has_effects else blk: {
+        const tree = modulePtr(index).?.tree.?;
+        for (analysis.body) |stmt| {
+            if (!isPureStatement(tree, stmt)) break :blk false;
+        }
+        break :blk true;
+    };
+    analysis.side_effect_free = free;
+    return free;
+}
+
+// --- Namespace / dynamic narrowing ------------------------------------
+
+/// Export names a namespace binding's uses need; null = all (opaque).
+fn namespaceUsedExports(
+    tree: *ast.Tree,
+    semantic: Semantic,
+    symbol: SymbolId,
+) BuildError!?[]const []const u8 {
+    var used: std.ArrayList([]const u8) = .empty;
+    for (semantic.uses(symbol)) |use_id| {
+        const reference = semantic.reference(use_id);
+        if (reference.flags.type_position) continue;
+        if (reference.flags.write) return null;
+        var current = reference.node;
+        var parent = semantic.parentOf(current);
+        if (parent) |p| {
+            if (tree.data(p) == .chain_expression) {
+                current = p;
+                parent = semantic.parentOf(current);
+            }
+        }
+        const parent_node = parent orelse return null;
+        const member = switch (tree.data(parent_node)) {
+            .member_expression => |m| m,
+            else => return null,
+        };
+        if (member.object != current) return null;
+        const name = if (!member.computed)
+            nodeName(tree, member.property)
+        else if (tree.data(member.property) == .string_literal)
+            nodeName(tree, member.property)
+        else
+            return null;
+        var exists = false;
+        for (used.items) |existing| {
+            if (std.mem.eql(u8, existing, name)) exists = true;
+        }
+        if (!exists) try used.append(alloc(), name);
+    }
+    return used.items;
+}
+
+fn patternExports(tree: *ast.Tree, pattern: NodeIndex) BuildError!?[]const []const u8 {
+    const object = switch (tree.data(pattern)) {
+        .object_pattern => |o| o,
+        else => return null,
+    };
+    if (object.rest != .null) return null;
+    var names: std.ArrayList([]const u8) = .empty;
+    for (tree.extra(object.properties)) |property_node| {
+        const property = switch (tree.data(property_node)) {
+            .binding_property => |p| p,
+            else => return null,
+        };
+        if (property.computed) return null;
+        const name = switch (tree.data(property.key)) {
+            .identifier_name, .string_literal => nodeName(tree, property.key),
+            else => return null,
+        };
+        try names.append(alloc(), name);
+    }
+    return names.items;
+}
+
+/// Export names a dynamic import's result needs; null = all, empty = none.
+fn dynamicImportExports(
+    tree: *ast.Tree,
+    semantic: Semantic,
+    import_expr: NodeIndex,
+) BuildError!?[]const []const u8 {
+    var current = import_expr;
+    var parent = semantic.parentOf(current);
+    while (parent) |p| {
+        switch (tree.data(p)) {
+            .await_expression, .parenthesized_expression => {
+                current = p;
+                parent = semantic.parentOf(current);
+            },
+            else => break,
+        }
+    }
+    const parent_node = parent orelse return null;
+    switch (tree.data(parent_node)) {
+        .member_expression => |member| {
+            if (member.object != current) return null;
+            if (!member.computed and std.mem.eql(u8, nodeName(tree, member.property), "then")) {
+                const call_node = semantic.parentOf(parent_node) orelse return null;
+                const call = switch (tree.data(call_node)) {
+                    .call_expression => |c| c,
+                    else => return null,
+                };
+                if (call.callee != parent_node) return null;
+                const args = tree.extra(call.arguments);
+                if (args.len == 0) return null;
+                const fn_node = args[0];
+                const params = switch (tree.data(fn_node)) {
+                    .arrow_function_expression => |arrow| arrow.params,
+                    .function => |func| func.params,
+                    else => return null,
+                };
+                const formal = switch (tree.data(params)) {
+                    .formal_parameters => |p| p,
+                    else => return null,
+                };
+                const items = tree.extra(formal.items);
+                if (items.len == 0) return null;
+                const pattern = switch (tree.data(items[0])) {
+                    .formal_parameter => |p| p.pattern,
+                    else => return null,
+                };
+                return switch (tree.data(pattern)) {
+                    .binding_identifier => blk: {
+                        const symbol = semantic.symbolOf(pattern) orelse break :blk null;
+                        break :blk try namespaceUsedExports(tree, semantic, symbol);
+                    },
+                    .object_pattern => try patternExports(tree, pattern),
+                    else => null,
+                };
+            }
+            if (!member.computed) {
+                const names = try alloc().alloc([]const u8, 1);
+                names[0] = nodeName(tree, member.property);
+                return names;
+            }
+            if (tree.data(member.property) == .string_literal) {
+                const names = try alloc().alloc([]const u8, 1);
+                names[0] = nodeName(tree, member.property);
+                return names;
+            }
+            return null;
+        },
+        .variable_declarator => |declarator| {
+            if (declarator.init != current) return null;
+            return switch (tree.data(declarator.id)) {
+                .binding_identifier => blk: {
+                    const symbol = semantic.symbolOf(declarator.id) orelse break :blk null;
+                    break :blk try namespaceUsedExports(tree, semantic, symbol);
+                },
+                .object_pattern => try patternExports(tree, declarator.id),
+                else => null,
+            };
+        },
+        .assignment_expression => |assignment| {
+            if (assignment.right != current) return null;
+            return switch (tree.data(assignment.left)) {
+                .identifier_reference => blk: {
+                    const symbol = semantic.symbolOf(assignment.left) orelse break :blk null;
+                    break :blk try namespaceUsedExports(tree, semantic, symbol);
+                },
+                else => null,
+            };
+        },
+        .expression_statement => return &.{},
+        else => return null,
+    }
+}
+
+// --- Liveness ---------------------------------------------------------
+
+const Shake = struct {
+    live_modules: std.AutoHashMap(usize, void),
+    live_exports: std.AutoHashMap(usize, std.StringHashMap(void)),
+    live_all_exports: std.AutoHashMap(usize, void),
+    live_stmts: std.AutoHashMap(usize, std.AutoHashMap(NodeIndex, void)),
+    keep_modules: std.AutoHashMap(usize, void),
+    work: std.ArrayList(Work),
+    wi: usize = 0,
+
+    const Work = union(enum) {
+        module: usize,
+        export_: struct { index: usize, name: []const u8 },
+        all_exports: usize,
+        stmt: struct { index: usize, stmt: NodeIndex },
+    };
+
+    fn markModule(self: *Shake, index: usize) BuildError!void {
+        const target = followReference(index);
+        if (self.live_modules.contains(target)) return;
+        try self.live_modules.put(target, {});
+        try self.work.append(alloc(), .{ .module = target });
+    }
+
+    fn markExport(self: *Shake, index: usize, name: []const u8) BuildError!void {
+        const target = followReference(index);
+        try self.markModule(target);
+        const entry = try self.live_exports.getOrPut(target);
+        if (!entry.found_existing) entry.value_ptr.* = std.StringHashMap(void).init(alloc());
+        if (entry.value_ptr.contains(name)) return;
+        try entry.value_ptr.put(name, {});
+        try self.work.append(alloc(), .{ .export_ = .{ .index = target, .name = name } });
+    }
+
+    fn markAllExports(self: *Shake, index: usize) BuildError!void {
+        const target = followReference(index);
+        try self.markModule(target);
+        if (self.live_all_exports.contains(target)) return;
+        try self.live_all_exports.put(target, {});
+        try self.work.append(alloc(), .{ .all_exports = target });
+    }
+
+    fn markStmt(self: *Shake, index: usize, stmt: NodeIndex) BuildError!void {
+        const target = followReference(index);
+        const entry = try self.live_stmts.getOrPut(target);
+        if (!entry.found_existing) entry.value_ptr.* = std.AutoHashMap(NodeIndex, void).init(alloc());
+        if (entry.value_ptr.contains(stmt)) return;
+        try entry.value_ptr.put(stmt, {});
+        try self.work.append(alloc(), .{ .stmt = .{ .index = target, .stmt = stmt } });
+    }
+
+    fn isLiveExport(self: *Shake, index: usize, name: ?[]const u8) bool {
+        const export_name = name orelse return false;
+        if (self.live_all_exports.contains(index)) return true;
+        if (self.live_exports.get(index)) |names| return names.contains(export_name);
+        return false;
+    }
+};
+
+fn shake() BuildError!void {
+    var state = Shake{
+        .live_modules = std.AutoHashMap(usize, void).init(alloc()),
+        .live_exports = std.AutoHashMap(usize, std.StringHashMap(void)).init(alloc()),
+        .live_all_exports = std.AutoHashMap(usize, void).init(alloc()),
+        .live_stmts = std.AutoHashMap(usize, std.AutoHashMap(NodeIndex, void)).init(alloc()),
+        .keep_modules = std.AutoHashMap(usize, void).init(alloc()),
+        .work = .empty,
+    };
+
+    // Seeds: bundle entries and server entries, all exports live.
+    for (config.bundles) |*bundle| {
+        for (bundle.entry_nodes.items) |entry| {
+            try state.keep_modules.put(followReference(entry), {});
+            try state.markModule(entry);
+            try state.markAllExports(entry);
+        }
+        for (bundle.server_entries.items) |entry| {
+            try state.keep_modules.put(followReference(entry), {});
+            try state.markModule(entry);
+            try state.markAllExports(entry);
+        }
+    }
+    // Split points are chunk roots referenced by no graph edge (a
+    // "use client" module's client-bundle copy), so they seed live
+    // with all exports: the entry-point interface precision trade.
+    for (nodes.items, 0..) |node, index| {
+        const module = switch (node.kind) {
+            .module => |m| m,
+            else => continue,
+        };
+        if (!module.split_point) continue;
+        try state.keep_modules.put(index, {});
+        try state.markModule(index);
+        try state.markAllExports(index);
+    }
+
+    while (state.wi < state.work.items.len) {
+        const item = state.work.items[state.wi];
+        state.wi += 1;
+        switch (item) {
+            .module => |index| try processModule(&state, index),
+            .export_ => |export_| try processExport(&state, export_.index, export_.name),
+            .all_exports => |index| try processAllExports(&state, index),
+            .stmt => |stmt| try processStmt(&state, stmt.index, stmt.stmt),
+        }
+    }
+
+    // Decide drops up front so elimination can remove imports of
+    // dropped modules in its own walk.
+    for (nodes.items, 0..) |node, index| {
+        if (node.kind != .module) continue;
+        if (state.keep_modules.contains(index)) continue;
+        if (!state.live_modules.contains(index)) {
+            modulePtr(index).?.dropped = true;
+            continue;
+        }
+        // Parse errors already failed the build with a location;
+        // a module with remaining diagnostics is kept whole.
+        if (modulePtr(index).?.tree.?.diagnostics.items.len > 0) continue;
+        const live = state.live_exports.get(index);
+        const no_live_exports = (live == null or live.?.count() == 0) and
+            !state.live_all_exports.contains(index);
+        if (no_live_exports and try isSideEffectFree(index)) {
+            modulePtr(index).?.dropped = true;
+        }
+    }
+
+    for (nodes.items, 0..) |node, index| {
+        if (node.kind != .module) continue;
+        if (modulePtr(index).?.dropped) continue;
+        if (!state.live_modules.contains(index) and !state.keep_modules.contains(index)) continue;
+        try eliminate(&state, index);
+    }
+}
+
+fn processModule(state: *Shake, index: usize) BuildError!void {
+    const module = modulePtr(index) orelse return;
+    const analysis = (try getAnalysis(index)) orelse return;
+    const tree = module.tree.?;
+    for (analysis.body) |stmt| {
+        if (!isPureStatement(tree, stmt)) try state.markStmt(index, stmt);
+    }
+    for (module.imports, 0..) |ref, ref_index| {
+        if (ref.kind != .static) continue;
+        if (ref.bindings.len == 0) {
+            // Side-effect import / re-export edge: the target's side
+            // effects run, none of its exports are live.
+            try state.markModule(ref.target);
+            if (analysis.import_decl.get(ref_index)) |decl| {
+                try state.markStmt(index, decl);
+            }
+        }
+    }
+}
+
+fn processExport(state: *Shake, index: usize, name: []const u8) BuildError!void {
+    if (modulePtr(index) == null) return;
+    const analysis = (try getAnalysis(index)) orelse return;
+    const resolved = (try resolveExport(index, name)) orelse return;
+    // Every hop is a live export of its module, so elimination
+    // keeps the re-export declarations emission resolves through.
+    for (resolved.chain) |hop| {
+        try state.markExport(hop.node, hop.name);
+    }
+    const ref = resolved.ref;
+    if (ref.kind == .re_export and ref.from != null and ref.from_name != null) {
+        try state.markExport(ref.from.?, ref.from_name.?);
+        return;
+    }
+    if ((ref.kind == .namespace or ref.kind == .star) and ref.from != null) {
+        try state.markAllExports(ref.from.?);
+        return;
+    }
+    const def_index = resolved.node;
+    try state.markExport(def_index, ref.name orelse name);
+    const def_analysis = if (def_index == index) analysis else (try getAnalysis(def_index)) orelse return;
+    if (ref.local == null) {
+        if (ref.name != null and std.mem.eql(u8, ref.name.?, "default")) {
+            if (def_analysis.default_export_stmt) |stmt| {
+                try state.markStmt(def_index, stmt);
+            }
+        }
+        return;
+    }
+    const binding = def_analysis.semantic.binding(def_analysis.root_scope, ref.local.?) orelse return;
+    if (def_analysis.binding_stmts.get(binding)) |stmts| {
+        for (stmts) |stmt| try state.markStmt(def_index, stmt);
+    }
+    // `export default <binding>` / `export { <binding> }`: the export
+    // statement itself is live so the binding it references (often
+    // an import) is marked used.
+    const def_tree = modulePtr(def_index).?.tree.?;
+    for (def_analysis.body) |stmt| {
+        switch (def_tree.data(stmt)) {
+            .export_default_declaration => {
+                if (ref.name != null and std.mem.eql(u8, ref.name.?, "default")) {
+                    try state.markStmt(def_index, stmt);
+                }
+            },
+            .export_named_declaration => |decl| {
+                if (decl.declaration == .null and decl.source == .null) {
+                    for (def_tree.extra(decl.specifiers)) |spec_node| {
+                        const spec = switch (def_tree.data(spec_node)) {
+                            .export_specifier => |s| s,
+                            else => continue,
+                        };
+                        if (ref.name != null and
+                            std.mem.eql(u8, nodeName(def_tree, spec.exported), ref.name.?))
+                        {
+                            try state.markStmt(def_index, stmt);
+                        }
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+}
+
+fn processAllExports(state: *Shake, index: usize) BuildError!void {
+    const module = modulePtr(index) orelse return;
+    for (module.exports) |ref| {
+        if (ref.name) |name| {
+            try state.markExport(index, name);
+        } else if ((ref.kind == .star or ref.kind == .namespace) and ref.from != null) {
+            try state.markAllExports(ref.from.?);
+        }
+    }
+}
+
+fn processStmt(state: *Shake, index: usize, stmt: NodeIndex) BuildError!void {
+    const module = modulePtr(index) orelse return;
+    const analysis = (try getAnalysis(index)) orelse return;
+    const tree = module.tree.?;
+    if (analysis.stmt_refs.get(stmt)) |symbols| {
+        for (symbols) |symbol| {
+            if (analysis.import_binding.get(symbol)) |ref_index| {
+                const ref = module.imports[ref_index];
+                if (ref.kind == .dynamic) {
+                    try state.markModule(ref.target);
+                    continue;
+                }
+                const local_name = tree.string(analysis.semantic.symbols[@backingInt(symbol)].name);
+                var imported: ?Binding = null;
+                for (ref.bindings) |binding| {
+                    if (std.mem.eql(u8, binding.local, local_name)) {
+                        imported = binding;
+                        break;
+                    }
+                }
+                const binding = imported orelse continue;
+                if (std.mem.eql(u8, binding.imported, "*")) {
+                    if (try namespaceUsedExports(tree, analysis.semantic, symbol)) |used| {
+                        for (used) |name| try state.markExport(ref.target, name);
+                    } else {
+                        try state.markAllExports(ref.target);
+                    }
+                } else {
+                    try state.markExport(ref.target, binding.imported);
+                }
+            } else if (analysis.binding_stmts.get(symbol)) |stmts| {
+                for (stmts) |decl_stmt| try state.markStmt(index, decl_stmt);
+            }
+        }
+    }
+    if (analysis.stmt_dynamics.get(stmt)) |dynamics| {
+        for (dynamics) |dyn| {
+            const target = analysis.dynamic_target.get(dyn) orelse continue;
+            try state.keep_modules.put(followReference(target), {});
+            try state.markModule(target);
+            if (try dynamicImportExports(tree, analysis.semantic, dyn)) |used| {
+                for (used) |name| try state.markExport(target, name);
+            } else {
+                try state.markAllExports(target);
+            }
+        }
+    }
+}
+
+// --- Elimination ------------------------------------------------------
+
+fn collectPatternNames(
+    tree: *ast.Tree,
+    pattern: NodeIndex,
+    out: *std.ArrayList([]const u8),
+) BuildError!void {
+    switch (tree.data(pattern)) {
+        .binding_identifier => try out.append(alloc(), nodeName(tree, pattern)),
+        .object_pattern => |object| {
+            for (tree.extra(object.properties)) |property_node| {
+                const property = switch (tree.data(property_node)) {
+                    .binding_property => |p| p,
+                    else => continue,
+                };
+                try collectPatternNames(tree, property.value, out);
+            }
+            if (object.rest != .null) try collectPatternNames(tree, object.rest, out);
+        },
+        .array_pattern => |array| {
+            for (tree.extra(array.elements)) |element| {
+                if (element != .null) try collectPatternNames(tree, element, out);
+            }
+            if (array.rest != .null) try collectPatternNames(tree, array.rest, out);
+        },
+        .assignment_pattern => |assignment| try collectPatternNames(tree, assignment.left, out),
+        .binding_rest_element => |rest| try collectPatternNames(tree, rest.argument, out),
+        else => {},
+    }
+}
+
+fn declaredNames(tree: *ast.Tree, decl: NodeIndex) BuildError![]const []const u8 {
+    var names: std.ArrayList([]const u8) = .empty;
+    switch (tree.data(decl)) {
+        .variable_declaration => |var_decl| {
+            for (tree.extra(var_decl.declarators)) |declarator_node| {
+                const declarator = tree.data(declarator_node).variable_declarator;
+                try collectPatternNames(tree, declarator.id, &names);
+            }
+        },
+        inline .function, .class => |d| {
+            if (d.id != .null) try names.append(alloc(), nodeName(tree, d.id));
+        },
+        else => {},
+    }
+    return names.items;
+}
+
+fn eliminate(state: *Shake, index: usize) BuildError!void {
+    const module = modulePtr(index) orelse return;
+    const tree = module.tree.?;
+    if (tree.diagnostics.items.len > 0) return;
+    const analysis = (try getAnalysis(index)) orelse return;
+    const live_stmts = state.live_stmts.get(index);
+    var body_set = std.AutoHashMap(NodeIndex, void).init(alloc());
+    for (analysis.body) |body_stmt| try body_set.put(body_stmt, {});
+    const isLiveStmt = struct {
+        fn check(live: ?std.AutoHashMap(NodeIndex, void), stmt: NodeIndex) bool {
+            return live != null and live.?.contains(stmt);
+        }
+    }.check;
+
+    var new_body: std.ArrayList(NodeIndex) = .empty;
+    var new_imports: std.ArrayList(ImportRef) = .empty;
+    var new_exports: std.ArrayList(ExportRef) = .empty;
+
+    for (analysis.body) |stmt| {
+        switch (tree.data(stmt)) {
+            .import_declaration => |decl| {
+                const ref_index = analysis.decl_import.get(stmt) orelse {
+                    try new_body.append(alloc(), stmt);
+                    continue;
+                };
+                const ref = module.imports[ref_index];
+                const target = followReference(ref.target);
+                if (modulePtr(target)) |target_module| {
+                    if (target_module.dropped) continue;
+                }
+                if (decl.import_kind == .type) continue;
+                if (ref.bindings.len == 0) {
+                    if (!isLiveStmt(live_stmts, stmt)) continue;
+                    try new_imports.append(alloc(), ref);
+                    try new_body.append(alloc(), stmt);
+                    continue;
+                }
+                var kept: std.ArrayList(Binding) = .empty;
+                for (ref.bindings) |binding| {
+                    if (binding.type_only) continue;
+                    // Re-exported under a live name: used even when
+                    // no live statement references it.
+                    var reexported_live = false;
+                    for (module.exports) |exp| {
+                        if (exp.local != null and
+                            std.mem.eql(u8, exp.local.?, binding.local) and
+                            state.isLiveExport(index, exp.name))
+                        {
+                            reexported_live = true;
+                        }
+                    }
+                    if (reexported_live) {
+                        try kept.append(alloc(), binding);
+                        continue;
+                    }
+                    const symbol = analysis.semantic.binding(
+                        analysis.root_scope,
+                        binding.local,
+                    ) orelse continue;
+                    var used = false;
+                    for (analysis.semantic.uses(symbol)) |use_id| {
+                        const reference = analysis.semantic.reference(use_id);
+                        if (reference.flags.type_position) continue;
+                        const use_stmt = topLevelStatementOf(
+                            tree,
+                            analysis.semantic,
+                            &body_set,
+                            reference.node,
+                        ) orelse continue;
+                        if (isLiveStmt(live_stmts, use_stmt)) used = true;
+                    }
+                    if (used) try kept.append(alloc(), binding);
+                }
+                if (kept.items.len == 0) continue;
+                if (kept.items.len != ref.bindings.len) {
+                    var specifiers: std.ArrayList(NodeIndex) = .empty;
+                    for (tree.extra(decl.specifiers)) |spec_node| {
+                        const local_node = switch (tree.data(spec_node)) {
+                            inline .import_specifier, .import_default_specifier, .import_namespace_specifier => |spec| spec.local,
+                            else => continue,
+                        };
+                        const local = nodeName(tree, local_node);
+                        for (kept.items) |binding| {
+                            if (std.mem.eql(u8, binding.local, local)) {
+                                try specifiers.append(alloc(), spec_node);
+                            }
+                        }
+                    }
+                    var updated = decl;
+                    updated.specifiers = try tree.addExtra(specifiers.items);
+                    tree.setData(stmt, .{ .import_declaration = updated });
+                    var new_ref = ref;
+                    new_ref.bindings = kept.items;
+                    try new_imports.append(alloc(), new_ref);
+                } else {
+                    try new_imports.append(alloc(), ref);
+                }
+                try new_body.append(alloc(), stmt);
+            },
+            .export_named_declaration => |decl| {
+                if (decl.declaration != .null) {
+                    const names = try declaredNames(tree, decl.declaration);
+                    var any_live = false;
+                    for (names) |name| {
+                        if (state.isLiveExport(index, name)) any_live = true;
+                    }
+                    if (any_live) {
+                        for (module.exports) |ref| {
+                            if (ref.local == null) continue;
+                            for (names) |name| {
+                                if (std.mem.eql(u8, name, ref.local.?)) {
+                                    try new_exports.append(alloc(), ref);
+                                }
+                            }
+                        }
+                        try new_body.append(alloc(), stmt);
+                    } else if (isLiveStmt(live_stmts, stmt)) {
+                        // Live as code, dead as export: de-export.
+                        try new_body.append(alloc(), decl.declaration);
+                    }
+                    continue;
+                }
+                var kept_specifiers: std.ArrayList(NodeIndex) = .empty;
+                for (tree.extra(decl.specifiers)) |spec_node| {
+                    const spec = switch (tree.data(spec_node)) {
+                        .export_specifier => |s| s,
+                        else => continue,
+                    };
+                    if (state.isLiveExport(index, nodeName(tree, spec.exported))) {
+                        try kept_specifiers.append(alloc(), spec_node);
+                    }
+                }
+                if (kept_specifiers.items.len == 0) continue;
+                if (kept_specifiers.items.len != tree.extra(decl.specifiers).len) {
+                    var updated = decl;
+                    updated.specifiers = try tree.addExtra(kept_specifiers.items);
+                    tree.setData(stmt, .{ .export_named_declaration = updated });
+                }
+                for (module.exports) |ref| {
+                    if (ref.name == null) continue;
+                    for (kept_specifiers.items) |spec_node| {
+                        const spec = tree.data(spec_node).export_specifier;
+                        if (std.mem.eql(u8, nodeName(tree, spec.exported), ref.name.?)) {
+                            try new_exports.append(alloc(), ref);
+                        }
+                    }
+                }
+                try new_body.append(alloc(), stmt);
+            },
+            .export_all_declaration => |decl| {
+                const source = nodeName(tree, decl.source);
+                var matched: ?ExportRef = null;
+                for (module.exports) |ref| {
+                    if (ref.kind != .star) continue;
+                    if ((ref.specifier != null and std.mem.eql(u8, ref.specifier.?, source)) or
+                        (ref.from != null and std.mem.eql(u8, nodes.items[ref.from.?].key, source)))
+                    {
+                        matched = ref;
+                        break;
+                    }
+                }
+                var target_live = false;
+                if (matched) |ref| {
+                    if (ref.from) |from| {
+                        const target = followReference(from);
+                        if (state.live_all_exports.contains(target)) target_live = true;
+                        if (state.live_exports.get(target)) |names| {
+                            if (names.count() > 0) target_live = true;
+                        }
+                    }
+                }
+                if (!state.live_all_exports.contains(index) and !target_live) continue;
+                if (matched) |ref| try new_exports.append(alloc(), ref);
+                try new_body.append(alloc(), stmt);
+            },
+            .export_default_declaration => |decl| {
+                if (!state.isLiveExport(index, "default")) {
+                    const pure = switch (tree.data(decl.declaration)) {
+                        .function => |func| paramsPure(tree, func.params),
+                        .class => |class| classPure(tree, class),
+                        .ts_interface_declaration => true,
+                        else => isPureExpression(tree, decl.declaration, 0),
+                    };
+                    if (pure) continue;
+                    // Impure dead default: keep the side effect,
+                    // drop the export. A class/function declaration
+                    // cannot stand as an expression statement when
+                    // anonymous, so bind it to a generated const
+                    // (renaming deconflicts the name).
+                    switch (tree.data(decl.declaration)) {
+                        .function, .class => {
+                            const generated = try cloneGenerated(
+                                tree,
+                                "const __jundle_dead_default = null;",
+                            );
+                            const var_decl = tree.data(generated[0]).variable_declaration;
+                            const declarator_node = tree.extra(var_decl.declarators)[0];
+                            var declarator = tree.data(declarator_node).variable_declarator;
+                            var inner = tree.data(decl.declaration);
+                            switch (inner) {
+                                .function => |*func| func.type = .function_expression,
+                                .class => |*class| class.type = .class_expression,
+                                else => unreachable,
+                            }
+                            tree.setData(decl.declaration, inner);
+                            declarator.init = decl.declaration;
+                            tree.setData(declarator_node, .{ .variable_declarator = declarator });
+                            try new_body.append(alloc(), generated[0]);
+                        },
+                        else => {
+                            const expr_stmt = try tree.addNode(.{ .expression_statement = .{
+                                .expression = decl.declaration,
+                            } }, tree.span(stmt));
+                            try new_body.append(alloc(), expr_stmt);
+                        },
+                    }
+                    continue;
+                }
+                for (module.exports) |ref| {
+                    if ((ref.name != null and std.mem.eql(u8, ref.name.?, "default")) or
+                        ref.kind == .equals)
+                    {
+                        try new_exports.append(alloc(), ref);
+                    }
+                }
+                try new_body.append(alloc(), stmt);
+            },
+            else => {
+                if (isLiveStmt(live_stmts, stmt)) try new_body.append(alloc(), stmt);
+            },
+        }
+    }
+
+    // Dynamic refs whose import expression is in a live statement
+    // (jundle-js kept every dynamic ref, emitting orphan chunks for
+    // imports in dead code).
+    var kept_dynamic = std.AutoHashMap(usize, void).init(alloc());
+    var dynamics_it = analysis.stmt_dynamics.iterator();
+    while (dynamics_it.next()) |entry| {
+        if (!isLiveStmt(live_stmts, entry.key_ptr.*)) continue;
+        for (entry.value_ptr.*) |dyn| {
+            const target = analysis.dynamic_target.get(dyn) orelse continue;
+            // Find the matching dynamic ref by target + specifier.
+            const specifier = switch (tree.data(dyn)) {
+                .import_expression => |expr| nodeName(tree, expr.source),
+                else => continue,
+            };
+            for (module.imports, 0..) |ref, ref_index| {
+                if (ref.kind != .dynamic or ref.target != target) continue;
+                if (kept_dynamic.contains(ref_index)) continue;
+                // The literal was rewritten to the graph key unless
+                // external; either form identifies the ref.
+                if (!std.mem.eql(u8, ref.specifier, specifier) and
+                    !std.mem.eql(u8, nodes.items[ref.target].key, specifier)) continue;
+                try kept_dynamic.put(ref_index, {});
+                try new_imports.append(alloc(), ref);
+                break;
+            }
+        }
+    }
+    // Re-export edges for kept re-exports, so chunking sees the
+    // dependency.
+    for (new_exports.items) |exp| {
+        const from = exp.from orelse continue;
+        var exists = false;
+        for (new_imports.items) |ref| {
+            if (ref.target == from) exists = true;
+        }
+        if (exists) continue;
+        for (module.imports) |ref| {
+            if (ref.kind == .static and ref.bindings.len == 0 and ref.target == from) {
+                try new_imports.append(alloc(), ref);
+                break;
+            }
+        }
+    }
+    for (module.exports) |ref| {
+        if (ref.kind == .global) try new_exports.append(alloc(), ref);
+    }
+
+    try setBody(tree, new_body.items);
+    modulePtr(index).?.exports = new_exports.items;
+    try setImports(index, new_imports.items);
 }
 
 // ---------------------------------------------------------------------
@@ -2630,6 +4018,7 @@ fn visitModule(
         .module => |m| m,
         else => return,
     };
+    if (module.dropped) return;
     for (module.imports) |ref| {
         try visitModule(bundle, ref.target, seen, order);
     }
@@ -2750,6 +4139,8 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
     client_entry_imports = std.AutoHashMap(usize, std.ArrayList(usize)).init(alloc());
     load_cache = std.StringHashMap([]const u8).init(alloc());
     resolver_cache = std.StringHashMap(u32).init(alloc());
+    analyses = std.AutoHashMap(usize, *Analysis).init(alloc());
+    pkg_side_effects_cache = std.StringHashMap(?PkgSideEffects).init(alloc());
 
     const parsed = std.json.parseFromSlice(Json, alloc(), config_json, .{}) catch
         return fail("invalid config JSON", .{});
@@ -2776,6 +4167,8 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
             try addToBundleList(&config.bundles[bundle_idx].entry_nodes, followReference(index));
         }
     }
+
+    if (config.treeshake) try shake();
 
     try generateManifestModules();
 

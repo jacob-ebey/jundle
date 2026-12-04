@@ -60,6 +60,11 @@ async function serializeConfig(config: JundleConfig): Promise<string> {
     clientBundle: resolved.clientBundle,
     serverBundle: resolved.serverBundle,
     treeshake: resolved.treeshake !== false,
+    moduleSideEffects:
+      typeof resolved.treeshake === "object" &&
+      typeof resolved.treeshake.moduleSideEffects === "boolean"
+        ? resolved.treeshake.moduleSideEffects
+        : undefined,
     output: {
       dir: resolved.output?.dir,
       sourceMaps: resolved.output?.sourceMaps,
@@ -221,6 +226,16 @@ export async function build(config: JundleConfig): Promise<{ manifest: BuildMani
             }
           }
           return changed ? writeResult(source, outLen) : 0;
+        }
+        if (hook === "moduleSideEffects") {
+          const args = JSON.parse(payload) as { id: string };
+          for (const plugin of userPlugins) {
+            const result = plugin.moduleSideEffects?.(path.resolve(root, args.id));
+            if (result !== null && result !== undefined && !(result instanceof Promise)) {
+              return writeResult(JSON.stringify(result), outLen);
+            }
+          }
+          return 0;
         }
         return 0;
       },
