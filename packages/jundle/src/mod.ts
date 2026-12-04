@@ -1,9 +1,9 @@
 // Public build() API, matching jundle-js's shape. The bundler core
 // is a native Zig binary over yuku as a library; this host spawns
-// it and services loadFile/writeFile/runPluginHooks over
-// length-prefixed stdio frames (see src/host.zig). Module
-// resolution is native in the core (src/resolver.zig); the config
-// carries the canonical root for it.
+// it and services runPluginHooks over length-prefixed stdio
+// frames (see src/host.zig). Module resolution and file I/O are
+// native in the core (src/resolver.zig, src/host.zig); the config
+// carries the canonical root for root-relative paths.
 //
 // Config crosses to Zig once as JSON (serializeConfig below):
 // bundles as an insertion-ordered array, environments likewise,
@@ -461,9 +461,6 @@ export async function build(
   let spawnMs = 0;
   let firstFrameMs = 0;
   const builtinNames = new Set(["jundle:cjs-to-esm", "jundle:react"]);
-  const mkdirCache = new Map<string, Promise<void>>();
-  const pendingWrites: Promise<void>[] = [];
-  let writeWaitMs = 0;
 
   const serialized = await serializeConfig(config);
   serializeMs = performance.now() - profileStart;
@@ -478,7 +475,7 @@ export async function build(
   const result = await new Promise<BuildManifest>((resolvePromise, reject) => {
     // Frame parser over a chunk queue: payload bytes are copied
     // once, when a complete frame is consumed, not on every pipe
-    // chunk (large writeFile frames arrive in many chunks).
+    // chunk (large plugin/manifest frames arrive in many chunks).
     const chunks: Buffer[] = [];
     let buffered = 0;
     let chunkOffset = 0;
@@ -532,9 +529,17 @@ export async function build(
       }
     };
     child.on("error", fail);
-    child.on("exit", (code) => {
+    // 'close', not 'exit': with file I/O native the core can write
+    // its final M/E frame and exit before the host has drained
+    // stdout, and 'exit' may fire before that data is delivered.
+    // 'close' fires only after the stdio streams have closed, so
+    // a final frame is always handled first.
+    child.on("close", (code) => {
       if (!settled) fail(new Error(`jundle core exited with code ${code}`));
     });
+    // The core may exit while the host is writing (config/plugin
+    // response); the close handler above reports the failure.
+    child.stdin.on("error", () => {});
 
     const respond = (value: string | Buffer | null) => {
       child.stdin.write(
@@ -549,47 +554,10 @@ export async function build(
     // Plugin hooks may be async: handle() awaits them while the
     // core blocks on the response frame. Frames are processed in
     // order through a promise chain so a slow hook cannot let a
-    // later frame (e.g. writeFile) overtake its response.
+    // later frame overtake its response.
     const handle = async (frame: Frame): Promise<void> => {
       const field = (i: number) => frame.fields[i]?.toString() ?? "";
       switch (frame.tag) {
-        case "L": {
-          try {
-            respond(fs.readFileSync(path.resolve(root, field(0)), "utf8"));
-          } catch (error) {
-            const code = (error as NodeJS.ErrnoException).code;
-            if (code === "ENOENT" || code === "ENOTDIR" || code === "EISDIR") {
-              if (process.env.JUNDLE_DEBUG)
-                console.error("loadFile miss:", field(0));
-              respond(null);
-            } else {
-              respondError(
-                new Error(
-                  `failed to load "${field(0)}": ${(error as Error).message}`,
-                ),
-              );
-            }
-          }
-          break;
-        }
-        case "W": {
-          // Async writes overlap core emission/manifest work; the
-          // manifest frame waits for them before build() returns.
-          const dest = path.resolve(root, field(0));
-          const dir = path.dirname(dest);
-          const data = frame.fields[1] ?? Buffer.alloc(0);
-          let mkdir = mkdirCache.get(dir);
-          if (!mkdir) {
-            mkdir = fs.promises.mkdir(dir, { recursive: true }).then(() => {});
-            mkdirCache.set(dir, mkdir);
-          }
-          const write = mkdir.then(() => fs.promises.writeFile(dest, data));
-          // M frame awaits these; avoid unhandled rejection if a
-          // write fails before it arrives.
-          write.catch(() => {});
-          pendingWrites.push(write);
-          break;
-        }
         case "P": {
           try {
             respond(await runPluginHooks(field(0), field(1)));
@@ -599,13 +567,10 @@ export async function build(
           break;
         }
         case "M": {
-          // Mark settled before awaiting writes: the core may exit
-          // while they flush, and that is not a failure.
+          // Output files are already written by the core before
+          // it sends the manifest.
           settled = true;
           const manifest = JSON.parse(field(0)) as BuildManifest;
-          const waitStart = performance.now();
-          await Promise.all(pendingWrites);
-          writeWaitMs = performance.now() - waitStart;
           child.stdin.end();
           resolvePromise(manifest);
           break;
@@ -817,7 +782,7 @@ export async function build(
     console.error(
       `jundle-profile host total_ms=${(performance.now() - profileStart).toFixed(3)} ` +
         `config_ms=${serializeMs.toFixed(3)} spawn_ms=${spawnMs.toFixed(3)} ` +
-        `spawn_to_first_frame_ms=${firstFrameMs.toFixed(3)} write_wait_ms=${writeWaitMs.toFixed(3)} ${rpc}`,
+        `spawn_to_first_frame_ms=${firstFrameMs.toFixed(3)}${rpc ? ` ${rpc}` : ""}`,
     );
   }
   return { manifest: result };

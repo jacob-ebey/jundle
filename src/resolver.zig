@@ -31,9 +31,18 @@
 //!
 //! Resolution is sequential (graph DFS), so caches need no locks.
 //! Caches (stat, package.json, package scope, module type,
-//! realpath, directory listings, and whole results keyed by
-//! importer directory) assume the filesystem is static for the
-//! duration of a build, as module identity already did.
+//! realpath, directory listings, node_modules walk candidates,
+//! proven-absent directories, interned importer directories,
+//! and whole results keyed by importer directory) assume the
+//! filesystem is static for the duration of a build, as module
+//! identity already did. Directory listings prove a file's
+//! kind and canonical path without per-file stat/realpath
+//! syscalls; a listing miss proves nothing and falls back to
+//! stat, preserving case-insensitive-filesystem semantics.
+//! package.json files are extracted by a validating scanner
+//! that indexes `exports`/`imports` entries as raw text
+//! (parsed on use), falling back to a full std.json parse on
+//! anything it does not handle exactly.
 
 const std = @import("std");
 
@@ -87,21 +96,97 @@ pub const Error = error{ ResolveFailed, OutOfMemory };
 /// pre-filtered from the full object so a subpath lookup that
 /// misses the exact key does not scan every key. Some packages
 /// declare thousands of exact export keys (one per icon).
-const SubpathPattern = struct {
-    key: []const u8,
-    value: Json,
+/// Two-part lookup key for a subpath index, hashed as the
+/// concatenation so `getAdapted` finds entries without
+/// allocating the joined key string per resolution.
+const AdaptedKey = struct {
+    prefix: []const u8,
+    rest: []const u8,
 };
 
+const AdaptedKeyContext = struct {
+    pub fn hash(_: AdaptedKeyContext, key: AdaptedKey) u64 {
+        var hasher = std.hash.Wyhash.init(0);
+        hasher.update(key.prefix);
+        hasher.update(key.rest);
+        return hasher.final();
+    }
+
+    pub fn eql(_: AdaptedKeyContext, key: AdaptedKey, stored: []const u8) bool {
+        return stored.len == key.prefix.len + key.rest.len and
+            std.mem.startsWith(u8, stored, key.prefix) and
+            std.mem.eql(u8, stored[key.prefix.len..], key.rest);
+    }
+};
+
+const SubpathPattern = struct {
+    key: []const u8,
+    entry: usize,
+};
+
+/// One `exports`/`imports` object entry. The value is kept as
+/// raw JSON text (from the package.json scanner) and parsed
+/// on first use, so a package with tens of thousands of export
+/// entries pays to parse only the entries actually resolved.
+const SubpathEntry = struct {
+    key: []const u8,
+    raw: ?[]const u8 = null,
+    parsed: ?Json = null,
+};
+
+const SubpathIndex = struct {
+    entries: []SubpathEntry,
+    by_key: std.StringHashMap(usize),
+    patterns: ?[]const SubpathPattern = null,
+    /// The whole object as a Json value, reconstructed on
+    /// demand for condition-object `exports`.
+    as_object: ?Json = null,
+};
+
+const ExportsField = union(enum) {
+    /// Non-object `exports` value (string/array/other), parsed.
+    value: Json,
+    /// Non-object `exports` raw text, parsed on first use.
+    raw: []const u8,
+    object: *SubpathIndex,
+};
+
+const ImportsField = union(enum) {
+    non_object,
+    object: *SubpathIndex,
+};
+
+const StringField = struct {
+    key: []const u8,
+    value: []const u8,
+};
+
+/// The parts of a package.json resolution consults, extracted
+/// by a validating scanner (see `scanPackageJson`) instead of
+/// building a full Json value tree: a 2.9MB icon package.json
+/// with ~25k export entries cost ~30ms to parse into Values,
+/// almost all of it entries never resolved.
 const PackageJson = struct {
     dir: []const u8,
-    value: Json,
     name: ?[]const u8,
-    /// Classification of the `exports` object keys, computed on
-    /// first use: scanning every key per resolution is quadratic
-    /// for packages with thousands of export entries.
+    /// Top-level string-valued fields; non-string values are
+    /// absent, matching the previous
+    /// `jsonString(jsonGet(value, field))` call sites
+    /// (mainFields, `type`, `name`).
+    string_fields: []const StringField,
+    exports: ?ExportsField,
+    imports: ?ImportsField,
+    /// Classification of the `exports` object keys, computed
+    /// while indexing: scanning every key per resolution is
+    /// quadratic for packages with thousands of entries.
     exports_kind: enum { unknown, subpaths, conditions, mixed } = .unknown,
-    exports_patterns: ?[]const SubpathPattern = null,
-    imports_patterns: ?[]const SubpathPattern = null,
+
+    fn stringField(self: *PackageJson, field: []const u8) ?[]const u8 {
+        for (self.string_fields) |entry| {
+            if (std.mem.eql(u8, entry.key, field)) return entry.value;
+        }
+        return null;
+    }
 };
 
 const StatKind = enum { file, directory, other, missing };
@@ -110,6 +195,78 @@ const StatKind = enum { file, directory, other, missing };
 /// canonicalize files without a realpath per file.
 const DirListing = struct {
     entries: std.StringHashMap(std.Io.File.Kind),
+};
+
+/// Result-cache key: the importer directory (interned, see
+/// `importerDir`), the specifier, and an options fingerprint id
+/// (see `optionsId`). A struct key hashes the two strings in
+/// place; the previous concatenated-string key allocated and
+/// copied ~200 bytes on every resolve, hit or miss.
+const ResultKey = struct {
+    options_id: u32,
+    dir: []const u8,
+    spec: []const u8,
+};
+
+const ResultKeyContext = struct {
+    pub fn hash(_: ResultKeyContext, key: ResultKey) u64 {
+        var hasher = std.hash.Wyhash.init(key.options_id);
+        hasher.update(key.dir);
+        hasher.update(&.{0});
+        hasher.update(key.spec);
+        return hasher.final();
+    }
+
+    pub fn eql(_: ResultKeyContext, a: ResultKey, b: ResultKey) bool {
+        return a.options_id == b.options_id and
+            std.mem.eql(u8, a.dir, b.dir) and
+            std.mem.eql(u8, a.spec, b.spec);
+    }
+};
+
+/// Owned copy of one distinct `Options` value, for fingerprint
+/// comparison. Distinct option sets per build are few (one per
+/// bundle/environment resolution), so a linear scan is fine.
+const OptionsKey = struct {
+    conditions: []const []const u8,
+    extensions: []const []const u8,
+    main_fields: []const []const u8,
+    alias: []const Alias,
+};
+
+/// One node_modules/NODE_PATH candidate for a package name,
+/// with its stat kind and (once read) package.json cached.
+/// The candidate list for an (importer directory, package
+/// name) pair is built once; bare specifiers from a directory
+/// usually repeat the same few package names (every component
+/// importing `react`, thousands importing one icon package),
+/// so the walk's joins and stat lookups are paid once per
+/// directory instead of once per specifier.
+const PackageCandidate = struct {
+    path: []const u8,
+    kind: StatKind,
+    pkg: ?*PackageJson = null,
+    pkg_known: bool = false,
+};
+
+const WalkKey = struct {
+    dir: []const u8,
+    name: []const u8,
+};
+
+const WalkKeyContext = struct {
+    pub fn hash(_: WalkKeyContext, key: WalkKey) u64 {
+        var hasher = std.hash.Wyhash.init(0);
+        hasher.update(key.dir);
+        hasher.update(&.{0});
+        hasher.update(key.name);
+        return hasher.final();
+    }
+
+    pub fn eql(_: WalkKeyContext, a: WalkKey, b: WalkKey) bool {
+        return std.mem.eql(u8, a.dir, b.dir) and
+            std.mem.eql(u8, a.name, b.name);
+    }
 };
 
 pub const Resolver = struct {
@@ -123,7 +280,34 @@ pub const Resolver = struct {
     pkg_error_cache: std.StringHashMap([]const u8),
     stat_cache: std.StringHashMap(StatKind),
     realpath_cache: std.StringHashMap([]const u8),
-    result_cache: std.StringHashMap(Result),
+    /// Directories proven (by a parent listing) not to be a
+    /// directory under that exact name, or whose realpath
+    /// failed: `canonicalDirFast` returns null for them without
+    /// another syscall, and callers fall back to stat/realpath
+    /// of the full path, so exactness is preserved.
+    missing_dir_cache: std.StringHashMap(void),
+    result_cache: std.HashMap(
+        ResultKey,
+        Result,
+        ResultKeyContext,
+        std.hash_map.default_max_load_percentage,
+    ),
+    /// Distinct options values seen, by fingerprint id.
+    options_keys: std.ArrayList(OptionsKey),
+    /// Node_modules walk candidates by (importer directory,
+    /// package name).
+    walk_cache: std.HashMap(
+        WalkKey,
+        []PackageCandidate,
+        WalkKeyContext,
+        std.hash_map.default_max_load_percentage,
+    ),
+    /// Importer directory interning: relative (or absolute)
+    /// directory string -> absolute directory string. Importers
+    /// cluster in few directories; interning avoids a join
+    /// allocation per resolve and gives result-cache keys a
+    /// stable owned directory string.
+    dir_intern: std.StringHashMap([]const u8),
     /// Nearest package.json at or above a directory.
     scope_cache: std.StringHashMap(?*PackageJson),
     /// Module type of a `.js`/`.jsx` file in a directory (nearest
@@ -147,7 +331,21 @@ pub const Resolver = struct {
             .pkg_error_cache = std.StringHashMap([]const u8).init(allocator),
             .stat_cache = std.StringHashMap(StatKind).init(allocator),
             .realpath_cache = std.StringHashMap([]const u8).init(allocator),
-            .result_cache = std.StringHashMap(Result).init(allocator),
+            .missing_dir_cache = std.StringHashMap(void).init(allocator),
+            .result_cache = std.HashMap(
+                ResultKey,
+                Result,
+                ResultKeyContext,
+                std.hash_map.default_max_load_percentage,
+            ).init(allocator),
+            .options_keys = .empty,
+            .walk_cache = std.HashMap(
+                WalkKey,
+                []PackageCandidate,
+                WalkKeyContext,
+                std.hash_map.default_max_load_percentage,
+            ).init(allocator),
+            .dir_intern = std.StringHashMap([]const u8).init(allocator),
             .scope_cache = std.StringHashMap(?*PackageJson).init(allocator),
             .type_cache = std.StringHashMap(ModuleType).init(allocator),
             .listing_cache = std.StringHashMap(?*DirListing).init(allocator),
@@ -165,6 +363,84 @@ pub const Resolver = struct {
     fn fail(self: *Resolver, comptime fmt: []const u8, args: anytype) Error {
         self.diagnostic = std.fmt.allocPrint(self.alloc(), fmt, args) catch "out of memory";
         return error.ResolveFailed;
+    }
+
+    /// Exact-size concatenation, replacing `allocPrint` format
+    /// parsing on hot paths.
+    fn concat(self: *Resolver, parts: []const []const u8) error{OutOfMemory}![]const u8 {
+        var total: usize = 0;
+        for (parts) |part| total += part.len;
+        const out = try self.alloc().alloc(u8, total);
+        var at: usize = 0;
+        for (parts) |part| {
+            @memcpy(out[at .. at + part.len], part);
+            at += part.len;
+        }
+        return out;
+    }
+
+    /// Fingerprint id for an options value, by content. The
+    /// stored copy owns its strings, so caller mutation of the
+    /// original slices is detected as a different options value.
+    fn optionsId(self: *Resolver, options: Options) Error!u32 {
+        for (self.options_keys.items, 0..) |stored, i| {
+            if (optionsEql(stored, options)) return @intCast(i);
+        }
+        const owned: OptionsKey = .{
+            .conditions = try self.dupeStrings(options.conditions),
+            .extensions = try self.dupeStrings(options.extensions),
+            .main_fields = try self.dupeStrings(options.main_fields),
+            .alias = blk: {
+                const alias = try self.alloc().alloc(Alias, options.alias.len);
+                for (options.alias, alias) |from, *to| {
+                    to.* = .{
+                        .from = try self.alloc().dupe(u8, from.from),
+                        .to = if (from.to) |target|
+                            try self.alloc().dupe(u8, target)
+                        else
+                            null,
+                    };
+                }
+                break :blk alias;
+            },
+        };
+        try self.options_keys.append(self.alloc(), owned);
+        return @intCast(self.options_keys.items.len - 1);
+    }
+
+    fn dupeStrings(
+        self: *Resolver,
+        strings: []const []const u8,
+    ) Error![]const []const u8 {
+        const out = try self.alloc().alloc([]const u8, strings.len);
+        for (strings, out) |from, *to| {
+            to.* = try self.alloc().dupe(u8, from);
+        }
+        return out;
+    }
+
+    fn optionsEql(stored: OptionsKey, options: Options) bool {
+        return stringsEql(stored.conditions, options.conditions) and
+            stringsEql(stored.extensions, options.extensions) and
+            stringsEql(stored.main_fields, options.main_fields) and
+            stored.alias.len == options.alias.len and blk: {
+            for (stored.alias, options.alias) |a, b| {
+                if (!std.mem.eql(u8, a.from, b.from)) break :blk false;
+                if ((a.to == null) != (b.to == null)) break :blk false;
+                if (a.to != null and !std.mem.eql(u8, a.to.?, b.to.?)) {
+                    break :blk false;
+                }
+            }
+            break :blk true;
+        };
+    }
+
+    fn stringsEql(a: []const []const u8, b: []const []const u8) bool {
+        if (a.len != b.len) return false;
+        for (a, b) |x, y| {
+            if (!std.mem.eql(u8, x, y)) return false;
+        }
+        return true;
     }
 
     // -----------------------------------------------------------------
@@ -410,18 +686,93 @@ pub const Resolver = struct {
         return out.items;
     }
 
-    fn statKind(self: *Resolver, path: []const u8) StatKind {
+    /// Kind of `path` (following symlinks), cached. On a cache
+    /// miss a cached directory listing proves the kind without
+    /// a stat syscall when the final component is present under
+    /// its exact name and is not a symlink: at 10k+ modules the
+    /// per-file stat was the resolver's hottest syscall, and
+    /// the listing is already needed to canonicalize the file.
+    /// A listing miss proves nothing (the name may exist under
+    /// different case), so it falls back to stat, as do symlink
+    /// and unknown-kind entries.
+    fn statKind(self: *Resolver, path: []const u8) Error!StatKind {
         if (self.stat_cache.get(path)) |cached| return cached;
-        const kind: StatKind = blk: {
-            const stat = std.Io.Dir.cwd().statFile(io(), path, .{}) catch break :blk .missing;
-            break :blk switch (stat.kind) {
-                .file => .file,
-                .directory => .directory,
-                else => .other,
-            };
+        if (try self.listingKind(path)) |proven| {
+            self.stat_cache.put(path, proven) catch {};
+            return proven;
+        }
+        // A path under a proven non-directory is missing
+        // without a stat: the node_modules walk probes several
+        // package names (and extension variants) under each
+        // importer's usually-absent `node_modules`, and one
+        // stat of that directory answers all of them.
+        if (std.fs.path.dirname(path)) |parent| {
+            if (try self.statKind(parent) != .directory) {
+                self.stat_cache.put(path, .missing) catch {};
+                return .missing;
+            }
+        }
+        const stat = std.Io.Dir.cwd().statFile(io(), path, .{}) catch {
+            self.stat_cache.put(path, .missing) catch {};
+            return .missing;
+        };
+        const kind: StatKind = switch (stat.kind) {
+            .file => .file,
+            .directory => .directory,
+            else => .other,
         };
         self.stat_cache.put(path, kind) catch {};
         return kind;
+    }
+
+    /// Kind proven by the parent directory's listing, or null
+    /// when the listing cannot prove it. A proven file also
+    /// records its canonical path, so `canonical` is then a
+    /// single cache hit.
+    fn listingKind(self: *Resolver, path: []const u8) Error!?StatKind {
+        const dir = std.fs.path.dirname(path) orelse return null;
+        const base = std.fs.path.basename(path);
+        if (base.len == 0 or std.mem.eql(u8, base, ".") or
+            std.mem.eql(u8, base, ".."))
+        {
+            return null;
+        }
+        const real_dir = (try self.canonicalDirFast(dir, false)) orelse return null;
+        // Cached listings only: building a listing to probe a
+        // possibly-missing candidate costs more than the stat
+        // it would save when the directory is not otherwise
+        // listed (bare-specifier-only importers). Confirmed
+        // files build the listing in `canonicalViaDir`.
+        const cached_listing = self.listing_cache.get(real_dir) orelse return null;
+        const listing = cached_listing orelse return null;
+        const kind = listing.entries.get(base) orelse return null;
+        switch (kind) {
+            .file => {
+                const composed = try self.joinDirBase(real_dir, base);
+                self.realpath_cache.put(path, composed) catch {};
+                return .file;
+            },
+            .directory => return .directory,
+            .sym_link, .unknown => return null,
+            else => return .other,
+        }
+    }
+
+    /// `dir` + separator + `base`, without a doubled separator
+    /// when `dir` is a filesystem root.
+    fn joinDirBase(
+        self: *Resolver,
+        dir: []const u8,
+        base: []const u8,
+    ) Error![]const u8 {
+        if (dir.len > 0 and isPathSep(dir[dir.len - 1])) {
+            return self.concat(&.{ dir, base });
+        }
+        return self.concat(&.{
+            dir,
+            if (std.fs.path.sep == '/') "/" else "\\",
+            base,
+        });
     }
 
     /// Canonical (symlink-resolved) form of an existing file
@@ -453,7 +804,7 @@ pub const Resolver = struct {
         {
             return null;
         }
-        const real_dir = (try self.canonicalDir(dir)) orelse return null;
+        const real_dir = (try self.canonicalDirFast(dir, true)) orelse return null;
         const listing = self.dirListing(real_dir) orelse return null;
         var actual = base;
         var kind = listing.entries.get(base);
@@ -469,20 +820,108 @@ pub const Resolver = struct {
             if (kind == null) return null;
         }
         if (kind.? == .sym_link or kind.? == .unknown) return null;
-        if (real_dir.len > 0 and isPathSep(real_dir[real_dir.len - 1])) {
-            return try std.fmt.allocPrint(self.alloc(), "{s}{s}", .{ real_dir, actual });
+        return try self.joinDirBase(real_dir, actual);
+    }
+
+    /// Canonical form of a directory, composed from the parent
+    /// directory's listing when possible: if the parent's
+    /// canonical form is known (or reachable by composing up to
+    /// the root, whose canonical form is one realpath) and the
+    /// listing shows this component as a plain directory under
+    /// its exact name, composition equals realpath. Symlink or
+    /// unknown-kind components, and directories outside the
+    /// root with no cached parent, use a realpath syscall
+    /// (cached) when `allow_realpath` is set -- the caller
+    /// knows the directory exists, as `canonicalViaDir` does
+    /// for a stat-confirmed file. Speculative callers
+    /// (`listingKind`, probing possibly-missing candidates)
+    /// pass false: they must not pay a realpath, or build
+    /// ancestor listings, for a directory that may not exist;
+    /// they get null and fall back to stat. A component absent
+    /// from the parent listing under its exact name also
+    /// returns null without a syscall -- it may still exist
+    /// under different case, so callers fall back to
+    /// stat/realpath of the full path -- and is
+    /// negative-cached so repeated probes (node_modules walk
+    /// candidates) stay syscall-free.
+    fn canonicalDirFast(
+        self: *Resolver,
+        dir: []const u8,
+        allow_realpath: bool,
+    ) Error!?[]const u8 {
+        if (self.realpath_cache.get(dir)) |cached| return cached;
+        if (self.missing_dir_cache.contains(dir)) return null;
+        const parent = std.fs.path.dirname(dir) orelse
+            return if (allow_realpath) self.canonicalDir(dir) else null;
+        const base = std.fs.path.basename(dir);
+        if (base.len == 0 or std.mem.eql(u8, base, ".") or
+            std.mem.eql(u8, base, ".."))
+        {
+            return if (allow_realpath) self.canonicalDir(dir) else null;
         }
-        return try std.fmt.allocPrint(
-            self.alloc(),
-            "{s}{c}{s}",
-            .{ real_dir, std.fs.path.sep, actual },
-        );
+        const parent_canonical = if (self.realpath_cache.get(parent)) |cached|
+            cached
+        else if (self.isUnderRoot(dir))
+            (try self.canonicalDirFast(parent, allow_realpath)) orelse {
+                // Negative-cache only on proof (the parent is
+                // proven absent), not on a speculative null.
+                if (self.missing_dir_cache.contains(parent)) {
+                    self.missing_dir_cache.put(dir, {}) catch {};
+                }
+                return null;
+            }
+        else
+            return if (allow_realpath) self.canonicalDir(dir) else null;
+        const listing = if (allow_realpath)
+            self.dirListing(parent_canonical) orelse
+                return self.canonicalDir(dir)
+        else blk: {
+            const cached = self.listing_cache.get(parent_canonical) orelse
+                return null;
+            break :blk cached orelse return null;
+        };
+        const kind = listing.entries.get(base) orelse {
+            self.missing_dir_cache.put(dir, {}) catch {};
+            return null;
+        };
+        switch (kind) {
+            .directory => {
+                const composed = try self.joinDirBase(parent_canonical, base);
+                self.realpath_cache.put(dir, composed) catch {};
+                return composed;
+            },
+            .sym_link, .unknown => return if (allow_realpath)
+                self.canonicalDir(dir)
+            else
+                null,
+            else => {
+                self.missing_dir_cache.put(dir, {}) catch {};
+                return null;
+            },
+        }
+    }
+
+    fn isUnderRoot(self: *Resolver, dir: []const u8) bool {
+        var root = self.root;
+        while (root.len > 1 and isPathSep(root[root.len - 1])) {
+            root = root[0 .. root.len - 1];
+        }
+        if (root.len == 0) return false;
+        if (root.len == 1 and isPathSep(root[0])) {
+            return dir.len > 1 and isPathSep(dir[0]);
+        }
+        return dir.len > root.len and
+            std.mem.startsWith(u8, dir, root) and
+            isPathSep(dir[root.len]);
     }
 
     fn canonicalDir(self: *Resolver, dir: []const u8) Error!?[]const u8 {
         if (self.realpath_cache.get(dir)) |cached| return cached;
-        const real = std.Io.Dir.realPathFileAbsoluteAlloc(io(), dir, self.alloc()) catch
+        if (self.missing_dir_cache.contains(dir)) return null;
+        const real = std.Io.Dir.realPathFileAbsoluteAlloc(io(), dir, self.alloc()) catch {
+            self.missing_dir_cache.put(dir, {}) catch {};
             return null;
+        };
         self.realpath_cache.put(dir, real) catch {};
         return real;
     }
@@ -535,6 +974,18 @@ pub const Resolver = struct {
                 return null;
             },
         };
+        // Fast path: validating scanner extracting only the
+        // consulted fields. Anything it does not handle exactly
+        // (invalid JSON, duplicate keys, deep nesting) bails to
+        // the full std.json parse below, which reproduces the
+        // original result and error diagnostics.
+        if (self.scanPackageJson(dir, text)) |pkg| {
+            self.pkg_cache.put(dir, pkg) catch {};
+            return pkg;
+        } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Bail => {},
+        }
         const parsed = std.json.parseFromSlice(Json, self.alloc(), text, .{}) catch {
             const location = jsonErrorLocation(self.alloc(), text);
             const message = try std.fmt.allocPrint(
@@ -546,14 +997,306 @@ pub const Resolver = struct {
             self.diagnostic = message;
             return error.ResolveFailed;
         };
+        const pkg = try self.packageJsonFromValue(dir, parsed.value);
+        self.pkg_cache.put(dir, pkg) catch {};
+        return pkg;
+    }
+
+    /// Extract the consulted fields from a fully parsed
+    /// package.json (scanner fallback path).
+    fn packageJsonFromValue(
+        self: *Resolver,
+        dir: []const u8,
+        value: Json,
+    ) Error!*PackageJson {
+        var fields: std.ArrayList(StringField) = .empty;
+        var exports: ?ExportsField = null;
+        var imports: ?ImportsField = null;
+        var exports_kind: @FieldType(PackageJson, "exports_kind") = .unknown;
+        if (value == .object) {
+            var it = value.object.iterator();
+            while (it.next()) |entry| {
+                const key = entry.key_ptr.*;
+                const field_value = entry.value_ptr.*;
+                if (field_value == .string) {
+                    try fields.append(self.alloc(), .{
+                        .key = key,
+                        .value = field_value.string,
+                    });
+                }
+                if (std.mem.eql(u8, key, "exports")) {
+                    if (field_value == .object) {
+                        const index = try self.indexFromObject(field_value.object);
+                        exports = .{ .object = index };
+                        exports_kind = indexKind(index);
+                    } else {
+                        exports = .{ .value = field_value };
+                    }
+                } else if (std.mem.eql(u8, key, "imports")) {
+                    imports = if (field_value == .object)
+                        .{ .object = try self.indexFromObject(field_value.object) }
+                    else
+                        .non_object;
+                }
+            }
+        }
         const pkg = try self.alloc().create(PackageJson);
         pkg.* = .{
             .dir = dir,
-            .value = parsed.value,
-            .name = jsonString(jsonGet(parsed.value, "name")),
+            .name = null,
+            .string_fields = fields.items,
+            .exports = exports,
+            .imports = imports,
+            .exports_kind = exports_kind,
         };
-        self.pkg_cache.put(dir, pkg) catch {};
+        pkg.name = pkg.stringField("name");
         return pkg;
+    }
+
+    fn indexFromObject(
+        self: *Resolver,
+        object: std.json.ObjectMap,
+    ) Error!*SubpathIndex {
+        const entries = try self.alloc().alloc(SubpathEntry, object.count());
+        var by_key = std.StringHashMap(usize).init(self.alloc());
+        try by_key.ensureTotalCapacity(@intCast(object.count()));
+        var it = object.iterator();
+        var i: usize = 0;
+        while (it.next()) |entry| : (i += 1) {
+            entries[i] = .{ .key = entry.key_ptr.*, .parsed = entry.value_ptr.* };
+            by_key.putAssumeCapacity(entry.key_ptr.*, i);
+        }
+        const index = try self.alloc().create(SubpathIndex);
+        index.* = .{ .entries = entries, .by_key = by_key };
+        return index;
+    }
+
+    fn indexKind(
+        index: *SubpathIndex,
+    ) @FieldType(PackageJson, "exports_kind") {
+        var has_dot_key = false;
+        var has_condition_key = false;
+        for (index.entries) |entry| {
+            if (std.mem.startsWith(u8, entry.key, ".")) {
+                has_dot_key = true;
+            } else {
+                has_condition_key = true;
+            }
+            if (has_dot_key and has_condition_key) break;
+        }
+        return if (has_dot_key and has_condition_key)
+            .mixed
+        else if (has_condition_key)
+            .conditions
+        else
+            .subpaths;
+    }
+
+    /// Parsed value of one subpath entry, parsing its raw text
+    /// on first use. The scanner validated the text, so a parse
+    /// failure here is not expected; it is reported as a
+    /// resolution failure rather than crashing.
+    fn entryValue(
+        self: *Resolver,
+        index: *SubpathIndex,
+        entry_index: usize,
+    ) Error!Json {
+        const entry = &index.entries[entry_index];
+        if (entry.parsed) |parsed| return parsed;
+        const raw = entry.raw orelse return .null;
+        const parsed = std.json.parseFromSlice(Json, self.alloc(), raw, .{}) catch |err|
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return self.fail("invalid package.json entry", .{}),
+            };
+        entry.parsed = parsed.value;
+        return parsed.value;
+    }
+
+    /// Whole subpath object as a Json value (condition-object
+    /// `exports`), reconstructed once from the index.
+    fn indexAsObject(self: *Resolver, index: *SubpathIndex) Error!Json {
+        if (index.as_object) |object| return object;
+        var object = std.json.ObjectMap.empty;
+        try object.ensureTotalCapacity(
+            self.alloc(),
+            @intCast(index.entries.len),
+        );
+        for (index.entries, 0..) |entry, i| {
+            object.putAssumeCapacity(
+                entry.key,
+                try self.entryValue(index, i),
+            );
+        }
+        const value: Json = .{ .object = object };
+        index.as_object = value;
+        return value;
+    }
+
+    // -----------------------------------------------------------------
+    // package.json scanner
+    //
+    // A validating JSON scanner that extracts the consulted
+    // fields and indexes `exports`/`imports` entries by key,
+    // keeping values as raw text. It must never accept input
+    // std.json would reject, or extract different fields than
+    // the full parse would: on any doubt it returns error.Bail
+    // and the caller falls back to std.json. Bail cases include
+    // invalid syntax, duplicate top-level or subpath keys
+    // (std.json keeps the last value at the first position),
+    // and nesting deeper than the cap.
+    // -----------------------------------------------------------------
+
+    const ScanError = error{ Bail, OutOfMemory };
+
+    fn scanPackageJson(
+        self: *Resolver,
+        dir: []const u8,
+        text: []const u8,
+    ) ScanError!*PackageJson {
+        var scanner: JsonScanner = .{ .text = text, .allocator = self.alloc() };
+        scanner.skipWs();
+        if (scanner.peek() != '{') {
+            // Non-object package.json: no consulted fields.
+            try scanner.skipValue(0);
+            scanner.skipWs();
+            if (scanner.pos != text.len) return error.Bail;
+            const pkg = try self.alloc().create(PackageJson);
+            pkg.* = .{
+                .dir = dir,
+                .name = null,
+                .string_fields = &.{},
+                .exports = null,
+                .imports = null,
+            };
+            return pkg;
+        }
+        scanner.pos += 1;
+        var fields: std.ArrayList(StringField) = .empty;
+        var seen = std.StringHashMap(void).init(self.alloc());
+        var exports: ?ExportsField = null;
+        var imports: ?ImportsField = null;
+        var exports_kind: @FieldType(PackageJson, "exports_kind") = .unknown;
+        scanner.skipWs();
+        if (scanner.peek() == '}') {
+            scanner.pos += 1;
+        } else while (true) {
+            scanner.skipWs();
+            if (scanner.peek() != '"') return error.Bail;
+            const key = try self.decodeString(try scanner.scanString());
+            if (seen.contains(key)) return error.Bail;
+            try seen.put(key, {});
+            try scanner.expect(':');
+            scanner.skipWs();
+            const value_start = scanner.pos;
+            if (std.mem.eql(u8, key, "exports")) {
+                if (scanner.peek() == '{') {
+                    const index = try self.scanSubpathIndex(&scanner);
+                    exports = .{ .object = index };
+                    exports_kind = indexKind(index);
+                } else {
+                    try scanner.skipValue(0);
+                    exports = .{ .raw = text[value_start..scanner.pos] };
+                }
+            } else if (std.mem.eql(u8, key, "imports")) {
+                if (scanner.peek() == '{') {
+                    imports = .{
+                        .object = try self.scanSubpathIndex(&scanner),
+                    };
+                } else {
+                    try scanner.skipValue(0);
+                    imports = .non_object;
+                }
+            } else if (scanner.peek() == '"') {
+                const value = try self.decodeString(try scanner.scanString());
+                try fields.append(self.alloc(), .{ .key = key, .value = value });
+            } else {
+                try scanner.skipValue(0);
+            }
+            scanner.skipWs();
+            if (scanner.peek() == ',') {
+                scanner.pos += 1;
+                continue;
+            }
+            if (scanner.peek() == '}') {
+                scanner.pos += 1;
+                break;
+            }
+            return error.Bail;
+        }
+        scanner.skipWs();
+        if (scanner.pos != text.len) return error.Bail;
+        const pkg = try self.alloc().create(PackageJson);
+        pkg.* = .{
+            .dir = dir,
+            .name = null,
+            .string_fields = fields.items,
+            .exports = exports,
+            .imports = imports,
+            .exports_kind = exports_kind,
+        };
+        pkg.name = pkg.stringField("name");
+        return pkg;
+    }
+
+    fn scanSubpathIndex(
+        self: *Resolver,
+        scanner: *JsonScanner,
+    ) ScanError!*SubpathIndex {
+        // Caller checked the opening brace.
+        scanner.pos += 1;
+        var entries: std.ArrayList(SubpathEntry) = .empty;
+        var by_key = std.StringHashMap(usize).init(self.alloc());
+        scanner.skipWs();
+        if (scanner.peek() == '}') {
+            scanner.pos += 1;
+        } else while (true) {
+            scanner.skipWs();
+            if (scanner.peek() != '"') return error.Bail;
+            const key = try self.decodeString(try scanner.scanString());
+            if (by_key.contains(key)) return error.Bail;
+            try scanner.expect(':');
+            scanner.skipWs();
+            const value_start = scanner.pos;
+            try scanner.skipValue(0);
+            try by_key.put(key, entries.items.len);
+            try entries.append(self.alloc(), .{
+                .key = key,
+                .raw = scanner.text[value_start..scanner.pos],
+            });
+            scanner.skipWs();
+            if (scanner.peek() == ',') {
+                scanner.pos += 1;
+                continue;
+            }
+            if (scanner.peek() == '}') {
+                scanner.pos += 1;
+                break;
+            }
+            return error.Bail;
+        }
+        const index = try self.alloc().create(SubpathIndex);
+        index.* = .{ .entries = entries.items, .by_key = by_key };
+        return index;
+    }
+
+    /// Decoded string content: the raw slice when it contains
+    /// no escapes, else std.json's decoding of the quoted text.
+    fn decodeString(
+        self: *Resolver,
+        scanned: JsonScanner.ScannedString,
+    ) ScanError![]const u8 {
+        if (!scanned.escapes) return scanned.content;
+        const parsed = std.json.parseFromSlice(
+            []const u8,
+            self.alloc(),
+            scanned.quoted,
+            .{},
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.Bail,
+        };
+        return parsed.value;
     }
 
     /// Nearest package.json at or above `dir` (the package scope),
@@ -593,12 +1336,12 @@ pub const Resolver = struct {
         depth: usize,
     ) Error!?[]const u8 {
         if (depth > 16) return null;
-        const kind = self.statKind(path);
+        const kind = try self.statKind(path);
         if (kind == .file) return try self.canonical(path);
         for (options.extensions) |extension| {
             if (extension.len == 0) continue;
             const candidate = try self.appendSuffix(path, extension);
-            if (self.statKind(candidate) == .file) return try self.canonical(candidate);
+            if (try self.statKind(candidate) == .file) return try self.canonical(candidate);
         }
         if (kind == .directory) {
             return self.loadAsDir(options, path, depth + 1);
@@ -614,7 +1357,7 @@ pub const Resolver = struct {
     ) Error!?[]const u8 {
         if (try self.packageJson(dir)) |pkg| {
             for (options.main_fields) |field| {
-                const value = jsonString(jsonGet(pkg.value, field)) orelse continue;
+                const value = pkg.stringField(field) orelse continue;
                 if (value.len == 0) continue;
                 const candidate = try self.join(&.{ dir, value });
                 if (try self.loadAsFileOrDir(options, candidate, depth + 1)) |found| {
@@ -623,11 +1366,11 @@ pub const Resolver = struct {
             }
         }
         const index = try self.join(&.{ dir, "index" });
-        if (self.statKind(index) == .file) return try self.canonical(index);
+        if (try self.statKind(index) == .file) return try self.canonical(index);
         for (options.extensions) |extension| {
             if (extension.len == 0) continue;
             const candidate = try self.appendSuffix(index, extension);
-            if (self.statKind(candidate) == .file) return try self.canonical(candidate);
+            if (try self.statKind(candidate) == .file) return try self.canonical(candidate);
         }
         return null;
     }
@@ -664,39 +1407,11 @@ pub const Resolver = struct {
         allow_bare: bool,
     ) Error!Target {
         switch (value) {
-            .string => |target| {
-                var resolved = target;
-                if (capture) |text| {
-                    if (std.mem.indexOfScalar(u8, target, '*')) |star| {
-                        resolved = try std.fmt.allocPrint(
-                            self.alloc(),
-                            "{s}{s}{s}",
-                            .{ target[0..star], text, target[star + 1 ..] },
-                        );
-                    } else if (std.mem.endsWith(u8, target, "/")) {
-                        resolved = try std.fmt.allocPrint(
-                            self.alloc(),
-                            "{s}{s}",
-                            .{ target, text },
-                        );
-                    }
-                }
-                if (std.mem.startsWith(u8, resolved, "./") or
-                    std.mem.startsWith(u8, resolved, "../") or
-                    std.mem.startsWith(u8, resolved, "/"))
-                {
-                    // A capture must not escape the package.
-                    if (capture) |text| {
-                        var it = std.mem.splitScalar(u8, text, '/');
-                        while (it.next()) |segment| {
-                            if (std.mem.eql(u8, segment, "..")) return .blocked;
-                        }
-                    }
-                    return .{ .path = resolved };
-                }
-                if (allow_bare and resolved.len > 0) return .{ .path = resolved };
-                return .blocked;
-            },
+            .string => |target| return self.resolveTargetString(
+                target,
+                capture,
+                allow_bare,
+            ),
             .array => |items| {
                 for (items.items) |item| {
                     const resolved = try self.resolveTarget(options, item, capture, allow_bare);
@@ -723,42 +1438,208 @@ pub const Resolver = struct {
         }
     }
 
+    fn resolveTargetString(
+        self: *Resolver,
+        target: []const u8,
+        capture: ?[]const u8,
+        allow_bare: bool,
+    ) error{OutOfMemory}!Target {
+        var resolved = target;
+        if (capture) |text| {
+            if (std.mem.indexOfScalar(u8, target, '*')) |star| {
+                resolved = try self.concat(
+                    &.{ target[0..star], text, target[star + 1 ..] },
+                );
+            } else if (std.mem.endsWith(u8, target, "/")) {
+                resolved = try self.concat(&.{ target, text });
+            }
+        }
+        if (std.mem.startsWith(u8, resolved, "./") or
+            std.mem.startsWith(u8, resolved, "../") or
+            std.mem.startsWith(u8, resolved, "/"))
+        {
+            // A capture must not escape the package.
+            if (capture) |text| {
+                var it = std.mem.splitScalar(u8, text, '/');
+                while (it.next()) |segment| {
+                    if (std.mem.eql(u8, segment, "..")) return .blocked;
+                }
+            }
+            return .{ .path = resolved };
+        }
+        if (allow_bare and resolved.len > 0) return .{ .path = resolved };
+        return .blocked;
+    }
+
+    /// `resolveTarget` over a subpath entry's raw JSON text,
+    /// without parsing it into a Json tree: icon packages
+    /// resolve thousands of distinct entries, each a small
+    /// condition object. The text was validated by the
+    /// package.json scanner; error.Bail falls back to parsing.
+    fn resolveEntryTarget(
+        self: *Resolver,
+        options: Options,
+        index: *SubpathIndex,
+        entry_index: usize,
+        capture: ?[]const u8,
+        allow_bare: bool,
+    ) Error!Target {
+        const entry = &index.entries[entry_index];
+        if (entry.parsed == null) {
+            if (entry.raw) |raw| {
+                return self.resolveTargetRaw(
+                    options,
+                    raw,
+                    capture,
+                    allow_bare,
+                ) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.Bail => try self.resolveTarget(
+                        options,
+                        try self.entryValue(index, entry_index),
+                        capture,
+                        allow_bare,
+                    ),
+                };
+            }
+        }
+        return self.resolveTarget(
+            options,
+            try self.entryValue(index, entry_index),
+            capture,
+            allow_bare,
+        );
+    }
+
+    fn resolveTargetRaw(
+        self: *Resolver,
+        options: Options,
+        raw: []const u8,
+        capture: ?[]const u8,
+        allow_bare: bool,
+    ) ScanError!Target {
+        var scanner: JsonScanner = .{
+            .text = raw,
+            .allocator = self.alloc(),
+        };
+        scanner.skipWs();
+        switch (scanner.peek() orelse return error.Bail) {
+            '"' => {
+                const target = try self.decodeString(
+                    try scanner.scanString(),
+                );
+                return self.resolveTargetString(target, capture, allow_bare);
+            },
+            '{' => {
+                scanner.pos += 1;
+                scanner.skipWs();
+                if (scanner.peek() == '}') return .no_match;
+                while (true) {
+                    scanner.skipWs();
+                    if (scanner.peek() != '"') return error.Bail;
+                    const key = try self.decodeString(
+                        try scanner.scanString(),
+                    );
+                    try scanner.expect(':');
+                    scanner.skipWs();
+                    const value_start = scanner.pos;
+                    try scanner.skipValue(0);
+                    if (conditionMatches(options, key)) {
+                        const resolved = try self.resolveTargetRaw(
+                            options,
+                            raw[value_start..scanner.pos],
+                            capture,
+                            allow_bare,
+                        );
+                        if (resolved != .no_match) return resolved;
+                    }
+                    scanner.skipWs();
+                    if (scanner.peek() == ',') {
+                        scanner.pos += 1;
+                        continue;
+                    }
+                    if (scanner.peek() == '}') return .no_match;
+                    return error.Bail;
+                }
+            },
+            '[' => {
+                scanner.pos += 1;
+                scanner.skipWs();
+                if (scanner.peek() == ']') return .blocked;
+                while (true) {
+                    scanner.skipWs();
+                    const value_start = scanner.pos;
+                    try scanner.skipValue(0);
+                    const resolved = try self.resolveTargetRaw(
+                        options,
+                        raw[value_start..scanner.pos],
+                        capture,
+                        allow_bare,
+                    );
+                    if (resolved == .path) return resolved;
+                    scanner.skipWs();
+                    if (scanner.peek() == ',') {
+                        scanner.pos += 1;
+                        continue;
+                    }
+                    if (scanner.peek() == ']') return .blocked;
+                    return error.Bail;
+                }
+            },
+            // null, number, bool: validated raw text.
+            else => return .blocked,
+        }
+    }
+
     /// Match `subpath` ("." or "./...") against an exports/imports
     /// object: exact key, then best pattern (longest prefix, then
     /// longest key), including trailing-slash folder mappings.
-    /// `patterns_cache` memoizes the object's pattern keys (in
+    /// The index memoizes the object's pattern keys (in
     /// declaration order) so an exact-key miss does not scan
     /// every key of a package with thousands of exact exports.
     fn matchSubpath(
         self: *Resolver,
         options: Options,
-        object: std.json.ObjectMap,
-        subpath: []const u8,
+        index: *SubpathIndex,
+        key_prefix: []const u8,
+        key_rest: []const u8,
         allow_bare: bool,
-        patterns_cache: *?[]const SubpathPattern,
     ) Error!Target {
-        if (object.get(subpath)) |value| {
-            return self.resolveTarget(options, value, null, allow_bare);
+        // Exact-key lookup without allocating the joined key:
+        // exports keys are "." ++ subpath ("" or "/...").
+        if (index.by_key.getAdapted(
+            AdaptedKey{ .prefix = key_prefix, .rest = key_rest },
+            AdaptedKeyContext{},
+        )) |entry_index| {
+            return self.resolveEntryTarget(
+                options,
+                index,
+                entry_index,
+                null,
+                allow_bare,
+            );
         }
-        const patterns = patterns_cache.* orelse blk: {
+        const subpath = if (key_prefix.len == 0)
+            key_rest
+        else
+            try self.concat(&.{ key_prefix, key_rest });
+        const patterns = index.patterns orelse blk: {
             var list: std.ArrayList(SubpathPattern) = .empty;
-            var it = object.iterator();
-            while (it.next()) |entry| {
-                const key = entry.key_ptr.*;
-                if (std.mem.indexOfScalar(u8, key, '*') != null or
-                    std.mem.endsWith(u8, key, "/"))
+            for (index.entries, 0..) |entry, i| {
+                if (std.mem.indexOfScalar(u8, entry.key, '*') != null or
+                    std.mem.endsWith(u8, entry.key, "/"))
                 {
                     try list.append(self.alloc(), .{
-                        .key = key,
-                        .value = entry.value_ptr.*,
+                        .key = entry.key,
+                        .entry = i,
                     });
                 }
             }
-            patterns_cache.* = list.items;
+            index.patterns = list.items;
             break :blk list.items;
         };
         var best: ?struct {
-            value: Json,
+            entry: usize,
             capture: []const u8,
             prefix_len: usize,
             key_len: usize,
@@ -789,7 +1670,7 @@ pub const Resolver = struct {
                     (prefix_len == best.?.prefix_len and key.len > best.?.key_len))
                 {
                     best = .{
-                        .value = pattern.value,
+                        .entry = pattern.entry,
                         .capture = text,
                         .prefix_len = prefix_len,
                         .key_len = key.len,
@@ -798,46 +1679,29 @@ pub const Resolver = struct {
             }
         }
         if (best) |match| {
-            return self.resolveTarget(options, match.value, match.capture, allow_bare);
+            return self.resolveEntryTarget(
+                options,
+                index,
+                match.entry,
+                match.capture,
+                allow_bare,
+            );
         }
         return .no_match;
     }
 
-    /// Resolve a package's `exports` for `subpath`. The target then
-    /// goes through file/directory probing, as enhanced-resolve did.
+    /// Resolve a package's `exports` for `subpath` ("" for the
+    /// package root, else "/sub/..."). The target then goes
+    /// through file/directory probing, as enhanced-resolve did.
     fn resolveExports(
         self: *Resolver,
         options: Options,
         pkg: *PackageJson,
         subpath: []const u8,
     ) Error![]const u8 {
-        const exports = jsonGet(pkg.value, "exports").?;
         const target: Target = blk: {
-            switch (exports) {
-                .string, .array => {
-                    if (!std.mem.eql(u8, subpath, ".")) break :blk .no_match;
-                    break :blk try self.resolveTarget(options, exports, null, false);
-                },
-                .object => |object| {
-                    if (pkg.exports_kind == .unknown) {
-                        var has_dot_key = false;
-                        var has_condition_key = false;
-                        var it = object.iterator();
-                        while (it.next()) |entry| {
-                            if (std.mem.startsWith(u8, entry.key_ptr.*, ".")) {
-                                has_dot_key = true;
-                            } else {
-                                has_condition_key = true;
-                            }
-                            if (has_dot_key and has_condition_key) break;
-                        }
-                        pkg.exports_kind = if (has_dot_key and has_condition_key)
-                            .mixed
-                        else if (has_condition_key)
-                            .conditions
-                        else
-                            .subpaths;
-                    }
+            switch (pkg.exports.?) {
+                .object => |index| {
                     if (pkg.exports_kind == .mixed) {
                         return self.fail(
                             "invalid \"exports\" in {s}: keys must be all subpaths or all conditions",
@@ -845,18 +1709,53 @@ pub const Resolver = struct {
                         );
                     }
                     if (pkg.exports_kind == .conditions) {
-                        if (!std.mem.eql(u8, subpath, ".")) break :blk .no_match;
-                        break :blk try self.resolveTarget(options, exports, null, false);
+                        if (subpath.len != 0) break :blk .no_match;
+                        break :blk try self.resolveTarget(
+                            options,
+                            try self.indexAsObject(index),
+                            null,
+                            false,
+                        );
                     }
                     break :blk try self.matchSubpath(
                         options,
-                        object,
+                        index,
+                        ".",
                         subpath,
                         false,
-                        &pkg.exports_patterns,
                     );
                 },
-                else => break :blk .no_match,
+                .value => |exports| switch (exports) {
+                    .string, .array => {
+                        if (subpath.len != 0) break :blk .no_match;
+                        break :blk try self.resolveTarget(options, exports, null, false);
+                    },
+                    else => break :blk .no_match,
+                },
+                .raw => |raw| {
+                    const parsed = std.json.parseFromSlice(
+                        Json,
+                        self.alloc(),
+                        raw,
+                        .{},
+                    ) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => return self.fail("invalid package.json entry", .{}),
+                    };
+                    pkg.exports = .{ .value = parsed.value };
+                    switch (parsed.value) {
+                        .string, .array => {
+                            if (subpath.len != 0) break :blk .no_match;
+                            break :blk try self.resolveTarget(
+                                options,
+                                parsed.value,
+                                null,
+                                false,
+                            );
+                        },
+                        else => break :blk .no_match,
+                    }
+                },
             }
         };
         switch (target) {
@@ -865,7 +1764,11 @@ pub const Resolver = struct {
                 if (try self.loadAsFileOrDir(options, candidate, 0)) |found| return found;
                 return self.fail(
                     "\"{s}\" is exported as \"{s}\" from package \"{s}\", but that file does not exist",
-                    .{ subpath, path, pkg.name orelse try self.relative(pkg.dir) },
+                    .{
+                        try self.concat(&.{ ".", subpath }),
+                        path,
+                        pkg.name orelse try self.relative(pkg.dir),
+                    },
                 );
             },
             .blocked, .no_match => {
@@ -877,7 +1780,7 @@ pub const Resolver = struct {
                 return self.fail(
                     "\"{s}\" is not exported from package \"{s}\" under conditions [{s}] (see \"exports\" in {s})",
                     .{
-                        subpath,
+                        try self.concat(&.{ ".", subpath }),
                         pkg.name orelse try self.relative(pkg.dir),
                         conditions.items,
                         try self.relative(try self.join(&.{ pkg.dir, "package.json" })),
@@ -901,23 +1804,24 @@ pub const Resolver = struct {
                 "\"{s}\" is an \"imports\" specifier, but no package.json was found above the importer",
                 .{spec},
             );
-        const imports = jsonGet(pkg.value, "imports") orelse
+        const imports = pkg.imports orelse
             return self.fail(
                 "\"{s}\" is not defined in \"imports\" of {s}",
                 .{ spec, try self.relative(try self.join(&.{ pkg.dir, "package.json" })) },
             );
-        if (imports != .object) {
-            return self.fail(
+        const index = switch (imports) {
+            .object => |object_index| object_index,
+            .non_object => return self.fail(
                 "\"imports\" in {s} must be an object",
                 .{try self.relative(try self.join(&.{ pkg.dir, "package.json" }))},
-            );
-        }
+            ),
+        };
         const target = try self.matchSubpath(
             options,
-            imports.object,
+            index,
+            "",
             spec,
             true,
-            &pkg.imports_patterns,
         );
         switch (target) {
             .path => |path| {
@@ -973,31 +1877,106 @@ pub const Resolver = struct {
     fn resolvePackageCandidate(
         self: *Resolver,
         options: Options,
-        candidate: []const u8,
+        candidate: *PackageCandidate,
         subpath: []const u8, // "" or "/sub/..."
     ) Error!?[]const u8 {
-        if (self.statKind(candidate) != .directory) {
+        if (candidate.kind != .directory) {
             // A file package (node_modules/filepkg.js) or absent.
             if (subpath.len == 0) {
-                return self.loadAsFileOrDir(options, candidate, 0);
+                return self.loadAsFileOrDir(options, candidate.path, 0);
             }
             return null;
         }
-        const pkg = try self.packageJson(candidate);
+        const pkg = if (candidate.pkg_known) candidate.pkg else blk: {
+            const read = try self.packageJson(candidate.path);
+            candidate.pkg = read;
+            candidate.pkg_known = true;
+            break :blk read;
+        };
         if (pkg) |package| {
-            if (jsonGet(package.value, "exports") != null) {
-                const key = if (subpath.len == 0)
-                    "."
-                else
-                    try std.fmt.allocPrint(self.alloc(), ".{s}", .{subpath});
-                return try self.resolveExports(options, package, key);
+            if (package.exports != null) {
+                return try self.resolveExports(options, package, subpath);
             }
         }
         if (subpath.len == 0) {
-            return self.loadAsDir(options, candidate, 0);
+            return self.loadAsDir(options, candidate.path, 0);
         }
-        const target = try self.join(&.{ candidate, subpath[1..] });
+        const target = try self.join(&.{ candidate.path, subpath[1..] });
         return self.loadAsFileOrDir(options, target, 0);
+    }
+
+    /// Ordered node_modules/NODE_PATH candidates for `name`
+    /// from `importer_dir`, cached. The list is truncated after
+    /// the first directory candidate declaring `exports`: the
+    /// walk can never pass it (exports resolution returns or
+    /// errors), so farther candidates are unreachable. Reading
+    /// that package.json during construction only populates
+    /// the package caches; an invalid one still errors only
+    /// when the walk actually reaches the candidate.
+    fn packageCandidates(
+        self: *Resolver,
+        importer_dir: []const u8,
+        name: []const u8,
+    ) Error![]PackageCandidate {
+        const key: WalkKey = .{ .dir = importer_dir, .name = name };
+        const entry = try self.walk_cache.getOrPut(key);
+        if (entry.found_existing) return entry.value_ptr.*;
+        errdefer _ = self.walk_cache.remove(key);
+        var list: std.ArrayList(PackageCandidate) = .empty;
+        var stopped = false;
+        var dir = importer_dir;
+        while (!stopped) {
+            if (!std.mem.eql(u8, std.fs.path.basename(dir), "node_modules")) {
+                const candidate = try self.join(&.{ dir, "node_modules", name });
+                stopped = try self.appendCandidate(&list, candidate);
+            }
+            dir = std.fs.path.dirname(dir) orelse break;
+        }
+        if (!stopped) {
+            for (self.node_path) |node_path_entry| {
+                if (node_path_entry.len == 0) continue;
+                const base = if (std.fs.path.isAbsolute(node_path_entry))
+                    node_path_entry
+                else
+                    try self.join(&.{ self.root, node_path_entry });
+                const candidate = try self.join(&.{ base, name });
+                if (try self.appendCandidate(&list, candidate)) break;
+            }
+        }
+        entry.key_ptr.* = .{
+            .dir = importer_dir,
+            .name = try self.alloc().dupe(u8, name),
+        };
+        entry.value_ptr.* = list.items;
+        return list.items;
+    }
+
+    /// Append one candidate; returns true when the walk cannot
+    /// pass it (a directory declaring `exports`).
+    fn appendCandidate(
+        self: *Resolver,
+        list: *std.ArrayList(PackageCandidate),
+        path: []const u8,
+    ) Error!bool {
+        const kind = try self.statKind(path);
+        var candidate: PackageCandidate = .{ .path = path, .kind = kind };
+        var stop = false;
+        if (kind == .directory) {
+            if (self.packageJson(path)) |pkg| {
+                candidate.pkg = pkg;
+                candidate.pkg_known = true;
+                if (pkg) |package| {
+                    stop = package.exports != null;
+                }
+            } else |err| switch (err) {
+                error.OutOfMemory => return err,
+                // Invalid package.json: leave pkg unknown so the
+                // error surfaces when the walk reaches here.
+                error.ResolveFailed => {},
+            }
+        }
+        try list.append(self.alloc(), candidate);
+        return stop;
     }
 
     fn resolveBare(
@@ -1017,38 +1996,20 @@ pub const Resolver = struct {
         if (try self.packageScope(importer_dir)) |scope| {
             if (scope.name) |name| {
                 if (std.mem.eql(u8, name, parsed.name) and
-                    jsonGet(scope.value, "exports") != null)
+                    scope.exports != null)
                 {
-                    const key = if (parsed.subpath.len == 0)
-                        "."
-                    else
-                        try std.fmt.allocPrint(self.alloc(), ".{s}", .{parsed.subpath});
-                    return self.resolveExports(options, scope, key);
+                    return self.resolveExports(options, scope, parsed.subpath);
                 }
             }
         }
 
-        // node_modules walk.
-        var dir = importer_dir;
-        while (true) {
-            if (!std.mem.eql(u8, std.fs.path.basename(dir), "node_modules")) {
-                const candidate = try self.join(&.{ dir, "node_modules", parsed.name });
-                if (try self.resolvePackageCandidate(options, candidate, parsed.subpath)) |found| {
-                    return found;
-                }
-            }
-            dir = std.fs.path.dirname(dir) orelse break;
-        }
-
-        // NODE_PATH directories.
-        for (self.node_path) |entry| {
-            if (entry.len == 0) continue;
-            const base = if (std.fs.path.isAbsolute(entry))
-                entry
-            else
-                try self.join(&.{ self.root, entry });
-            const candidate = try self.join(&.{ base, parsed.name });
-            if (try self.resolvePackageCandidate(options, candidate, parsed.subpath)) |found| {
+        const candidates = try self.packageCandidates(importer_dir, parsed.name);
+        for (candidates) |*candidate| {
+            if (try self.resolvePackageCandidate(
+                options,
+                candidate,
+                parsed.subpath,
+            )) |found| {
                 return found;
             }
         }
@@ -1075,10 +2036,8 @@ pub const Resolver = struct {
         for (mapping.substitutions) |substitution| {
             var substituted = substitution;
             if (std.mem.indexOfScalar(u8, substitution, '*')) |star| {
-                substituted = try std.fmt.allocPrint(
-                    self.alloc(),
-                    "{s}{s}{s}",
-                    .{ substitution[0..star], capture, substitution[star + 1 ..] },
+                substituted = try self.concat(
+                    &.{ substitution[0..star], capture, substitution[star + 1 ..] },
                 );
             }
             const candidate = if (std.fs.path.isAbsolute(substituted) or
@@ -1148,19 +2107,25 @@ pub const Resolver = struct {
     // -----------------------------------------------------------------
 
     fn moduleType(self: *Resolver, absolute: []const u8) Error!ModuleType {
-        if (std.mem.endsWith(u8, absolute, ".cjs") or
-            std.mem.endsWith(u8, absolute, ".cts")) return .commonjs;
-        if (std.mem.endsWith(u8, absolute, ".mjs") or
-            std.mem.endsWith(u8, absolute, ".mts")) return .module;
-        if (std.mem.endsWith(u8, absolute, ".json")) return .json;
-        if (std.mem.endsWith(u8, absolute, ".wasm")) return .wasm;
-        if (std.mem.endsWith(u8, absolute, ".node")) return .addon;
-        if (std.mem.endsWith(u8, absolute, ".js") or
-            std.mem.endsWith(u8, absolute, ".jsx"))
-        {
+        // Dispatch on the basename extension; equivalent to the
+        // previous endsWith chain (`.mjs` must not fall into the
+        // `.js` case, a dot in a directory component is not an
+        // extension, and a bare `.js` basename counts).
+        const base = std.fs.path.basename(absolute);
+        const dot = std.mem.lastIndexOfScalar(u8, base, '.') orelse
+            return .module;
+        const ext = base[dot + 1 ..];
+        if (std.mem.eql(u8, ext, "js") or std.mem.eql(u8, ext, "jsx")) {
             const dir = std.fs.path.dirname(absolute) orelse return .commonjs;
             return self.jsModuleType(dir);
         }
+        if (std.mem.eql(u8, ext, "cjs") or std.mem.eql(u8, ext, "cts")) {
+            return .commonjs;
+        }
+        if (std.mem.eql(u8, ext, "json")) return .json;
+        if (std.mem.eql(u8, ext, "wasm")) return .wasm;
+        if (std.mem.eql(u8, ext, "node")) return .addon;
+        // `.mjs`/`.mts` and everything else.
         return .module;
     }
 
@@ -1175,7 +2140,7 @@ pub const Resolver = struct {
             error.ResolveFailed => null,
         };
         const result: ModuleType = if (pkg) |package| blk: {
-            const type_value = jsonString(jsonGet(package.value, "type"));
+            const type_value = package.stringField("type");
             break :blk if (type_value != null and
                 std.mem.eql(u8, type_value.?, "module"))
                 .module
@@ -1193,12 +2158,21 @@ pub const Resolver = struct {
     // Entry point
     // -----------------------------------------------------------------
 
+    /// Absolute directory of the importer, interned by its
+    /// directory string: importers cluster in few directories,
+    /// so this is usually one hash lookup instead of a join
+    /// allocation, and the returned string is owned by the
+    /// resolver (stable cache-key material).
     fn importerDir(self: *Resolver, importer: []const u8) Error![]const u8 {
         if (importer.len == 0 or importer[0] == 0) return self.root;
         // Virtual/scheme importer ids have no directory.
         if (std.mem.indexOf(u8, importer, "://") != null) return self.root;
         if (std.fs.path.isAbsolute(importer)) {
-            return std.fs.path.dirname(importer) orelse self.root;
+            const dir = std.fs.path.dirname(importer) orelse return self.root;
+            if (self.dir_intern.get(dir)) |cached| return cached;
+            const owned = try self.alloc().dupe(u8, dir);
+            self.dir_intern.put(owned, owned) catch {};
+            return owned;
         }
         // Root-relative importer: dirname(join(root, importer))
         // is join(root, dirname(importer)), except when the final
@@ -1213,7 +2187,11 @@ pub const Resolver = struct {
             return std.fs.path.dirname(absolute) orelse self.root;
         }
         const dir = std.fs.path.dirname(importer) orelse return self.root;
-        return self.join(&.{ self.root, dir });
+        if (self.dir_intern.get(dir)) |cached| return cached;
+        const joined = try self.join(&.{ self.root, dir });
+        const key = try self.alloc().dupe(u8, dir);
+        self.dir_intern.put(key, joined) catch {};
+        return joined;
     }
 
     pub fn resolve(
@@ -1230,44 +2208,34 @@ pub const Resolver = struct {
         // Failures are not cached, so diagnostics still name the
         // exact importer (the caller formats them).
         const importer_dir = try self.importerDir(importer);
-        // Cache key covers everything that can change the result.
-        var key: std.ArrayList(u8) = .empty;
-        var key_len = spec.len + 1 + importer_dir.len + 3;
-        for (options.conditions) |condition| key_len += 1 + condition.len;
-        for (options.extensions) |extension| key_len += 1 + extension.len;
-        for (options.main_fields) |field| key_len += 1 + field.len;
-        for (options.alias) |alias| {
-            key_len += 1 + alias.from.len + 1 +
-                (if (alias.to) |to| to.len else "\x00external".len);
-        }
-        try key.ensureTotalCapacity(self.alloc(), key_len);
-        try key.appendSlice(self.alloc(), spec);
-        try key.append(self.alloc(), 0);
-        try key.appendSlice(self.alloc(), importer_dir);
-        for (options.conditions) |condition| {
-            try key.append(self.alloc(), 0);
-            try key.appendSlice(self.alloc(), condition);
-        }
-        try key.append(self.alloc(), 1);
-        for (options.extensions) |extension| {
-            try key.append(self.alloc(), 0);
-            try key.appendSlice(self.alloc(), extension);
-        }
-        try key.append(self.alloc(), 1);
-        for (options.main_fields) |field| {
-            try key.append(self.alloc(), 0);
-            try key.appendSlice(self.alloc(), field);
-        }
-        try key.append(self.alloc(), 1);
-        for (options.alias) |alias| {
-            try key.append(self.alloc(), 0);
-            try key.appendSlice(self.alloc(), alias.from);
-            try key.append(self.alloc(), '=');
-            try key.appendSlice(self.alloc(), alias.to orelse "\x00external");
-        }
-        if (self.result_cache.get(key.items)) |cached| return cached;
-        const result = try self.resolveUncached(options, spec, importer_dir, 0);
-        self.result_cache.put(key.items, result) catch {};
+        const options_id = try self.optionsId(options);
+        const key: ResultKey = .{
+            .options_id = options_id,
+            .dir = importer_dir,
+            .spec = spec,
+        };
+        const entry = try self.result_cache.getOrPut(key);
+        if (entry.found_existing) return entry.value_ptr.*;
+        // resolveUncached never touches the result cache, so
+        // `entry` stays valid across it. On failure the
+        // placeholder entry (borrowed key slices) is removed.
+        errdefer _ = self.result_cache.remove(key);
+        const result = try self.resolveUncached(
+            options,
+            spec,
+            importer_dir,
+            0,
+        );
+        const owned_spec = self.alloc().dupe(u8, spec) catch {
+            _ = self.result_cache.remove(key);
+            return result;
+        };
+        entry.key_ptr.* = .{
+            .options_id = options_id,
+            .dir = importer_dir,
+            .spec = owned_spec,
+        };
+        entry.value_ptr.* = result;
         return result;
     }
 
@@ -1315,11 +2283,7 @@ pub const Resolver = struct {
             if (!matched) continue;
             const to = alias.to orelse
                 return .{ .external = true, .id = spec, .module_type = .external };
-            const rewritten = try std.fmt.allocPrint(
-                self.alloc(),
-                "{s}{s}",
-                .{ to, request[from.len..] },
-            );
+            const rewritten = try self.concat(&.{ to, request[from.len..] });
             if (std.mem.startsWith(u8, rewritten, "./") or
                 std.mem.startsWith(u8, rewritten, "../"))
             {
@@ -1334,7 +2298,7 @@ pub const Resolver = struct {
             }
             return self.resolveUncached(
                 options,
-                try std.fmt.allocPrint(self.alloc(), "{s}{s}", .{ rewritten, suffix }),
+                try self.concat(&.{ rewritten, suffix }),
                 importer_dir,
                 depth + 1,
             );
@@ -1386,7 +2350,7 @@ pub const Resolver = struct {
             .id = if (suffix.len == 0)
                 id
             else
-                try std.fmt.allocPrint(self.alloc(), "{s}{s}", .{ id, suffix }),
+                try self.concat(&.{ id, suffix }),
             .module_type = try self.moduleType(absolute),
         };
     }
@@ -1453,15 +2417,268 @@ fn fileUrlPath(allocator: Allocator, url: []const u8) Error![]const u8 {
     return out.items;
 }
 
-fn jsonGet(value: Json, key: []const u8) ?Json {
-    if (value != .object) return null;
-    return value.object.get(key);
-}
+/// Validating JSON scanner for package.json extraction. Every
+/// method returns error.Bail on anything that is not certainly
+/// valid JSON with the extraction semantics the caller
+/// assumes; the caller then falls back to a full std.json
+/// parse, so Bail is always safe and acceptance must be sound.
+const JsonScanner = struct {
+    text: []const u8,
+    allocator: Allocator,
+    pos: usize = 0,
 
-fn jsonString(value: ?Json) ?[]const u8 {
-    const v = value orelse return null;
-    return if (v == .string) v.string else null;
-}
+    const Bail = error{ Bail, OutOfMemory };
+    const max_depth = 256;
+
+    const ScannedString = struct {
+        /// Between the quotes, escapes undecoded.
+        content: []const u8,
+        /// Including the quotes.
+        quoted: []const u8,
+        escapes: bool,
+    };
+
+    fn peek(self: *JsonScanner) ?u8 {
+        return if (self.pos < self.text.len) self.text[self.pos] else null;
+    }
+
+    fn skipWs(self: *JsonScanner) void {
+        while (self.pos < self.text.len) {
+            switch (self.text[self.pos]) {
+                ' ', '\t', '\n', '\r' => self.pos += 1,
+                else => return,
+            }
+        }
+    }
+
+    fn expect(self: *JsonScanner, char: u8) Bail!void {
+        self.skipWs();
+        if (self.peek() != char) return error.Bail;
+        self.pos += 1;
+    }
+
+    /// Validate and skip one JSON value.
+    fn skipValue(self: *JsonScanner, depth: usize) Bail!void {
+        if (depth > max_depth) return error.Bail;
+        self.skipWs();
+        const char = self.peek() orelse return error.Bail;
+        switch (char) {
+            '{' => {
+                self.pos += 1;
+                self.skipWs();
+                if (self.peek() == '}') {
+                    self.pos += 1;
+                    return;
+                }
+                // Duplicate keys are rejected by std.json in
+                // any object, including skipped subtrees.
+                var small_keys: [8][]const u8 = undefined;
+                var key_count: usize = 0;
+                var large_keys: ?std.StringHashMap(void) = null;
+                while (true) {
+                    self.skipWs();
+                    if (self.peek() != '"') return error.Bail;
+                    const scanned = try self.scanString();
+                    const key = if (!scanned.escapes)
+                        scanned.content
+                    else blk: {
+                        const parsed = std.json.parseFromSlice(
+                            []const u8,
+                            self.allocator,
+                            scanned.quoted,
+                            .{},
+                        ) catch |err| switch (err) {
+                            error.OutOfMemory => return error.OutOfMemory,
+                            else => return error.Bail,
+                        };
+                        break :blk parsed.value;
+                    };
+                    if (large_keys) |*set| {
+                        if (set.contains(key)) return error.Bail;
+                        try set.put(key, {});
+                    } else if (key_count < small_keys.len) {
+                        for (small_keys[0..key_count]) |seen_key| {
+                            if (std.mem.eql(u8, seen_key, key)) {
+                                return error.Bail;
+                            }
+                        }
+                        small_keys[key_count] = key;
+                        key_count += 1;
+                    } else {
+                        var set = std.StringHashMap(void).init(self.allocator);
+                        for (small_keys[0..key_count]) |seen_key| {
+                            try set.put(seen_key, {});
+                        }
+                        if (set.contains(key)) return error.Bail;
+                        try set.put(key, {});
+                        large_keys = set;
+                    }
+                    try self.expect(':');
+                    try self.skipValue(depth + 1);
+                    self.skipWs();
+                    if (self.peek() == ',') {
+                        self.pos += 1;
+                        continue;
+                    }
+                    if (self.peek() == '}') {
+                        self.pos += 1;
+                        return;
+                    }
+                    return error.Bail;
+                }
+            },
+            '[' => {
+                self.pos += 1;
+                self.skipWs();
+                if (self.peek() == ']') {
+                    self.pos += 1;
+                    return;
+                }
+                while (true) {
+                    try self.skipValue(depth + 1);
+                    self.skipWs();
+                    if (self.peek() == ',') {
+                        self.pos += 1;
+                        continue;
+                    }
+                    if (self.peek() == ']') {
+                        self.pos += 1;
+                        return;
+                    }
+                    return error.Bail;
+                }
+            },
+            '"' => _ = try self.scanString(),
+            't' => try self.scanLiteral("true"),
+            'f' => try self.scanLiteral("false"),
+            'n' => try self.scanLiteral("null"),
+            '-', '0'...'9' => try self.scanNumber(),
+            else => return error.Bail,
+        }
+    }
+
+    fn scanLiteral(self: *JsonScanner, literal: []const u8) Bail!void {
+        if (!std.mem.startsWith(u8, self.text[self.pos..], literal)) {
+            return error.Bail;
+        }
+        self.pos += literal.len;
+    }
+
+    fn scanNumber(self: *JsonScanner) Bail!void {
+        if (self.peek() == '-') self.pos += 1;
+        // Integer part: 0, or [1-9][0-9]*
+        switch (self.peek() orelse return error.Bail) {
+            '0' => self.pos += 1,
+            '1'...'9' => {
+                self.pos += 1;
+                while (isDigit(self.peek())) self.pos += 1;
+            },
+            else => return error.Bail,
+        }
+        if (self.peek() == '.') {
+            self.pos += 1;
+            if (!isDigit(self.peek())) return error.Bail;
+            while (isDigit(self.peek())) self.pos += 1;
+        }
+        if (self.peek() == 'e' or self.peek() == 'E') {
+            self.pos += 1;
+            if (self.peek() == '+' or self.peek() == '-') self.pos += 1;
+            if (!isDigit(self.peek())) return error.Bail;
+            while (isDigit(self.peek())) self.pos += 1;
+        }
+    }
+
+    fn isDigit(char: ?u8) bool {
+        return char != null and char.? >= '0' and char.? <= '9';
+    }
+
+    /// Validate a string starting at the opening quote.
+    /// Escapes must be well-formed, \u escapes must form valid
+    /// scalar values (surrogate pairs paired), raw control
+    /// characters are rejected, and non-ASCII content must be
+    /// valid UTF-8 -- matching std.json acceptance, with Bail
+    /// (fallback) wherever this is stricter.
+    fn scanString(self: *JsonScanner) Bail!ScannedString {
+        const quoted_start = self.pos;
+        self.pos += 1; // opening quote
+        const content_start = self.pos;
+        var escapes = false;
+        var non_ascii = false;
+        while (true) {
+            if (self.pos >= self.text.len) return error.Bail;
+            const char = self.text[self.pos];
+            switch (char) {
+                '"' => {
+                    const content = self.text[content_start..self.pos];
+                    self.pos += 1;
+                    if (non_ascii and
+                        !std.unicode.utf8ValidateSlice(content))
+                    {
+                        return error.Bail;
+                    }
+                    return .{
+                        .content = content,
+                        .quoted = self.text[quoted_start..self.pos],
+                        .escapes = escapes,
+                    };
+                },
+                '\\' => {
+                    escapes = true;
+                    self.pos += 1;
+                    if (self.pos >= self.text.len) return error.Bail;
+                    switch (self.text[self.pos]) {
+                        '"', '\\', '/', 'b', 'f', 'n', 'r', 't' => {
+                            self.pos += 1;
+                        },
+                        'u' => try self.scanUnicodeEscape(),
+                        else => return error.Bail,
+                    }
+                },
+                0...0x1f => return error.Bail,
+                else => {
+                    if (char >= 0x80) non_ascii = true;
+                    self.pos += 1;
+                },
+            }
+        }
+    }
+
+    /// Validate a \uXXXX escape at `pos` (pointing at `u`),
+    /// including surrogate pairing.
+    fn scanUnicodeEscape(self: *JsonScanner) Bail!void {
+        const code = try self.hex4(self.pos + 1);
+        self.pos += 5; // uXXXX
+        if (code >= 0xd800 and code <= 0xdbff) {
+            // High surrogate: a low-surrogate escape must follow.
+            if (self.pos + 1 >= self.text.len or
+                self.text[self.pos] != '\\' or
+                self.text[self.pos + 1] != 'u')
+            {
+                return error.Bail;
+            }
+            const low = try self.hex4(self.pos + 2);
+            if (low < 0xdc00 or low > 0xdfff) return error.Bail;
+            self.pos += 6; // \uXXXX
+        } else if (code >= 0xdc00 and code <= 0xdfff) {
+            return error.Bail; // unpaired low surrogate
+        }
+    }
+
+    fn hex4(self: *JsonScanner, start: usize) Bail!u16 {
+        if (start + 4 > self.text.len) return error.Bail;
+        var value: u16 = 0;
+        for (self.text[start .. start + 4]) |char| {
+            const digit: u16 = switch (char) {
+                '0'...'9' => char - '0',
+                'a'...'f' => char - 'a' + 10,
+                'A'...'F' => char - 'A' + 10,
+                else => return error.Bail,
+            };
+            value = value * 16 + digit;
+        }
+        return value;
+    }
+};
 
 /// ":line:column" suffix for a JSON syntax error, by rescanning.
 fn jsonErrorLocation(allocator: Allocator, text: []const u8) []const u8 {

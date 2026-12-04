@@ -1,15 +1,19 @@
-//! Host RPC over stdio between the native core and the JS host.
+//! Host boundary between the native core and the JS host.
+//!
+//! File I/O is native: the core reads and writes root-relative
+//! paths itself (resolved against config.root, like the host's
+//! former path.resolve(root, path)), so loading 20k modules is
+//! 20k open/read/close sequences, not 20k stdio roundtrips.
+//! Only plugin hooks cross to the JS host, over stdio.
 //!
 //! Wire format: length-prefixed frames (u32 little-endian payload
 //! length, then payload). Payload is a tag byte followed by fields,
 //! each field u32 length + raw bytes — strings cross raw, no JSON
 //! escaping except where the payload itself is JSON (config,
-//! resolver options, plugin resolve/load args).
+//! plugin resolve/load args).
 //!
 //! Host -> core: 'C' [configJson]
 //! Core -> host requests:
-//!   'L' [path]                     loadFile
-//!   'W' [path, contents]           writeFile (no response)
 //!   'P' [hook, payload]            runPluginHooks
 //! Host -> core responses: 'r' [result], 'n' [] for null, or
 //!   'e' [message] when a host operation (e.g. an async plugin
@@ -19,6 +23,10 @@
 
 const std = @import("std");
 const profile = @import("profile.zig");
+
+fn io() std.Io {
+    return std.Io.Threaded.global_single_threaded.io();
+}
 
 var stdin_file: ?std.Io.File = null;
 var stdout_file: ?std.Io.File = null;
@@ -30,7 +38,7 @@ var writer_state: ?std.Io.File.Writer = null;
 fn reader() *std.Io.Reader {
     if (reader_state == null) {
         stdin_file = std.Io.File.stdin();
-        reader_state = stdin_file.?.reader(std.Io.Threaded.global_single_threaded.io(), &read_buf);
+        reader_state = stdin_file.?.reader(io(), &read_buf);
     }
     return &reader_state.?.interface;
 }
@@ -38,7 +46,7 @@ fn reader() *std.Io.Reader {
 fn writer() *std.Io.Writer {
     if (writer_state == null) {
         stdout_file = std.Io.File.stdout();
-        writer_state = stdout_file.?.writer(std.Io.Threaded.global_single_threaded.io(), &write_buf);
+        writer_state = stdout_file.?.writer(io(), &write_buf);
     }
     return &writer_state.?.interface;
 }
@@ -86,29 +94,25 @@ pub fn writeFrame(tag: u8, fields: []const []const u8) !void {
     try w.flush();
 }
 
-var pending_error: ?[]const u8 = null;
+threadlocal var pending_error: ?[]const u8 = null;
 
-/// Message from the most recent 'e' response, cleared on read.
-/// Callers must check after any request that returns null to
-/// distinguish "no result" from "host threw".
+/// Message from the most recent failed request/load, cleared on
+/// read. Callers must check after any request that returns null to
+/// distinguish "no result" from "host threw" / "load failed".
 pub fn takeError() ?[]const u8 {
     const message = pending_error;
     pending_error = null;
     return message;
 }
 
-/// Send a request and wait for the host response; null on 'n'.
-/// The host may take arbitrarily long (async plugin hooks); the
-/// read simply blocks.
+/// Send a plugin-hook request and wait for the host response; null
+/// on 'n'. The host may take arbitrarily long (async plugin hooks);
+/// the read simply blocks.
 fn request(allocator: std.mem.Allocator, tag: u8, fields: []const []const u8) ?[]const u8 {
     const start = profile.begin();
     defer {
         profile.end(.rpc_total, start);
-        profile.end(switch (tag) {
-            'L' => .rpc_load,
-            'P' => .rpc_plugin,
-            else => .rpc_total,
-        }, start);
+        profile.end(.rpc_plugin, start);
     }
     writeFrame(tag, fields) catch return null;
     const frame = readFrame(allocator) catch return null;
@@ -121,17 +125,209 @@ fn request(allocator: std.mem.Allocator, tag: u8, fields: []const []const u8) ?[
     return frame.fields[0];
 }
 
-pub fn loadFile(allocator: std.mem.Allocator, path: []const u8) ?[]const u8 {
-    return request(allocator, 'L', &.{path});
+pub fn runPluginHooks(allocator: std.mem.Allocator, hook: []const u8, payload: []const u8) ?[]const u8 {
+    return request(allocator, 'P', &.{ hook, payload });
 }
 
-pub fn writeFile(path: []const u8, contents: []const u8) void {
+// ---------------------------------------------------------------------
+// Native file I/O (root-relative paths; see graph.zig hostLoad)
+// ---------------------------------------------------------------------
+
+/// Node-style errno text, so load/write failures keep the message
+/// shape the JS host produced (`EACCES: permission denied, open
+/// '<abs path>'`).
+fn errnoText(err: anyerror) struct { code: []const u8, message: []const u8 } {
+    return switch (err) {
+        error.AccessDenied => .{ .code = "EACCES", .message = "permission denied" },
+        error.PermissionDenied => .{ .code = "EPERM", .message = "operation not permitted" },
+        error.FileNotFound, error.NetworkNotFound => .{ .code = "ENOENT", .message = "no such file or directory" },
+        error.NotDir => .{ .code = "ENOTDIR", .message = "not a directory" },
+        error.IsDir => .{ .code = "EISDIR", .message = "illegal operation on a directory" },
+        error.SymLinkLoop => .{ .code = "ELOOP", .message = "too many levels of symbolic links" },
+        error.NameTooLong => .{ .code = "ENAMETOOLONG", .message = "file name too long" },
+        error.BadPathName => .{ .code = "EINVAL", .message = "invalid argument" },
+        error.ProcessFdQuotaExceeded => .{ .code = "EMFILE", .message = "too many open files" },
+        error.SystemFdQuotaExceeded => .{ .code = "ENFILE", .message = "too many open files in system" },
+        error.SystemResources => .{ .code = "ENOMEM", .message = "not enough memory" },
+        error.FileTooBig => .{ .code = "EFBIG", .message = "file too large" },
+        error.NoSpaceLeft => .{ .code = "ENOSPC", .message = "no space left on device" },
+        error.ReadOnlyFileSystem => .{ .code = "EROFS", .message = "read-only file system" },
+        error.DeviceBusy => .{ .code = "EBUSY", .message = "resource busy or locked" },
+        error.FileBusy => .{ .code = "ETXTBSY", .message = "text file is busy" },
+        error.WouldBlock => .{ .code = "EAGAIN", .message = "resource temporarily unavailable" },
+        error.PathAlreadyExists => .{ .code = "EEXIST", .message = "file already exists" },
+        error.NoDevice => .{ .code = "ENODEV", .message = "no such device" },
+        error.LinkQuotaExceeded => .{ .code = "EMLINK", .message = "too many links" },
+        else => .{ .code = @errorName(err), .message = "operation failed" },
+    };
+}
+
+/// `failed to load "<path>": EACCES: permission denied, open '<abs>'`
+/// — the exact shape the JS host's loadFile error produced.
+fn ioErrorMessage(
+    allocator: std.mem.Allocator,
+    verb: []const u8,
+    path: []const u8,
+    err: anyerror,
+    op: []const u8,
+    op_path: []const u8,
+) []const u8 {
+    if (err == error.OutOfMemory) return "out of memory";
+    const errno = errnoText(err);
+    return std.fmt.allocPrint(
+        allocator,
+        "failed to {s} \"{s}\": {s}: {s}, {s} '{s}'",
+        .{ verb, path, errno.code, errno.message, op, op_path },
+    ) catch "out of memory";
+}
+
+/// The host decoded sources as UTF-8 (readFileSync(path, "utf8")),
+/// replacing invalid sequences with U+FFFD per maximal subpart
+/// (WHATWG decoder). Keep that: valid UTF-8 (the fast path, no
+/// copy) is untouched; only invalid input is rewritten.
+fn lossyUtf8(allocator: std.mem.Allocator, data: []const u8) ![]const u8 {
+    if (std.unicode.utf8ValidateSlice(data)) return data;
+    var out: std.ArrayList(u8) = .empty;
+    var needed: usize = 0;
+    var codepoint: u32 = 0;
+    var lower: u8 = 0x80;
+    var upper: u8 = 0xBF;
+    var at: usize = 0;
+    while (at < data.len) {
+        const byte = data[at];
+        if (needed == 0) {
+            switch (byte) {
+                0x00...0x7F => {
+                    try out.append(allocator, byte);
+                    at += 1;
+                },
+                0xC2...0xDF => {
+                    needed = 1;
+                    codepoint = byte & 0x1F;
+                    at += 1;
+                },
+                0xE0...0xEF => {
+                    if (byte == 0xE0) lower = 0xA0;
+                    if (byte == 0xED) upper = 0x9F;
+                    needed = 2;
+                    codepoint = byte & 0x0F;
+                    at += 1;
+                },
+                0xF0...0xF4 => {
+                    if (byte == 0xF0) lower = 0x90;
+                    if (byte == 0xF4) upper = 0x8F;
+                    needed = 3;
+                    codepoint = byte & 0x07;
+                    at += 1;
+                },
+                else => {
+                    try out.appendSlice(allocator, "\u{FFFD}");
+                    at += 1;
+                },
+            }
+        } else if (byte < lower or byte > upper) {
+            // Invalid continuation: one replacement for the maximal
+            // subpart consumed so far, then reprocess this byte.
+            needed = 0;
+            codepoint = 0;
+            lower = 0x80;
+            upper = 0xBF;
+            try out.appendSlice(allocator, "\u{FFFD}");
+        } else {
+            lower = 0x80;
+            upper = 0xBF;
+            codepoint = (codepoint << 6) | (byte & 0x3F);
+            needed -= 1;
+            at += 1;
+            if (needed == 0) {
+                var buf: [4]u8 = undefined;
+                const len = std.unicode.utf8Encode(@intCast(codepoint), &buf) catch unreachable;
+                try out.appendSlice(allocator, buf[0..len]);
+                codepoint = 0;
+            }
+        }
+    }
+    if (needed != 0) try out.appendSlice(allocator, "\u{FFFD}");
+    return out.items;
+}
+
+/// Read `path` (root-relative, or absolute) natively. Null when
+/// the file does not exist / is not a file (ENOENT/ENOTDIR/EISDIR,
+/// as the host's loadFile returned null) or the id cannot be a
+/// filesystem path at all (`\0`-prefixed virtual id — plugin load
+/// hooks already ran, so the caller reports the virtual module).
+/// Other failures return null with takeError() set. Scheme/bare
+/// virtual ids still probe the filesystem, exactly as the host
+/// did: a real file by that name loads, a miss is null.
+/// Profiled under rpc_load (metric name retained from the RPC
+/// era; it now measures native reads).
+pub fn loadFile(allocator: std.mem.Allocator, root: []const u8, path: []const u8) ?[]const u8 {
+    const start = profile.begin();
+    defer profile.end(.rpc_load, start);
+    if (std.mem.indexOfScalar(u8, path, 0) != null) return null;
+    const abs = std.fs.path.resolve(allocator, &.{ root, path }) catch {
+        pending_error = "out of memory";
+        return null;
+    };
+    const data = std.Io.Dir.cwd().readFileAlloc(io(), abs, allocator, .unlimited) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir, error.IsDir => return null,
+        error.OutOfMemory => {
+            pending_error = "out of memory";
+            return null;
+        },
+        else => {
+            pending_error = ioErrorMessage(allocator, "load", path, err, "open", abs);
+            return null;
+        },
+    };
+    profile.addBytes(.rpc_load, data.len);
+    return lossyUtf8(allocator, data) catch {
+        pending_error = "out of memory";
+        return null;
+    };
+}
+
+/// Write `contents` to `path` (root-relative, or absolute — an
+/// absolute outDir reaches here as an absolute path), creating
+/// parent directories as needed. Returns an error message, or
+/// null on success. The parent mkdir is only attempted after an
+/// ENOENT open (the common case is an existing outDir), matching
+/// the host's mkdir-recursive + writeFile outcome without the
+/// per-file mkdir. Profiled under rpc_write (see loadFile).
+pub fn writeFile(
+    allocator: std.mem.Allocator,
+    root: []const u8,
+    path: []const u8,
+    contents: []const u8,
+) ?[]const u8 {
     const start = profile.begin();
     defer profile.end(.rpc_write, start);
     profile.addBytes(.rpc_write, contents.len);
-    writeFrame('W', &.{ path, contents }) catch {};
+    if (std.mem.indexOfScalar(u8, path, 0) != null) {
+        return ioErrorMessage(allocator, "write", path, error.BadPathName, "open", path);
+    }
+    const abs = std.fs.path.resolve(allocator, &.{ root, path }) catch
+        return "out of memory";
+    var op: []const u8 = "open";
+    writeOnce(abs, contents, &op) catch |err| {
+        if (err == error.FileNotFound) {
+            if (std.fs.path.dirname(abs)) |dir| {
+                std.Io.Dir.cwd().createDirPath(io(), dir) catch |mkdir_err|
+                    return ioErrorMessage(allocator, "write", path, mkdir_err, "mkdir", dir);
+                op = "open";
+                writeOnce(abs, contents, &op) catch |retry_err|
+                    return ioErrorMessage(allocator, "write", path, retry_err, op, abs);
+                return null;
+            }
+        }
+        return ioErrorMessage(allocator, "write", path, err, op, abs);
+    };
+    return null;
 }
 
-pub fn runPluginHooks(allocator: std.mem.Allocator, hook: []const u8, payload: []const u8) ?[]const u8 {
-    return request(allocator, 'P', &.{ hook, payload });
+fn writeOnce(abs: []const u8, contents: []const u8, op: *[]const u8) !void {
+    var file = try std.Io.Dir.cwd().createFile(io(), abs, .{});
+    defer file.close(io());
+    op.* = "write";
+    try file.writeStreamingAll(io(), contents);
 }

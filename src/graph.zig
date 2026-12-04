@@ -5,15 +5,16 @@
 //! Host boundary (minimal transfer):
 //! - build(configJson) -> manifestJson. Config JSON is documented
 //!   in packages/jundle/src/mod.ts (serializeConfig).
-//! - loadFile(path) -> source | null
-//! - writeFile(path, contents)
 //! - runPluginHooks(hook, payload) -> result | null. Payloads:
 //!   "resolve"/"load": JSON; "transform": JSON header line + "\n" +
 //!   source, result is replacement source.
 //!
-//! Module resolution is native (src/resolver.zig); the config
-//! carries the canonical root so the core can resolve against the
-//! filesystem directly. Plugin resolve hooks still take precedence.
+//! Module resolution and file I/O are native (src/resolver.zig,
+//! src/host.zig loadFile/writeFile); the config carries the
+//! canonical root so the core can resolve root-relative paths
+//! against the filesystem directly. File loading is native-first:
+//! plugin load hooks are the fallback for virtual ids and native
+//! misses. Plugin resolve hooks still take precedence.
 //!
 //! Tree-shaking, chunking, renaming/deconfliction, facades, and
 //! emission (PORT.md §3-5, §7) live below the graph builder.
@@ -896,6 +897,35 @@ const ResolvedExport = struct {
     const Hop = struct { node: usize, name: []const u8 };
 };
 
+/// Per-module export name index, built once before assign_names
+/// (after manifest generation, when exports are final). Without
+/// it, resolveExport linearly scans a barrel module's exports
+/// per import: 9k icon exports x 10k importers is quadratic and
+/// dominated assign_names on the react-10000 bench.
+const ExportIndex = struct {
+    by_name: std.StringHashMap(usize),
+    stars: []const usize,
+};
+var export_indexes: []?ExportIndex = &.{};
+
+fn buildExportIndexes() BuildError!void {
+    export_indexes = try alloc().alloc(?ExportIndex, nodes.items.len);
+    @memset(export_indexes, null);
+    for (nodes.items, 0..) |_, index| {
+        const module = modulePtr(index) orelse continue;
+        if (module.exports.len < 8) continue;
+        var by_name = std.StringHashMap(usize).init(alloc());
+        var stars: std.ArrayList(usize) = .empty;
+        for (module.exports, 0..) |ref, ref_index| {
+            if (ref.type_only) continue;
+            if (ref.kind == .star) try stars.append(alloc(), ref_index);
+            const name = ref.name orelse continue;
+            if (!by_name.contains(name)) try by_name.put(name, ref_index);
+        }
+        export_indexes[index] = .{ .by_name = by_name, .stars = stars.items };
+    }
+}
+
 fn resolveExport(index: usize, name: []const u8) BuildError!?ResolvedExport {
     var seen = std.StringHashMap(void).init(alloc());
     return resolveExportInner(index, name, &seen, &.{});
@@ -915,7 +945,21 @@ fn resolveExportInner(
     try hops.append(alloc(), .{ .node = index, .name = name });
 
     const module = modulePtr(index) orelse return null;
-    for (module.exports) |ref| {
+    const export_index: ?ExportIndex = if (index < export_indexes.len)
+        export_indexes[index]
+    else
+        null;
+    var candidate_buf: [1]usize = undefined;
+    const candidates: ?[]const usize = if (export_index) |ei|
+        if (ei.by_name.get(name)) |ref_index| blk: {
+            candidate_buf[0] = ref_index;
+            break :blk candidate_buf[0..1];
+        } else &.{}
+    else
+        null;
+    const export_count = if (candidates) |c| c.len else module.exports.len;
+    for (0..export_count) |candidate_pos| {
+        const ref = module.exports[if (candidates) |c| c[candidate_pos] else candidate_pos];
         if (ref.type_only) continue;
         if (ref.name == null or !std.mem.eql(u8, ref.name.?, name)) continue;
         if (ref.kind == .re_export and ref.from != null and ref.from_name != null) {
@@ -955,7 +999,9 @@ fn resolveExportInner(
     }
     if (!std.mem.eql(u8, name, "default")) {
         var external_fallback: ?ResolvedExport = null;
-        for (module.exports) |ref| {
+        const star_count = if (export_index) |ei| ei.stars.len else module.exports.len;
+        for (0..star_count) |star_pos| {
+            const ref = module.exports[if (export_index) |ei| ei.stars[star_pos] else star_pos];
             if (ref.type_only or ref.kind != .star) continue;
             const from = ref.from orelse continue;
             const target = followReference(from);
@@ -1136,9 +1182,12 @@ fn importBindingSpan(module: *Module, local: ?[]const u8) ?ast.Span {
 // Host bindings
 // ---------------------------------------------------------------------
 
+/// Native file load (root-relative path), cached. This is the
+/// fast path, attempted before plugin load hooks; a miss here
+/// falls back to hooks at the call site.
 fn hostLoad(path: []const u8) BuildError!?[]const u8 {
     if (load_cache.get(path)) |cached| return cached;
-    const source = host.loadFile(alloc(), path) orelse {
+    const source = host.loadFile(alloc(), config.root, path) orelse {
         if (host.takeError()) |message| return fail("{s}", .{message});
         return null;
     };
@@ -1807,28 +1856,33 @@ fn loadAndTransform(
         source = "export default {};\nexport const referenceExports = {};\n";
         effective_type = .module;
     } else {
-        var loaded: ?[]const u8 = null;
-        // Plugin load hooks.
-        {
-            var payload: std.ArrayList(u8) = .empty;
-            const writer = bufWriter(&payload);
-            try writer.writeAll("{\"id\":");
-            try jsonEscape(writer, file);
-            try writer.writeAll(",\"moduleType\":");
-            try jsonEscape(writer, variant orelse @tagName(module_type));
-            try writer.writeByte('}');
-            if (try hostPlugin("load", payload.items)) |result| {
-                const parsed = std.json.parseFromSlice(Json, alloc(), result, .{}) catch
-                    return fail("plugin load hook returned invalid JSON", .{});
-                loaded = jsonString(jsonGet(parsed.value, "content"));
-                if (type_attr == null) {
-                    if (jsonString(jsonGet(parsed.value, "moduleType"))) |type_name| {
-                        effective_type = std.meta.stringToEnum(ModuleType, type_name) orelse .module;
+        // Native-first loading: plain files read directly in the
+        // core; plugin load hooks are the fallback for virtual
+        // ids and native misses (unknown/slow path second).
+        var loaded: ?[]const u8 = if (isVirtualId(file)) null else try hostLoad(file);
+        if (loaded == null) {
+            // Plugin load hooks (fallback).
+            {
+                var payload: std.ArrayList(u8) = .empty;
+                const writer = bufWriter(&payload);
+                try writer.writeAll("{\"id\":");
+                try jsonEscape(writer, file);
+                try writer.writeAll(",\"moduleType\":");
+                try jsonEscape(writer, variant orelse @tagName(module_type));
+                try writer.writeByte('}');
+                if (try hostPlugin("load", payload.items)) |result| {
+                    const parsed = std.json.parseFromSlice(Json, alloc(), result, .{}) catch
+                        return fail("plugin load hook returned invalid JSON", .{});
+                    loaded = jsonString(jsonGet(parsed.value, "content"));
+                    if (type_attr == null) {
+                        if (jsonString(jsonGet(parsed.value, "moduleType"))) |type_name| {
+                            effective_type = std.meta.stringToEnum(ModuleType, type_name) orelse .module;
+                        }
                     }
                 }
             }
         }
-        source = loaded orelse try hostLoad(file) orelse {
+        source = loaded orelse {
             if (isVirtualId(file)) {
                 return fail(
                     "Failed to load virtual module \"{s}\": no plugin load hook returned content for it. " ++
@@ -7425,6 +7479,7 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
     chunks = .empty;
     module_chunk = std.AutoHashMap(usize, usize).init(alloc());
     chunk_names = &.{};
+    export_indexes = &.{};
     facades = .empty;
     emit_semantics = &.{};
     emit_root_scopes = &.{};
@@ -7505,6 +7560,7 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
         defer profile.end(.manifest_modules, start);
         try generateManifestModules();
     }
+    try buildExportIndexes();
     chunk_names = try alloc().alloc(*ChunkNames, chunks.items.len);
     {
         const start = profile.begin();
@@ -7533,9 +7589,13 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
             }
         };
         try parallelFor(chunks.items.len, Ctx{ .results = emit_results }, Ctx.run);
-        // Writes cross in chunk order; host writes them async.
+        // Native writes, in chunk order.
         for (emit_results) |result| {
-            for (result.files) |file| host.writeFile(file.path, file.contents);
+            for (result.files) |file| {
+                if (host.writeFile(alloc(), config.root, file.path, file.contents)) |message| {
+                    return fail("{s}", .{message});
+                }
+            }
         }
     }
     const manifest_start = profile.begin();

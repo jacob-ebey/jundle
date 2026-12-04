@@ -4,9 +4,10 @@
 //! (`graph-builder.ts`, via estree-util-build-jsx semantics).
 //!
 //! All three mutate a yuku tree in place. `applyDefines` runs its
-//! own semantic analysis first so define matching and constant
-//! folding never touch shadowed locals; callers still analyze
-//! after transforming for linking.
+//! own semantic analysis when a define root or foldable global
+//! might be shadowed (see `needsSemanticAnalysis`), so define
+//! matching and constant folding never touch shadowed locals;
+//! callers still analyze after transforming for linking.
 //!
 //! Failures carry diagnostics: on error the transform appends a
 //! `Diagnostic` (message + span + optional help) to
@@ -469,7 +470,9 @@ fn writeConstLiteral(tree: *ast.Tree, index: NodeIndex, value: ConstValue) Alloc
 
 const DefineVisitor = struct {
     define: DefineMap,
-    semantic: parser.semantic.Semantic,
+    /// Null when `needsSemanticAnalysis` proved no candidate name
+    /// can be shadowed, so every candidate reference is global.
+    semantic: ?parser.semantic.Semantic,
     roots: std.StringHashMap(void),
     /// Parsed replacement trees by replacement source text; the
     /// expression node to clone for each.
@@ -689,6 +692,115 @@ const DefineVisitor = struct {
     }
 };
 
+/// Record `name` in `mask` if it is a candidate; returns whether
+/// that makes some candidate both referenced and declared.
+fn markCandidate(
+    candidates: []const []const u8,
+    name: []const u8,
+    mask: *u64,
+    other: u64,
+) bool {
+    for (candidates, 0..) |candidate, i| {
+        if (!std.mem.eql(u8, candidate, name)) continue;
+        mask.* |= @as(u64, 1) << @intCast(i);
+        return mask.* & other != 0;
+    }
+    return false;
+}
+
+/// The name a declaration node declares without a
+/// `binding_identifier`: an enum member (`enum E { process = 1 }`,
+/// quoted names included), an `export as namespace N` name, or a
+/// qualified namespace part (`namespace A.process {}`). These are
+/// exactly the declarations the semantic binder creates symbols
+/// for besides `binding_identifier`s.
+fn declaredName(tree: *const ast.Tree, index: NodeIndex) ?[]const u8 {
+    if (index == .null) return null;
+    return switch (tree.data(index)) {
+        .identifier_name => |id| tree.string(id.name),
+        .string_literal => |lit| tree.string(lit.value),
+        .template_literal => |tpl| blk: {
+            if (tpl.expressions.len != 0 or tpl.quasis.len != 1) break :blk null;
+            const quasi = tree.data(tree.extra(tpl.quasis)[0]).template_element;
+            if (quasi.is_cooked_undefined) break :blk null;
+            break :blk tree.string(quasi.cooked);
+        },
+        else => null,
+    };
+}
+
+/// Whether `applyDefines` needs semantic analysis to tell shadowed
+/// candidate references from global ones. The candidates are the
+/// define roots (replacement) and `undefined`/`NaN`/`Infinity`
+/// (constant folding): those are the only references whose
+/// handling consults semantic info, and analysis can only report
+/// a local symbol for one when some declaration in the tree
+/// declares that name. So when no candidate name is both
+/// referenced and declared, every candidate reference is global
+/// (or absent) and running without semantic info gives identical
+/// answers. The scan does not track scopes, so a declaration in
+/// an unrelated scope still triggers analysis; it only proves
+/// analysis unnecessary, never that a reference is shadowed.
+fn needsSemanticAnalysis(
+    tree: *const ast.Tree,
+    roots: *const std.StringHashMap(void),
+) bool {
+    // Candidate masks below hold at most 64 names.
+    if (roots.count() > 61) return true;
+    var candidates: [64][]const u8 = undefined;
+    var count: usize = 0;
+    for ([_][]const u8{ "undefined", "NaN", "Infinity" }) |name| {
+        candidates[count] = name;
+        count += 1;
+    }
+    var key_it = roots.keyIterator();
+    while (key_it.next()) |key| {
+        if (std.mem.eql(u8, key.*, "undefined") or
+            std.mem.eql(u8, key.*, "NaN") or
+            std.mem.eql(u8, key.*, "Infinity")) continue;
+        candidates[count] = key.*;
+        count += 1;
+    }
+    const names = candidates[0..count];
+
+    var referenced: u64 = 0;
+    var declared: u64 = 0;
+    for (tree.nodes.items(.data)) |data| {
+        switch (data) {
+            .identifier_reference => |id| {
+                if (markCandidate(names, tree.string(id.name), &referenced, declared))
+                    return true;
+            },
+            .binding_identifier => |id| {
+                if (markCandidate(names, tree.string(id.name), &declared, referenced))
+                    return true;
+            },
+            .ts_enum_member => |member| {
+                if (declaredName(tree, member.id)) |name| {
+                    if (markCandidate(names, name, &declared, referenced)) return true;
+                }
+            },
+            .ts_namespace_export_declaration => |decl| {
+                if (declaredName(tree, decl.id)) |name| {
+                    if (markCandidate(names, name, &declared, referenced)) return true;
+                }
+            },
+            .ts_module_declaration => |decl| {
+                var id = decl.id;
+                while (id != .null and tree.data(id) == .ts_qualified_name) {
+                    const qualified = tree.data(id).ts_qualified_name;
+                    if (declaredName(tree, qualified.right)) |name| {
+                        if (markCandidate(names, name, &declared, referenced)) return true;
+                    }
+                    id = qualified.left;
+                }
+            },
+            else => {},
+        }
+    }
+    return false;
+}
+
 /// Replace define keys (dotted names like `process.env.NODE_ENV`,
 /// or plain identifiers) with the parsed replacement expression and
 /// fold constant branches away, in one walk. Returns whether
@@ -705,7 +817,11 @@ pub fn applyDefines(tree: *ast.Tree, define: DefineMap) Allocator.Error!bool {
         const dot = std.mem.indexOfScalar(u8, key.*, '.') orelse key.len;
         try roots.put(key.*[0..dot], {});
     }
-    const semantic = try parser.semantic.analyze(tree, .{ .check = false });
+    const semantic: ?parser.semantic.Semantic =
+        if (needsSemanticAnalysis(tree, &roots))
+            try parser.semantic.analyze(tree, .{ .check = false })
+        else
+            null;
 
     var visitor = DefineVisitor{
         .define = define,
@@ -1554,6 +1670,84 @@ test "applyDefines folds without defines" {
     try testing.expect(std.mem.indexOf(u8, code, "\"yes\"") != null);
     try testing.expect(std.mem.indexOf(u8, code, "\"no\"") == null);
     try testing.expect(std.mem.indexOf(u8, code, "const v = \"a\"") != null);
+}
+
+test "needsSemanticAnalysis only when a candidate is referenced and declared" {
+    var roots = std.StringHashMap(void).init(testing.allocator);
+    defer roots.deinit();
+    try roots.put("process", {});
+    const cases = [_]struct {
+        source: []const u8,
+        lang: ast.Lang = .js,
+        expected: bool,
+    }{
+        // Referenced but never declared: global, no analysis.
+        .{ .source = "const g = process.env.NODE_ENV;", .expected = false },
+        .{ .source = "const v = undefined === undefined;", .expected = false },
+        // A property key is not a declaration.
+        .{ .source = "const o = { process: 1 }; const g = process;", .expected = false },
+        // Declared but never referenced: nothing to shadow.
+        .{ .source = "const process = 1;", .expected = false },
+        // Different candidates declared and referenced.
+        .{ .source = "function f(process) { return 1; } const v = undefined;", .expected = false },
+        // Same candidate declared and referenced: analyze.
+        .{ .source = "function f(process) { return process.env.NODE_ENV; }", .expected = true },
+        .{ .source = "import process from \"x\"; const g = process;", .expected = true },
+        .{ .source = "function f(undefined) { return undefined; }", .expected = true },
+        .{ .source = "function f(NaN) { return NaN; }", .expected = true },
+        // Declarations without a binding_identifier still count.
+        .{ .source = "enum E { process = 1, next = process }", .lang = .ts, .expected = true },
+        .{ .source = "enum E { \"process\" = 1, next = process }", .lang = .ts, .expected = true },
+        .{ .source = "namespace A.process { export const x = process; }", .lang = .ts, .expected = true },
+        .{ .source = "export as namespace process; const g = process;", .lang = .dts, .expected = true },
+    };
+    for (cases) |case| {
+        var tree = try parser.parse(testing.allocator, case.source, .{
+            .lang = case.lang,
+            .preserve_parens = false,
+        });
+        defer tree.deinit();
+        try testing.expectEqual(case.expected, needsSemanticAnalysis(&tree, &roots));
+    }
+}
+
+test "applyDefines folds unshadowed NaN and Infinity only" {
+    var tree = try parser.parse(testing.allocator,
+        \\function f(NaN, Infinity) {
+        \\  return NaN === NaN ? "same" : "diff";
+        \\}
+        \\const big = Infinity > 1 ? "big" : "small";
+        \\const nan = NaN === NaN ? "same" : "diff";
+    , .{ .lang = .js, .preserve_parens = false });
+    defer tree.deinit();
+    var define = DefineMap.init(testing.allocator);
+    defer define.deinit();
+    _ = try applyDefines(&tree, define);
+    const code = try printTree(&tree);
+    defer testing.allocator.free(code);
+    // Shadowed NaN does not fold; the globals do.
+    try testing.expect(std.mem.indexOf(u8, code, "return NaN === NaN ?") != null);
+    try testing.expect(std.mem.indexOf(u8, code, "const big = \"big\"") != null);
+    try testing.expect(std.mem.indexOf(u8, code, "const nan = \"diff\"") != null);
+}
+
+test "applyDefines does not replace enum member names" {
+    var tree = try parser.parse(testing.allocator,
+        \\enum E {
+        \\  process = 1,
+        \\  next = process + 1,
+        \\}
+        \\const g = process;
+    , .{ .lang = .ts, .preserve_parens = false });
+    defer tree.deinit();
+    var define = DefineMap.init(testing.allocator);
+    defer define.deinit();
+    try define.put("process", "globalThis.process");
+    _ = try applyDefines(&tree, define);
+    const code = try printTree(&tree);
+    defer testing.allocator.free(code);
+    try testing.expect(std.mem.indexOf(u8, code, "next = process + 1") != null);
+    try testing.expect(std.mem.indexOf(u8, code, "const g = globalThis.process") != null);
 }
 
 test "transform errors carry message and span" {

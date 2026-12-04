@@ -437,7 +437,7 @@ test("plugin virtual ids reach the load hook verbatim and key the manifest", asy
 
   // Assert
   assert.equal(entry.out, "virtual");
-  assert.equal(loadedIds[1], "virtual:thing");
+  assert.deepEqual(loadedIds, ["virtual:thing"]);
   assert.deepEqual(entryChunk(result).modules, [
     "main::src/index.js",
     "main::virtual:thing",
