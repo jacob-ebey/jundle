@@ -58,3 +58,20 @@ in the order they bite:
 3. No bundle/environment/context graph semantics yet (single
    graph per entry), no CJS conversion, no JSX transform, no
    tree-shaking/chunking/renaming, no RSC transforms.
+
+## Native binaries (2026-12-03)
+
+The core is a native Zig binary, not wasm. The JS host spawns it
+and services loadFile/writeFile/runPluginHooks/createResolver/
+resolve over length-prefixed stdio frames (src/host.zig).
+
+Distribution is esbuild/rollup-style: per-target packages
+`@jundle/darwin-arm64`, `@jundle/darwin-x64`, `@jundle/linux-x64`,
+`@jundle/linux-arm64`, `@jundle/win32-x64` with `os`/`cpu` fields,
+listed as `optionalDependencies` of `jundle`, so installers
+download only the matching binary. The loader resolves
+`@jundle/<platform>-<arch>/jundle`, falling back to a local
+`packages/jundle/zig-out/bin/jundle` dev build.
+
+Build: `pnpm run build` (host target + recursive tsc).
+Cross-compile all targets: `pnpm run build:all-targets`.

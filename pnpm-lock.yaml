@@ -126,6 +126,32 @@ importers:
       typescript:
         specifier: 'catalog:'
         version: 6.0.3
+    optionalDependencies:
+      '@jundle/darwin-arm64':
+        specifier: workspace:*
+        version: link:../jundle-darwin-arm64
+      '@jundle/darwin-x64':
+        specifier: workspace:*
+        version: link:../jundle-darwin-x64
+      '@jundle/linux-arm64':
+        specifier: workspace:*
+        version: link:../jundle-linux-arm64
+      '@jundle/linux-x64':
+        specifier: workspace:*
+        version: link:../jundle-linux-x64
+      '@jundle/win32-x64':
+        specifier: workspace:*
+        version: link:../jundle-win32-x64
+
+  packages/jundle-darwin-arm64: {}
+
+  packages/jundle-darwin-x64: {}
+
+  packages/jundle-linux-arm64: {}
+
+  packages/jundle-linux-x64: {}
+
+  packages/jundle-win32-x64: {}
 
   packages/react-server-dom-jundle:
     dependencies:

@@ -15,7 +15,6 @@
       "types": "./dist/types/plugins/react.d.ts",
       "default": "./dist/node/plugins/react.js"
     },
-    "./jundle.wasm": "./zig-out/bin/jundle.wasm",
     "./package.json": "./package.json"
   },
   "scripts": {
@@ -29,5 +28,12 @@
     "@tsconfig/node26": "catalog:",
     "@types/node": "catalog:",
     "typescript": "catalog:"
+  },
+  "optionalDependencies": {
+    "@jundle/darwin-arm64": "workspace:*",
+    "@jundle/darwin-x64": "workspace:*",
+    "@jundle/linux-x64": "workspace:*",
+    "@jundle/linux-arm64": "workspace:*",
+    "@jundle/win32-x64": "workspace:*"
   }
 }

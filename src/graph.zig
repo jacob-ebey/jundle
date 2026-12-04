@@ -26,11 +26,7 @@ const cjs = @import("cjs.zig");
 const Allocator = std.mem.Allocator;
 const NodeIndex = ast.NodeIndex;
 
-extern "host" fn loadFile(path_ptr: [*]const u8, path_len: usize, out_len: *usize) ?[*]u8;
-extern "host" fn writeFile(path_ptr: [*]const u8, path_len: usize, data_ptr: [*]const u8, data_len: usize) void;
-extern "host" fn runPluginHooks(hook_ptr: [*]const u8, hook_len: usize, payload_ptr: [*]const u8, payload_len: usize, out_len: *usize) ?[*]u8;
-extern "host" fn createResolver(options_ptr: [*]const u8, options_len: usize) u32;
-extern "host" fn resolve(resolver_id: u32, spec_ptr: [*]const u8, spec_len: usize, importer_ptr: [*]const u8, importer_len: usize, out_len: *usize) ?[*]u8;
+const host = @import("host.zig");
 
 // ---------------------------------------------------------------------
 // Arena + errors
@@ -738,17 +734,13 @@ fn resolveExportInner(
 
 fn hostLoad(path: []const u8) ?[]const u8 {
     if (load_cache.get(path)) |cached| return cached;
-    var len: usize = 0;
-    const ptr = loadFile(path.ptr, path.len, &len) orelse return null;
-    const source = ptr[0..len];
+    const source = host.loadFile(alloc(), path) orelse return null;
     load_cache.put(path, source) catch {};
     return source;
 }
 
 fn hostPlugin(hook: []const u8, payload: []const u8) ?[]const u8 {
-    var len: usize = 0;
-    const ptr = runPluginHooks(hook.ptr, hook.len, payload.ptr, payload.len, &len) orelse return null;
-    return ptr[0..len];
+    return host.runPluginHooks(alloc(), hook, payload);
 }
 
 const BufWriter = struct {
@@ -852,7 +844,7 @@ fn resolverFor(bundle: usize, env: ?[]const u8) BuildError!u32 {
             try jsonEscape(writer, condition);
         }
         try writer.writeAll("]}");
-        const created = createResolver(options.items.ptr, options.items.len);
+        const created = host.createResolver(alloc(), options.items);
         try resolver_cache.put(key.items, created);
         break :blk created;
     };
@@ -913,10 +905,8 @@ fn resolveSpecifier(
         }
     }
     const resolver_id = try resolverFor(bundle, env);
-    var len: usize = 0;
-    const ptr = resolve(resolver_id, spec.ptr, spec.len, importer.ptr, importer.len, &len) orelse
+    const result = host.resolve(alloc(), resolver_id, spec, importer) orelse
         return fail("Failed to resolve \"{s}\" from \"{s}\".", .{ spec, importer });
-    const result = ptr[0..len];
     const tab = std.mem.indexOfScalar(u8, result, '\t') orelse
         return fail("host resolve returned malformed result for \"{s}\"", .{spec});
     const type_name = result[0..tab];
@@ -6212,7 +6202,7 @@ fn emitChunk(chunk_index: usize) BuildError!?[]const u8 {
                 "{s}/{s}",
                 .{ bundle.out_dir, map_file.? },
             );
-            writeFile(map_path.ptr, map_path.len, map_json.ptr, map_json.len);
+            host.writeFile(map_path, map_json);
         }
     }
 
@@ -6221,7 +6211,7 @@ fn emitChunk(chunk_index: usize) BuildError!?[]const u8 {
         "{s}/{s}",
         .{ bundle.out_dir, chunk.name },
     );
-    writeFile(out_path.ptr, out_path.len, code.items.ptr, code.items.len);
+    host.writeFile(out_path, code.items);
     return map_file;
 }
 
@@ -6276,7 +6266,7 @@ fn visitClientChunk(
 
 pub fn build(config_json: []const u8) BuildError![]const u8 {
     if (arena_state) |*arena| arena.deinit();
-    arena_state = std.heap.ArenaAllocator.init(std.heap.wasm_allocator);
+    arena_state = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
     last_error = "";
     diag_context = null;
     nodes = .empty;

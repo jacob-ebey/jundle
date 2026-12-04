@@ -1,0 +1,11 @@
+{
+  "name": "@jundle/darwin-arm64",
+  "version": "0.0.0",
+  "os": ["darwin"],
+  "cpu": ["arm64"],
+  "files": ["jundle"],
+  "exports": {
+    "./jundle": "./jundle",
+    "./package.json": "./package.json"
+  }
+}

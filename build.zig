@@ -1,12 +1,7 @@
 const std = @import("std");
 
 pub fn build(b: *std.Build) void {
-    const target = b.resolveTargetQuery(.{
-        .cpu_arch = .wasm32,
-        .os_tag = .freestanding,
-        .cpu_model = .{ .explicit = &std.Target.wasm.cpu.mvp },
-        .cpu_features_add = std.Target.wasm.featureSet(&.{.simd128}),
-    });
+    const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const yuku = b.dependency("yuku", .{ .target = target, .optimize = optimize });
 
@@ -19,8 +14,5 @@ pub fn build(b: *std.Build) void {
             .imports = &.{.{ .name = "parser", .module = yuku.module("parser") }},
         }),
     });
-    exe.entry = .disabled;
-    exe.rdynamic = true;
-    exe.stack_size = 4 * 1024 * 1024;
     b.installArtifact(exe);
 }

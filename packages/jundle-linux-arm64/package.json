@@ -1,0 +1,11 @@
+{
+  "name": "@jundle/linux-arm64",
+  "version": "0.0.0",
+  "os": ["linux"],
+  "cpu": ["arm64"],
+  "files": ["jundle"],
+  "exports": {
+    "./jundle": "./jundle",
+    "./package.json": "./package.json"
+  }
+}

@@ -3,7 +3,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "zig build -Doptimize=ReleaseFast -p packages/jundle/zig-out && pnpm run -r build",
-    "fixture": "pnpm run --filter fixture bundle"
+    "build": "node scripts/build-native.mjs && pnpm run -r build",
+    "fixture": "pnpm run --filter fixture bundle",
+    "build:all-targets": "node scripts/build-native.mjs --all"
   }
 }

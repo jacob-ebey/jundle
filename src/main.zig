@@ -1,27 +1,31 @@
-//! jundle-zig core entry. Graph logic lives in graph.zig;
+//! jundle-zig native core entry. Graph logic lives in graph.zig;
 //! transforms in transforms.zig, CJS conversion in cjs.zig.
 //!
-//! Host boundary: build(configJson, outLen) -> manifestJson | null.
-//! On null, lastError(outLen) -> detailed diagnostic message
-//! (path:line:column where a source span is known).
+//! Protocol (see host.zig): read one 'C' frame with config JSON,
+//! service host-binding requests during the build, then send one
+//! final 'M' manifest frame or 'E' detailed-error frame.
 
 const std = @import("std");
 const graph = @import("graph.zig");
+const host = @import("host.zig");
 
-const gpa = std.heap.wasm_allocator;
+pub fn main() !void {
+    var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
 
-export fn alloc(len: usize) ?[*]u8 {
-    return (gpa.alloc(u8, @max(len, 1)) catch return null).ptr;
-}
-
-export fn build(config_ptr: [*]const u8, config_len: usize, out_len: *usize) ?[*]u8 {
-    const manifest = graph.build(config_ptr[0..config_len]) catch return null;
-    out_len.* = manifest.len;
-    return @constCast(manifest.ptr);
-}
-
-export fn lastError(out_len: *usize) [*]const u8 {
-    const message = graph.errorMessage();
-    out_len.* = message.len;
-    return message.ptr;
+    const frame = host.readFrame(allocator) catch {
+        try host.writeFrame('E', &.{"jundle core: failed to read config frame"});
+        return;
+    };
+    if (frame.tag != 'C' or frame.fields.len == 0) {
+        try host.writeFrame('E', &.{"jundle core: expected config frame"});
+        return;
+    }
+    const manifest = graph.build(frame.fields[0]) catch {
+        const message = graph.errorMessage();
+        try host.writeFrame('E', &.{if (message.len > 0) message else "jundle build failed"});
+        return;
+    };
+    try host.writeFrame('M', &.{manifest});
 }

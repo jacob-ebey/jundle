@@ -3,3 +3,6 @@ node_modules/
 packages/jundle/zig-out/
 fixture/dist/
 dist/
+packages/jundle-*/jundle
+packages/jundle-*/jundle.exe
+packages/jundle-*/.zig-out/

@@ -1,0 +1,11 @@
+{
+  "name": "@jundle/win32-x64",
+  "version": "0.0.0",
+  "os": ["win32"],
+  "cpu": ["x64"],
+  "files": ["jundle.exe"],
+  "exports": {
+    "./jundle.exe": "./jundle.exe",
+    "./package.json": "./package.json"
+  }
+}
