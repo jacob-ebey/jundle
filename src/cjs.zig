@@ -17,7 +17,8 @@
 //!     import `import * as __cjs_ns_N from "spec"` and the call is
 //!     replaced by the namespace identifier
 //!   Object.defineProperty(exports, "__esModule", ...) -> dropped
-//!   exports.foo / module.exports.foo reads -> the local binding foo
+//!   exports.foo / module.exports.foo reads -> the export's local
+//!     binding (which may be an aliased or generated name, not foo)
 //!
 //! Define replacement / constant folding is NOT done here: in
 //! jundle-js core applies the bundle define before plugins, and the
@@ -80,36 +81,7 @@ const Ctx = struct {
         const program = self.tree.data(self.tree.root).program;
         const body = self.tree.extra(program.body);
 
-        // First pass: collect export names + assignment counts.
-        // Top-level assignments count once here and once in the
-        // whole-file scan below, so >2 means reassigned (as in TS).
-        var counts = std.StringHashMap(u32).init(self.alloc);
-        for (body) |stmt| {
-            if (self.namedExportName(stmt)) |name| {
-                try self.export_names.put(name, {});
-                const entry = try counts.getOrPut(name);
-                entry.value_ptr.* = if (entry.found_existing) entry.value_ptr.* + 1 else 1;
-            }
-        }
-        // Whole-file scan for nested assignments to exports.<name>.
-        const node_count = self.tree.nodes.len;
-        var i: usize = 0;
-        while (i < node_count) : (i += 1) {
-            const index: NodeIndex = @fromBackingInt(@intCast(i));
-            switch (self.tree.data(index)) {
-                .assignment_expression => |assign| {
-                    if (self.exportsTarget(assign.left)) |name| {
-                        const entry = try counts.getOrPut(name);
-                        entry.value_ptr.* = if (entry.found_existing) entry.value_ptr.* + 1 else 1;
-                    }
-                },
-                else => {},
-            }
-        }
-        var it = counts.iterator();
-        while (it.next()) |entry| {
-            if (entry.value_ptr.* > 2) try self.reassigned_exports.put(entry.key_ptr.*, {});
-        }
+        try self.collectExportWrites(body);
 
         var out: std.ArrayList(NodeIndex) = .empty;
         for (body) |stmt| try self.convertStatement(stmt, &out);
@@ -128,6 +100,140 @@ const Ctx = struct {
             .hashbang = program.hashbang,
         } });
         self.tree.source_type = .module;
+    }
+
+    /// First pass: export names and which exports are reassigned.
+    ///
+    /// The first top-level declaration write for a name — an
+    /// `exports.<name> = ...` statement or a property of a plain
+    /// `module.exports = { ... }` object — declares the export.
+    /// ANY other write to `exports.<name>` / `module.exports.<name>`
+    /// makes it mutable (`let`, not `const`): a second top-level
+    /// declaration write, a nested assignment, a compound operator
+    /// (`+=`, `||=`, ...), an update (`++`/`--`), a destructuring
+    /// assignment target, or a for-in/for-of target.
+    fn collectExportWrites(self: *Ctx, body: []const NodeIndex) !void {
+        var declared = std.StringHashMap(void).init(self.alloc);
+        var declaration_assignments = std.AutoHashMap(u32, void).init(self.alloc);
+        for (body) |stmt| {
+            if (self.namedExportName(stmt)) |name| {
+                try self.export_names.put(name, {});
+                if (declared.contains(name)) {
+                    try self.reassigned_exports.put(name, {});
+                } else {
+                    try declared.put(name, {});
+                    const expr = self.tree.data(stmt).expression_statement.expression;
+                    try declaration_assignments.put(@backingInt(expr), {});
+                }
+                continue;
+            }
+            if (try self.plainModuleExportsProps(stmt)) |props| {
+                for (props) |prop| {
+                    try self.export_names.put(prop.key, {});
+                    if (declared.contains(prop.key)) {
+                        try self.reassigned_exports.put(prop.key, {});
+                    } else {
+                        try declared.put(prop.key, {});
+                    }
+                }
+            }
+        }
+
+        // Whole-file scan for writes other than the declaration
+        // assignments identified above. (Plain-object properties
+        // are not assignment nodes; repeats were handled above.)
+        const node_count = self.tree.nodes.len;
+        var i: usize = 0;
+        while (i < node_count) : (i += 1) {
+            const index: NodeIndex = @fromBackingInt(@intCast(i));
+            switch (self.tree.data(index)) {
+                .assignment_expression => |assign| {
+                    if (declaration_assignments.contains(@backingInt(index))) continue;
+                    try self.markPatternWrites(assign.left);
+                },
+                .update_expression => |update| try self.markPatternWrites(update.argument),
+                .for_in_statement => |loop| try self.markPatternWrites(loop.left),
+                .for_of_statement => |loop| try self.markPatternWrites(loop.left),
+                else => {},
+            }
+        }
+    }
+
+    /// Mark every `exports.<name>` target inside an assignment
+    /// target / destructuring pattern as a reassignment.
+    fn markPatternWrites(self: *Ctx, pattern: NodeIndex) !void {
+        if (pattern == .null) return;
+        if (self.exportsTarget(pattern)) |name| {
+            try self.reassigned_exports.put(name, {});
+            return;
+        }
+        switch (self.tree.data(pattern)) {
+            .object_pattern => |p| {
+                for (self.tree.extra(p.properties)) |prop| {
+                    try self.markPatternWrites(self.tree.data(prop).binding_property.value);
+                }
+                if (p.rest != .null) try self.markPatternWrites(p.rest);
+            },
+            .array_pattern => |p| {
+                for (self.tree.extra(p.elements)) |el| try self.markPatternWrites(el);
+                if (p.rest != .null) try self.markPatternWrites(p.rest);
+            },
+            .assignment_pattern => |p| try self.markPatternWrites(p.left),
+            .binding_rest_element => |p| try self.markPatternWrites(p.argument),
+            .parenthesized_expression => |p| try self.markPatternWrites(p.expression),
+            else => {},
+        }
+    }
+
+    const PlainProp = struct {
+        key: []const u8,
+        index: NodeIndex,
+        value: NodeIndex,
+    };
+
+    /// Properties of an object literal that converts to named
+    /// exports, or null when it is not plain: every property must
+    /// be a non-computed init property (no method/getter/setter,
+    /// no spread) with a valid-identifier key. Pure validation —
+    /// records nothing, so a non-plain object can fall back to
+    /// `export default` without polluting the export tables.
+    fn plainObjectProps(self: *Ctx, value: NodeIndex) !?[]const PlainProp {
+        const obj = switch (self.tree.data(value)) {
+            .object_expression => |o| o,
+            else => return null,
+        };
+        var props: std.ArrayList(PlainProp) = .empty;
+        for (self.tree.extra(obj.properties)) |prop_index| {
+            const prop = switch (self.tree.data(prop_index)) {
+                .object_property => |p| p,
+                else => return null,
+            };
+            if (prop.method or prop.kind != .init or prop.computed) return null;
+            const key = self.keyName(prop.key) orelse return null;
+            if (!isValidIdentifier(key)) return null;
+            try props.append(self.alloc, .{
+                .key = key,
+                .index = prop_index,
+                .value = prop.value,
+            });
+        }
+        return props.items;
+    }
+
+    /// Plain-object properties when `stmt` is a top-level
+    /// `module.exports = { ... }` / `exports = { ... }` that will
+    /// convert to named exports, else null.
+    fn plainModuleExportsProps(self: *Ctx, stmt: NodeIndex) !?[]const PlainProp {
+        const es = switch (self.tree.data(stmt)) {
+            .expression_statement => |e| e,
+            else => return null,
+        };
+        const assign = switch (self.tree.data(es.expression)) {
+            .assignment_expression => |a| a,
+            else => return null,
+        };
+        if (assign.operator != .assign or !self.isWholeExports(assign.left)) return null;
+        return self.plainObjectProps(assign.right);
     }
 
     // --- top-level names -------------------------------------------
@@ -248,29 +354,34 @@ const Ctx = struct {
     fn namedExport(self: *Ctx, name: []const u8, value: NodeIndex, out: *std.ArrayList(NodeIndex)) !void {
         const span = self.tree.span(value);
         if (self.declared_exports.get(name)) |declared| {
-            const assign = try self.tree.addNode(.{ .assignment_expression = .{
-                .left = try self.identRef(declared, value),
-                .right = value,
-                .operator = .assign,
-            } }, span);
-            try out.append(self.alloc, try self.tree.addNode(.{ .expression_statement = .{ .expression = assign } }, span));
+            try out.append(self.alloc, try self.assignStatement(declared, value));
             return;
         }
+        const mutable = self.reassigned_exports.contains(name);
         // exports.foo = localBinding — export the binding itself.
+        // When the export is reassigned, snapshot into a generated
+        // `let` instead: the reassignment must not assign the
+        // original binding (which may be const or an import).
         if (self.tree.data(value) == .identifier_reference) {
             const local = self.nameOf(value);
             if (self.top_level_names.contains(local)) {
-                try self.declared_exports.put(name, local);
-                try out.append(self.alloc, try self.exportSpecifierDecl(local, name, value));
+                if (!mutable) {
+                    try self.declared_exports.put(name, local);
+                    try out.append(self.alloc, try self.exportSpecifierDecl(local, name, value));
+                    return;
+                }
+                try self.generatedExport(name, value, true, out);
                 return;
             }
         }
-        if (!isValidIdentifier(name)) {
-            const local = try std.fmt.allocPrint(self.alloc, "__cjs_export_{d}", .{self.export_counter});
-            self.export_counter += 1;
-            try self.declared_exports.put(name, local);
-            try out.append(self.alloc, try self.varDecl(local, value, self.reassigned_exports.contains(name)));
-            try out.append(self.alloc, try self.exportSpecifierDecl(local, name, value));
+        // A generated local when the export name cannot be declared
+        // (invalid identifier, or already a top-level binding) or
+        // the value reads the would-be declaration itself
+        // (`exports.foo = foo` with no top-level `foo`).
+        const self_reference = self.tree.data(value) == .identifier_reference and
+            std.mem.eql(u8, self.nameOf(value), name);
+        if (!isValidIdentifier(name) or self.top_level_names.contains(name) or self_reference) {
+            try self.generatedExport(name, value, mutable, out);
             return;
         }
         switch (self.tree.data(value)) {
@@ -299,47 +410,55 @@ const Ctx = struct {
             else => {},
         }
         try self.declared_exports.put(name, name);
-        const decl = try self.varDecl(name, value, self.reassigned_exports.contains(name));
+        const decl = try self.varDecl(name, value, mutable);
         try out.append(self.alloc, try self.exportDecl(decl, value));
+    }
+
+    /// Declare `name` on a generated local and export it under
+    /// `name`: `const __cjs_export_N = <value>; export { __cjs_export_N as name };`
+    fn generatedExport(self: *Ctx, name: []const u8, value: NodeIndex, mutable: bool, out: *std.ArrayList(NodeIndex)) !void {
+        const local = try self.generatedExportLocal();
+        try self.declared_exports.put(name, local);
+        try out.append(self.alloc, try self.varDecl(local, value, mutable));
+        try out.append(self.alloc, try self.exportSpecifierDecl(local, name, value));
+    }
+
+    fn generatedExportLocal(self: *Ctx) ![]const u8 {
+        while (true) {
+            const local = try std.fmt.allocPrint(self.alloc, "__cjs_export_{d}", .{self.export_counter});
+            self.export_counter += 1;
+            if (self.top_level_names.contains(local) or
+                self.export_names.contains(local) or
+                self.declared_exports.contains(local)) continue;
+            var values = self.declared_exports.valueIterator();
+            var taken = false;
+            while (values.next()) |declared| {
+                if (std.mem.eql(u8, declared.*, local)) taken = true;
+            }
+            if (taken) continue;
+            try self.top_level_names.put(local, {});
+            return local;
+        }
+    }
+
+    fn assignStatement(self: *Ctx, local: []const u8, value: NodeIndex) !NodeIndex {
+        const span = self.tree.span(value);
+        const assign = try self.tree.addNode(.{ .assignment_expression = .{
+            .left = try self.identRef(local, value),
+            .right = value,
+            .operator = .assign,
+        } }, span);
+        return self.tree.addNode(.{ .expression_statement = .{ .expression = assign } }, span);
     }
 
     fn moduleExports(self: *Ctx, value: NodeIndex, stmt: NodeIndex, out: *std.ArrayList(NodeIndex)) !void {
         switch (self.tree.data(value)) {
-            .object_expression => |obj| {
-                var named: std.ArrayList(NodeIndex) = .empty;
-                var plain = true;
-                for (self.tree.extra(obj.properties)) |prop_index| {
-                    const prop = switch (self.tree.data(prop_index)) {
-                        .object_property => |p| p,
-                        else => {
-                            plain = false;
-                            break;
-                        },
-                    };
-                    if (prop.method or prop.kind != .init or prop.computed) {
-                        plain = false;
-                        break;
-                    }
-                    const key = self.keyName(prop.key) orelse {
-                        plain = false;
-                        break;
-                    };
-                    if (!isValidIdentifier(key)) {
-                        plain = false;
-                        break;
-                    }
-                    if (self.tree.data(prop.value) == .identifier_reference and
-                        std.mem.eql(u8, self.nameOf(prop.value), key))
-                    {
-                        try named.append(self.alloc, try self.exportSpecifierDecl(key, key, prop_index));
-                    } else {
-                        try self.declared_exports.put(key, key);
-                        const decl = try self.varDecl(key, prop.value, self.reassigned_exports.contains(key));
-                        try named.append(self.alloc, try self.exportDecl(decl, prop_index));
-                    }
-                }
-                if (plain) {
-                    try out.appendSlice(self.alloc, named.items);
+            .object_expression => {
+                // Validate the whole object before recording or
+                // declaring anything: a non-plain object falls
+                // through to `export default` untouched.
+                if (try self.plainObjectProps(value)) |props| {
+                    for (props) |prop| try self.plainExport(prop, out);
                     return;
                 }
             },
@@ -364,6 +483,43 @@ const Ctx = struct {
             else => {},
         }
         try out.append(self.alloc, try self.exportDefault(value, stmt));
+    }
+
+    /// One property of a plain `module.exports = { ... }` object.
+    /// Every property is recorded in `export_names` and
+    /// `declared_exports` (shorthand included), so later
+    /// `exports.<key>` reads rewrite to the local binding and
+    /// reassignments assign it.
+    fn plainExport(self: *Ctx, prop: PlainProp, out: *std.ArrayList(NodeIndex)) !void {
+        const key = prop.key;
+        try self.export_names.put(key, {});
+        if (self.declared_exports.get(key)) |declared| {
+            // Already declared (earlier export or duplicate key):
+            // assign the existing local, do not redeclare.
+            try out.append(self.alloc, try self.assignStatement(declared, prop.value));
+            return;
+        }
+        const mutable = self.reassigned_exports.contains(key);
+        const shorthand = self.tree.data(prop.value) == .identifier_reference and
+            std.mem.eql(u8, self.nameOf(prop.value), key);
+        if (shorthand and !mutable and self.top_level_names.contains(key)) {
+            // module.exports = { foo } — export the binding itself.
+            try self.declared_exports.put(key, key);
+            try out.append(self.alloc, try self.exportSpecifierDecl(key, key, prop.index));
+            return;
+        }
+        if (self.top_level_names.contains(key) or shorthand) {
+            // The key is already a top-level binding (or the value
+            // reads the would-be declaration): declare a generated
+            // local instead of duplicating the binding. This also
+            // covers a reassigned shorthand, whose snapshot must
+            // not assign the original binding.
+            try self.generatedExport(key, prop.value, mutable, out);
+            return;
+        }
+        try self.declared_exports.put(key, key);
+        const decl = try self.varDecl(key, prop.value, mutable);
+        try out.append(self.alloc, try self.exportDecl(decl, prop.index));
     }
 
     fn convertRequireDeclaration(self: *Ctx, stmt: NodeIndex, decl: ast.VariableDeclaration, out: *std.ArrayList(NodeIndex)) !void {
@@ -474,8 +630,13 @@ const Ctx = struct {
             switch (self.tree.data(index)) {
                 .member_expression => {
                     if (self.exportsTarget(index)) |name| {
-                        if (self.export_names.contains(name)) {
-                            const str = try self.tree.addString(name);
+                        // The recorded local binding, not the export
+                        // name: they differ for aliased exports
+                        // (`exports.foo = localBinding`), invalid
+                        // identifiers (`exports["foo-bar"]`, declared
+                        // as `__cjs_export_N`), and generated locals.
+                        if (self.declared_exports.get(name)) |local| {
+                            const str = try self.tree.addString(local);
                             self.tree.setData(index, .{ .identifier_reference = .{ .name = str } });
                         }
                     }
@@ -732,4 +893,232 @@ fn isValidIdentifier(name: []const u8) bool {
         } else if (!alpha and !digit) return false;
     }
     return true;
+}
+
+// --- tests ----------------------------------------------------------
+
+const testing = std.testing;
+
+fn convertAndPrint(source: []const u8) ![]const u8 {
+    var tree = try parser.parse(testing.allocator, source, .{
+        .lang = .js,
+        .preserve_parens = false,
+    });
+    defer tree.deinit();
+    try convert(&tree);
+    const result = try parser.codegen.generate(testing.allocator, &tree, .{});
+    testing.allocator.free(result.diagnostics);
+    return result.code;
+}
+
+fn expectContains(code: []const u8, needle: []const u8) !void {
+    if (std.mem.indexOf(u8, code, needle) == null) {
+        std.debug.print("expected to contain: {s}\n--- code ---\n{s}\n", .{ needle, code });
+        return error.TestExpectedContains;
+    }
+}
+
+fn expectNotContains(code: []const u8, needle: []const u8) !void {
+    if (std.mem.indexOf(u8, code, needle) != null) {
+        std.debug.print("expected not to contain: {s}\n--- code ---\n{s}\n", .{ needle, code });
+        return error.TestExpectedNotContains;
+    }
+}
+
+test "aliased export reads rewrite to the local binding" {
+    const code = try convertAndPrint(
+        \\const localBinding = 1;
+        \\exports.foo = localBinding;
+        \\console.log(exports.foo, module.exports.foo);
+        \\
+    );
+    defer testing.allocator.free(code);
+    try expectContains(code, "export { localBinding as foo }");
+    try expectContains(code, "console.log(localBinding, localBinding)");
+    try expectNotContains(code, "exports.foo");
+}
+
+test "invalid-identifier export reads rewrite to the generated local" {
+    const code = try convertAndPrint(
+        \\exports["foo-bar"] = 1;
+        \\console.log(exports["foo-bar"]);
+        \\
+    );
+    defer testing.allocator.free(code);
+    try expectContains(code, "const __cjs_export_0 = 1");
+    try expectContains(code, "__cjs_export_0 as \"foo-bar\"");
+    try expectContains(code, "console.log(__cjs_export_0)");
+    try expectNotContains(code, "exports[");
+}
+
+test "single assignment stays const" {
+    const code = try convertAndPrint(
+        \\exports.foo = 1;
+        \\console.log(exports.foo);
+        \\
+    );
+    defer testing.allocator.free(code);
+    try expectContains(code, "export const foo = 1");
+    try expectContains(code, "console.log(foo)");
+    try expectNotContains(code, "let foo");
+}
+
+test "second top-level assignment makes the export let" {
+    const code = try convertAndPrint(
+        \\exports.foo = 1;
+        \\exports.foo = 2;
+        \\console.log(exports.foo);
+        \\
+    );
+    defer testing.allocator.free(code);
+    try expectContains(code, "export let foo = 1");
+    try expectContains(code, "foo = 2");
+    try expectContains(code, "console.log(foo)");
+    try expectNotContains(code, "const foo");
+}
+
+test "nested assignment makes the export let" {
+    const code = try convertAndPrint(
+        \\exports.foo = 1;
+        \\function bump() { exports.foo = 2; }
+        \\
+    );
+    defer testing.allocator.free(code);
+    try expectContains(code, "export let foo = 1");
+    try expectContains(code, "foo = 2");
+    try expectNotContains(code, "exports.foo");
+}
+
+test "compound and update writes make the export let" {
+    const compound = try convertAndPrint(
+        \\exports.foo = 1;
+        \\exports.foo += 2;
+        \\
+    );
+    defer testing.allocator.free(compound);
+    try expectContains(compound, "export let foo = 1");
+    try expectContains(compound, "foo += 2");
+
+    const update = try convertAndPrint(
+        \\exports.foo = 1;
+        \\exports.foo++;
+        \\
+    );
+    defer testing.allocator.free(update);
+    try expectContains(update, "export let foo = 1");
+    try expectContains(update, "foo++");
+}
+
+test "destructuring write makes the export let" {
+    const code = try convertAndPrint(
+        \\exports.foo = 1;
+        \\({ x: exports.foo } = obj);
+        \\
+    );
+    defer testing.allocator.free(code);
+    try expectContains(code, "export let foo = 1");
+    try expectNotContains(code, "exports.foo");
+}
+
+test "plain-object exports are recorded, shorthand included" {
+    const code = try convertAndPrint(
+        \\const bar = 2;
+        \\module.exports = { foo: 1, bar };
+        \\console.log(exports.foo, exports.bar);
+        \\
+    );
+    defer testing.allocator.free(code);
+    try expectContains(code, "export const foo = 1");
+    try expectContains(code, "export { bar }");
+    try expectContains(code, "console.log(foo, bar)");
+    try expectNotContains(code, "exports.");
+}
+
+test "plain-object export reassigned afterwards is let" {
+    const code = try convertAndPrint(
+        \\module.exports = { foo: 1 };
+        \\exports.foo = 2;
+        \\console.log(exports.foo);
+        \\
+    );
+    defer testing.allocator.free(code);
+    try expectContains(code, "export let foo = 1");
+    try expectContains(code, "foo = 2");
+    try expectContains(code, "console.log(foo)");
+    try expectNotContains(code, "const foo");
+}
+
+test "plain-object key already a top-level binding uses a generated local" {
+    const code = try convertAndPrint(
+        \\const foo = 1;
+        \\module.exports = { foo: 2 };
+        \\console.log(exports.foo);
+        \\
+    );
+    defer testing.allocator.free(code);
+    try expectContains(code, "const __cjs_export_0 = 2");
+    try expectContains(code, "__cjs_export_0 as foo");
+    try expectContains(code, "console.log(__cjs_export_0)");
+    try expectNotContains(code, "export const foo");
+}
+
+test "plain-object key already declared assigns the existing local" {
+    const code = try convertAndPrint(
+        \\exports.foo = 1;
+        \\module.exports = { foo: 2 };
+        \\console.log(exports.foo);
+        \\
+    );
+    defer testing.allocator.free(code);
+    try expectContains(code, "export let foo = 1");
+    try expectContains(code, "foo = 2");
+    try expectContains(code, "console.log(foo)");
+}
+
+test "reassigned aliased export snapshots into a generated let" {
+    const code = try convertAndPrint(
+        \\const localBinding = 1;
+        \\exports.foo = localBinding;
+        \\exports.foo = 2;
+        \\console.log(exports.foo);
+        \\
+    );
+    defer testing.allocator.free(code);
+    try expectContains(code, "let __cjs_export_0 = localBinding");
+    try expectContains(code, "__cjs_export_0 as foo");
+    try expectContains(code, "__cjs_export_0 = 2");
+    try expectContains(code, "console.log(__cjs_export_0)");
+    try expectNotContains(code, "localBinding = 2");
+}
+
+test "non-plain object falls back to export default without recording" {
+    const sources = [_][]const u8{
+        "module.exports = { foo: 1, bar() {} };\nconsole.log(exports.foo);\n",
+        "module.exports = { foo: 1, get bar() { return 2; } };\nconsole.log(exports.foo);\n",
+        "module.exports = { foo: 1, [\"bar\"]: 2 };\nconsole.log(exports.foo);\n",
+        "module.exports = { foo: 1, ...rest };\nconsole.log(exports.foo);\n",
+        "module.exports = { foo: 1, \"bar-baz\": 2 };\nconsole.log(exports.foo);\n",
+    };
+    for (sources) |source| {
+        const code = try convertAndPrint(source);
+        defer testing.allocator.free(code);
+        try expectContains(code, "export default");
+        // foo was not recorded, so its read is left alone.
+        try expectContains(code, "console.log(exports.foo)");
+        try expectNotContains(code, "export const foo");
+        try expectNotContains(code, "export let foo");
+    }
+}
+
+test "non-plain object does not pollute a later named export" {
+    const code = try convertAndPrint(
+        \\module.exports = { foo: 1, bar() {} };
+        \\exports.foo = 2;
+        \\console.log(exports.foo);
+        \\
+    );
+    defer testing.allocator.free(code);
+    try expectContains(code, "export default");
+    try expectContains(code, "export const foo = 2");
+    try expectContains(code, "console.log(foo)");
 }
