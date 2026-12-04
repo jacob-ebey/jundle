@@ -1289,14 +1289,32 @@ fn resolveSpecifier(
 ) BuildError!Resolved {
     // Without plugin resolve hooks resolution is pure within a
     // build; cache it (prefetch + sequential DFS share results).
+    // Externals/manifests depend only on the specifier and the
+    // native resolver only on the importer's directory, so the
+    // key uses the importer directory: every file in a directory
+    // importing `react` shares one entry. Importers whose final
+    // segment is not a file name (`.`, `..`, empty) keep the
+    // full importer in the key; the marker byte keeps the two
+    // forms from colliding. Failures are not cached, so error
+    // diagnostics still name the exact importer.
     if (config.plugin_hooks.resolve) {
         return resolveSpecifierUncached(bundle, env, spec, importer, attrs);
     }
-    const key = try std.fmt.allocPrint(alloc(), "{d}\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}", .{
+    const importer_base = std.fs.path.basename(importer);
+    const by_directory = importer_base.len > 0 and
+        !std.mem.eql(u8, importer_base, ".") and
+        !std.mem.eql(u8, importer_base, "..") and
+        !(importer.len >= 2 and importer[1] == ':') and
+        std.mem.indexOf(u8, importer, "://") == null;
+    const key = try std.fmt.allocPrint(alloc(), "{d}\x00{s}\x00{s}\x00{s}{s}\x00{s}\x00{s}", .{
         bundle,
         env orelse "",
         spec,
-        importer,
+        if (by_directory) "\x02" else "\x01",
+        if (by_directory)
+            std.fs.path.dirname(importer) orelse ""
+        else
+            importer,
         attrs.type_ orelse "",
         attrs.env orelse "",
     });
@@ -1321,7 +1339,7 @@ fn resolveSpecifierUncached(
         return .{ .external = false, .id = spec, .module_type = .module };
     }
     // Plugin resolve hooks (built-ins have none).
-    {
+    if (config.plugin_hooks.resolve) {
         var payload: std.ArrayList(u8) = .empty;
         const writer = bufWriter(&payload);
         try writer.writeAll("{\"request\":");
@@ -5401,28 +5419,54 @@ const ChunkNames = struct {
     /// Names a rename must not take in each module: nested binding
     /// names and unresolved reference names.
     forbidden: std.AutoHashMap(usize, std.StringHashMap(void)),
+    /// Next candidate index to try per desired name (1 is the bare
+    /// name, k >= 2 is `desired$k`). Invariant: every candidate
+    /// below the hint is already claimed, and claimed names are
+    /// never released, so starting the scan at the hint picks
+    /// exactly the name a scan from 1 would. Without it, claiming
+    /// the same desired name in N modules (e.g. `Component` in
+    /// 10k generated components) rescans $2..$N for each module.
+    next_suffix: std.StringHashMap(usize),
 
     fn claim(
         self: *ChunkNames,
         desired: []const u8,
         avoid_modules: []const usize,
     ) BuildError![]const u8 {
-        var name = desired;
-        var n: usize = 1;
-        while (true) {
-            var blocked = self.claimed.contains(name);
-            if (!blocked) {
-                for (avoid_modules) |module_index| {
-                    if (self.forbidden.get(module_index)) |set| {
-                        if (set.contains(name)) blocked = true;
+        var n: usize = self.next_suffix.get(desired) orelse 1;
+        // Smallest candidate seen in this scan that is not claimed
+        // (it was skipped only for being forbidden in an avoid
+        // module, so a later claim with different avoid modules
+        // may still take it; the hint must not pass it).
+        var first_unclaimed: ?usize = null;
+        const name = while (true) {
+            const candidate = if (n == 1)
+                desired
+            else
+                try std.fmt.allocPrint(alloc(), "{s}${d}", .{ desired, n });
+            if (self.claimed.contains(candidate)) {
+                n += 1;
+                continue;
+            }
+            if (first_unclaimed == null) first_unclaimed = n;
+            var blocked = false;
+            for (avoid_modules) |module_index| {
+                if (self.forbidden.get(module_index)) |set| {
+                    if (set.contains(candidate)) {
+                        blocked = true;
+                        break;
                     }
                 }
             }
-            if (!blocked) break;
+            if (!blocked) break candidate;
             n += 1;
-            name = try std.fmt.allocPrint(alloc(), "{s}${d}", .{ desired, n });
-        }
+        };
         try self.claimed.put(name, {});
+        // Candidates below first_unclaimed are claimed; when the
+        // claimed candidate is first_unclaimed itself, the hint
+        // advances past it, otherwise it stays at the gap.
+        const hint = if (first_unclaimed.? == n) n + 1 else first_unclaimed.?;
+        try self.next_suffix.put(desired, hint);
         return name;
     }
 
@@ -5524,6 +5568,7 @@ fn assignChunkNames(chunk_index: usize) BuildError!void {
         .import_by_local = std.AutoHashMap(usize, std.StringHashMap(usize)).init(alloc()),
         .in_chunk = std.AutoHashMap(usize, void).init(alloc()),
         .forbidden = std.AutoHashMap(usize, std.StringHashMap(void)).init(alloc()),
+        .next_suffix = std.StringHashMap(usize).init(alloc()),
     };
     for (chunk.modules) |index| {
         try names.in_chunk.put(index, {});
@@ -5553,16 +5598,27 @@ fn assignChunkNames(chunk_index: usize) BuildError!void {
 
     // Same-chunk importers per target module: an export binding's
     // wide name must be safe where it is aliased, not just where
-    // it is declared.
+    // it is declared. Modules are visited in chunk order and each
+    // module is appended to a target's list at most once (the
+    // generation marks dedupe a module's repeated imports of one
+    // target), so each list is in chunk order with no duplicates.
+    // Deduping by scanning the target's list instead is quadratic
+    // for a module imported by most of the chunk (react).
     var importers_of = std.AutoHashMap(usize, std.ArrayList(usize)).init(alloc());
+    const target_marks = try alloc().alloc(u32, nodes.items.len);
+    @memset(target_marks, 0);
+    var target_generation: u32 = 0;
     for (chunk.modules) |index| {
+        target_generation += 1;
         for (modulePtr(index).?.imports) |ref| {
             if (ref.kind != .static) continue;
             const target = followReference(ref.target);
             if (!names.in_chunk.contains(target)) continue;
+            if (target_marks[target] == target_generation) continue;
+            target_marks[target] = target_generation;
             const entry = try importers_of.getOrPut(target);
             if (!entry.found_existing) entry.value_ptr.* = .empty;
-            try addUniqueUsize(entry.value_ptr, index);
+            try entry.value_ptr.append(alloc(), index);
         }
     }
 
@@ -5571,10 +5627,17 @@ fn assignChunkNames(chunk_index: usize) BuildError!void {
         const module = modulePtr(index).?;
         const semantic = moduleSemantic(index).?;
         const root_scope = emit_root_scopes[index].?;
+        // The module itself, then its importers (already unique,
+        // in chunk order; the module may import itself).
         var avoid: std.ArrayList(usize) = .empty;
+        if (importers_of.get(index)) |importers| {
+            try avoid.ensureTotalCapacity(alloc(), importers.items.len + 1);
+        }
         try avoid.append(alloc(), index);
         if (importers_of.get(index)) |importers| {
-            for (importers.items) |importer| try addUniqueUsize(&avoid, importer);
+            for (importers.items) |importer| {
+                if (importer != index) try avoid.append(alloc(), importer);
+            }
         }
         for (module.exports) |ref| {
             if (ref.type_only) continue;

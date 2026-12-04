@@ -30,6 +30,10 @@
 //!   fall through to alias/node_modules.
 //!
 //! Resolution is sequential (graph DFS), so caches need no locks.
+//! Caches (stat, package.json, package scope, module type,
+//! realpath, directory listings, and whole results keyed by
+//! importer directory) assume the filesystem is static for the
+//! duration of a build, as module identity already did.
 
 const std = @import("std");
 
@@ -79,13 +83,34 @@ pub const Result = struct {
 
 pub const Error = error{ ResolveFailed, OutOfMemory };
 
+/// One `exports`/`imports` pattern key (`*` or trailing `/`),
+/// pre-filtered from the full object so a subpath lookup that
+/// misses the exact key does not scan every key. Some packages
+/// declare thousands of exact export keys (one per icon).
+const SubpathPattern = struct {
+    key: []const u8,
+    value: Json,
+};
+
 const PackageJson = struct {
     dir: []const u8,
     value: Json,
     name: ?[]const u8,
+    /// Classification of the `exports` object keys, computed on
+    /// first use: scanning every key per resolution is quadratic
+    /// for packages with thousands of export entries.
+    exports_kind: enum { unknown, subpaths, conditions, mixed } = .unknown,
+    exports_patterns: ?[]const SubpathPattern = null,
+    imports_patterns: ?[]const SubpathPattern = null,
 };
 
 const StatKind = enum { file, directory, other, missing };
+
+/// Cached directory listing (entry name -> kind), used to
+/// canonicalize files without a realpath per file.
+const DirListing = struct {
+    entries: std.StringHashMap(std.Io.File.Kind),
+};
 
 pub const Resolver = struct {
     allocator: Allocator,
@@ -99,6 +124,13 @@ pub const Resolver = struct {
     stat_cache: std.StringHashMap(StatKind),
     realpath_cache: std.StringHashMap([]const u8),
     result_cache: std.StringHashMap(Result),
+    /// Nearest package.json at or above a directory.
+    scope_cache: std.StringHashMap(?*PackageJson),
+    /// Module type of a `.js`/`.jsx` file in a directory (nearest
+    /// package.json `type`), by directory.
+    type_cache: std.StringHashMap(ModuleType),
+    /// Directory listings by canonical directory path.
+    listing_cache: std.StringHashMap(?*DirListing),
 
     pub fn init(
         allocator: Allocator,
@@ -116,6 +148,9 @@ pub const Resolver = struct {
             .stat_cache = std.StringHashMap(StatKind).init(allocator),
             .realpath_cache = std.StringHashMap([]const u8).init(allocator),
             .result_cache = std.StringHashMap(Result).init(allocator),
+            .scope_cache = std.StringHashMap(?*PackageJson).init(allocator),
+            .type_cache = std.StringHashMap(ModuleType).init(allocator),
+            .listing_cache = std.StringHashMap(?*DirListing).init(allocator),
         };
     }
 
@@ -136,13 +171,207 @@ pub const Resolver = struct {
     // Path helpers (internal paths are absolute, native separators)
     // -----------------------------------------------------------------
 
+    fn isPathSep(c: u8) bool {
+        return c == std.fs.path.sep or
+            (std.fs.path.sep == '\\' and c == '/');
+    }
+
+    fn segmentEnd(path: []const u8, start: usize) usize {
+        var i = start;
+        while (i < path.len and !isPathSep(path[i])) i += 1;
+        return i;
+    }
+
+    /// Lexical path join, equivalent to `std.fs.path.resolve` for
+    /// the shapes resolution produces (a normalized base plus
+    /// relative parts without `..`): one exact-size allocation
+    /// instead of resolve's segment processing. Anything else
+    /// (absolute or `..` parts, dot segments in the base, UNC or
+    /// drive-relative forms) falls back to `path.resolve`.
     fn join(self: *Resolver, parts: []const []const u8) Error![]const u8 {
+        if (try self.joinSimple(parts)) |joined| return joined;
         return std.fs.path.resolve(self.alloc(), parts) catch return error.OutOfMemory;
     }
 
+    fn joinSimple(self: *Resolver, parts: []const []const u8) Error!?[]const u8 {
+        if (parts.len == 0) return null;
+        const base = parts[0];
+        if (base.len == 0) return null;
+        // The base must already be normalized: no `.`/`..`
+        // segments and no empty segments except a leading root
+        // separator and a trailing separator.
+        {
+            var pos: usize = 0;
+            var first = true;
+            while (true) {
+                const end = segmentEnd(base, pos);
+                const segment = base[pos..end];
+                if (segment.len == 0) {
+                    if (!first and end != base.len) return null;
+                } else if (std.mem.eql(u8, segment, ".") or
+                    std.mem.eql(u8, segment, ".."))
+                {
+                    return null;
+                }
+                first = false;
+                if (end == base.len) break;
+                pos = end + 1;
+            }
+        }
+        // path.resolve canonicalizes a Windows drive to uppercase.
+        if (std.fs.path.sep == '\\' and base.len >= 2 and base[1] == ':' and
+            std.ascii.isLower(base[0]))
+        {
+            return null;
+        }
+        var base_len = base.len;
+        while (base_len > 1 and isPathSep(base[base_len - 1])) base_len -= 1;
+
+        var total = base_len;
+        var kept: usize = 0;
+        for (parts[1..]) |part| {
+            if (part.len == 0 or isPathSep(part[0])) return null;
+            var pos: usize = 0;
+            while (true) {
+                const end = segmentEnd(part, pos);
+                const segment = part[pos..end];
+                if (segment.len == 0 or std.mem.eql(u8, segment, ".")) {
+                    // Dropped, as resolve drops them.
+                } else if (std.mem.eql(u8, segment, "..")) {
+                    return null;
+                } else if (std.fs.path.sep == '\\' and segment.len >= 2 and
+                    segment[1] == ':' and std.ascii.isAlphabetic(segment[0]))
+                {
+                    return null;
+                } else {
+                    total += 1 + segment.len;
+                    kept += 1;
+                }
+                if (end == part.len) break;
+                pos = end + 1;
+            }
+        }
+        // With nothing appended, resolve also strips a trailing
+        // separator (except drive/UNC roots); let it handle that.
+        if (kept == 0 and base_len != base.len) return null;
+
+        const out = try self.alloc().alloc(u8, total);
+        @memcpy(out[0..base_len], base[0..base_len]);
+        if (std.fs.path.sep == '\\') {
+            std.mem.replaceScalar(u8, out[0..base_len], '/', '\\');
+        }
+        var at = base_len;
+        for (parts[1..]) |part| {
+            var pos: usize = 0;
+            while (true) {
+                const end = segmentEnd(part, pos);
+                const segment = part[pos..end];
+                if (segment.len > 0 and !std.mem.eql(u8, segment, ".")) {
+                    if (at == 0 or out[at - 1] != std.fs.path.sep) {
+                        out[at] = std.fs.path.sep;
+                        at += 1;
+                    }
+                    @memcpy(out[at .. at + segment.len], segment);
+                    at += segment.len;
+                }
+                if (end == part.len) break;
+                pos = end + 1;
+            }
+        }
+        return out[0..at];
+    }
+
     /// Root-relative display path with `/` separators, for module
-    /// ids and diagnostics.
+    /// ids and diagnostics. Segment-walk without allocating part
+    /// lists; shapes it does not model (empty segments, mixed
+    /// relative/absolute) use `relativeSlow`, the original
+    /// algorithm.
     fn relative(self: *Resolver, absolute: []const u8) Error![]const u8 {
+        // Different Windows drives cannot be relativized.
+        if (self.root.len >= 2 and absolute.len >= 2 and
+            self.root[1] == ':' and absolute[1] == ':' and
+            std.ascii.toLower(self.root[0]) != std.ascii.toLower(absolute[0]))
+        {
+            return slashify(self.alloc(), absolute);
+        }
+        if (self.root.len == 0 or absolute.len == 0 or
+            isPathSep(self.root[0]) != isPathSep(absolute[0]))
+        {
+            return self.relativeSlow(absolute);
+        }
+        var root = self.root;
+        while (root.len > 1 and isPathSep(root[root.len - 1])) root = root[0 .. root.len - 1];
+        var abs = absolute;
+        while (abs.len > 1 and isPathSep(abs[abs.len - 1])) abs = abs[0 .. abs.len - 1];
+        if (std.mem.eql(u8, root, abs)) return ".";
+        if (hasDoubleSep(root) or hasDoubleSep(abs)) {
+            return self.relativeSlow(absolute);
+        }
+        const r = if (isPathSep(root[0])) root[1..] else root;
+        const a = if (isPathSep(abs[0])) abs[1..] else abs;
+        var r_pos: usize = 0;
+        var a_pos: usize = 0;
+        var remaining_root: usize = 0;
+        var rest: []const u8 = "";
+        while (true) {
+            if (r_pos >= r.len) {
+                rest = a[a_pos..];
+                break;
+            }
+            if (a_pos >= a.len) {
+                remaining_root = countSegments(r[r_pos..]);
+                break;
+            }
+            const r_end = segmentEnd(r, r_pos);
+            const a_end = segmentEnd(a, a_pos);
+            if (!std.mem.eql(u8, r[r_pos..r_end], a[a_pos..a_end])) {
+                remaining_root = countSegments(r[r_pos..]);
+                rest = a[a_pos..];
+                break;
+            }
+            r_pos = if (r_end < r.len) r_end + 1 else r.len;
+            a_pos = if (a_end < a.len) a_end + 1 else a.len;
+        }
+        if (remaining_root == 0) {
+            if (rest.len == 0) return ".";
+            if (std.fs.path.sep == '/' or
+                std.mem.indexOfScalar(u8, rest, '\\') == null)
+            {
+                return rest;
+            }
+            return slashify(self.alloc(), rest);
+        }
+        const total = remaining_root * 3 + rest.len - @intFromBool(rest.len == 0);
+        const out = try self.alloc().alloc(u8, total);
+        var at: usize = 0;
+        for (0..remaining_root) |_| {
+            @memcpy(out[at .. at + 3], "../");
+            at += 3;
+        }
+        @memcpy(out[at .. at + rest.len], rest);
+        if (std.fs.path.sep == '\\') {
+            std.mem.replaceScalar(u8, out[at .. at + rest.len], '\\', '/');
+        }
+        return out;
+    }
+
+    fn hasDoubleSep(path: []const u8) bool {
+        if (path.len < 2) return false;
+        for (path[0 .. path.len - 1], path[1..]) |c, next| {
+            if (isPathSep(c) and isPathSep(next)) return true;
+        }
+        return false;
+    }
+
+    fn countSegments(path: []const u8) usize {
+        var count: usize = 1;
+        for (path) |c| {
+            if (isPathSep(c)) count += 1;
+        }
+        return count;
+    }
+
+    fn relativeSlow(self: *Resolver, absolute: []const u8) Error![]const u8 {
         const sep = std.fs.path.sep;
         var root_parts: std.ArrayList([]const u8) = .empty;
         var abs_parts: std.ArrayList([]const u8) = .empty;
@@ -195,12 +424,90 @@ pub const Resolver = struct {
         return kind;
     }
 
+    /// Canonical (symlink-resolved) form of an existing file
+    /// path. A realpath per file is one of the resolver's hottest
+    /// syscalls at 10k+ modules, so the common case composes the
+    /// cached canonical directory with the file's on-disk name
+    /// from a cached directory listing: identical to realpath
+    /// when the final component is not a symlink, including its
+    /// on-disk case on case-insensitive filesystems. Symlinks,
+    /// unknown entry kinds, and names the listing cannot match
+    /// (e.g. Unicode case folding) fall back to a full realpath.
     fn canonical(self: *Resolver, path: []const u8) Error![]const u8 {
         if (self.realpath_cache.get(path)) |cached| return cached;
+        if (try self.canonicalViaDir(path)) |real| {
+            self.realpath_cache.put(path, real) catch {};
+            return real;
+        }
         const real = std.Io.Dir.realPathFileAbsoluteAlloc(io(), path, self.alloc()) catch
             return path;
         self.realpath_cache.put(path, real) catch {};
         return real;
+    }
+
+    fn canonicalViaDir(self: *Resolver, path: []const u8) Error!?[]const u8 {
+        const dir = std.fs.path.dirname(path) orelse return null;
+        const base = std.fs.path.basename(path);
+        if (base.len == 0 or std.mem.eql(u8, base, ".") or
+            std.mem.eql(u8, base, ".."))
+        {
+            return null;
+        }
+        const real_dir = (try self.canonicalDir(dir)) orelse return null;
+        const listing = self.dirListing(real_dir) orelse return null;
+        var actual = base;
+        var kind = listing.entries.get(base);
+        if (kind == null) {
+            var it = listing.entries.iterator();
+            while (it.next()) |entry| {
+                if (std.ascii.eqlIgnoreCase(entry.key_ptr.*, base)) {
+                    actual = entry.key_ptr.*;
+                    kind = entry.value_ptr.*;
+                    break;
+                }
+            }
+            if (kind == null) return null;
+        }
+        if (kind.? == .sym_link or kind.? == .unknown) return null;
+        if (real_dir.len > 0 and isPathSep(real_dir[real_dir.len - 1])) {
+            return try std.fmt.allocPrint(self.alloc(), "{s}{s}", .{ real_dir, actual });
+        }
+        return try std.fmt.allocPrint(
+            self.alloc(),
+            "{s}{c}{s}",
+            .{ real_dir, std.fs.path.sep, actual },
+        );
+    }
+
+    fn canonicalDir(self: *Resolver, dir: []const u8) Error!?[]const u8 {
+        if (self.realpath_cache.get(dir)) |cached| return cached;
+        const real = std.Io.Dir.realPathFileAbsoluteAlloc(io(), dir, self.alloc()) catch
+            return null;
+        self.realpath_cache.put(dir, real) catch {};
+        return real;
+    }
+
+    fn dirListing(self: *Resolver, real_dir: []const u8) ?*DirListing {
+        if (self.listing_cache.get(real_dir)) |cached| return cached;
+        const listing = self.readDirListing(real_dir);
+        self.listing_cache.put(real_dir, listing) catch {};
+        return listing;
+    }
+
+    fn readDirListing(self: *Resolver, real_dir: []const u8) ?*DirListing {
+        if (!std.fs.path.isAbsolute(real_dir)) return null;
+        var dir = std.Io.Dir.openDirAbsolute(io(), real_dir, .{ .iterate = true }) catch
+            return null;
+        defer dir.close(io());
+        const listing = self.alloc().create(DirListing) catch return null;
+        listing.* = .{ .entries = std.StringHashMap(std.Io.File.Kind).init(self.alloc()) };
+        var it = dir.iterate();
+        while (true) {
+            const entry = (it.next(io()) catch return null) orelse break;
+            const name = self.alloc().dupe(u8, entry.name) catch return null;
+            listing.entries.put(name, entry.kind) catch return null;
+        }
+        return listing;
     }
 
     // -----------------------------------------------------------------
@@ -250,13 +557,19 @@ pub const Resolver = struct {
     }
 
     /// Nearest package.json at or above `dir` (the package scope),
-    /// or null at the filesystem root.
+    /// or null at the filesystem root. Cached per directory:
+    /// every bare resolution asks for its importer's scope, and
+    /// importers cluster in a few directories.
     fn packageScope(self: *Resolver, dir: []const u8) Error!?*PackageJson {
-        var current = dir;
-        while (true) {
-            if (try self.packageJson(current)) |pkg| return pkg;
-            current = std.fs.path.dirname(current) orelse return null;
-        }
+        if (self.scope_cache.get(dir)) |cached| return cached;
+        const scope = if (try self.packageJson(dir)) |pkg|
+            pkg
+        else if (std.fs.path.dirname(dir)) |parent|
+            try self.packageScope(parent)
+        else
+            null;
+        self.scope_cache.put(dir, scope) catch {};
+        return scope;
     }
 
     // -----------------------------------------------------------------
@@ -266,6 +579,13 @@ pub const Resolver = struct {
     /// Resolve `path` as a file (exact, then +extensions) or a
     /// directory (mainFields, then index). Returns the canonical
     /// absolute file path, or null.
+    fn appendSuffix(self: *Resolver, path: []const u8, suffix: []const u8) Error![]const u8 {
+        const out = try self.alloc().alloc(u8, path.len + suffix.len);
+        @memcpy(out[0..path.len], path);
+        @memcpy(out[path.len..], suffix);
+        return out;
+    }
+
     fn loadAsFileOrDir(
         self: *Resolver,
         options: Options,
@@ -273,13 +593,14 @@ pub const Resolver = struct {
         depth: usize,
     ) Error!?[]const u8 {
         if (depth > 16) return null;
-        if (self.statKind(path) == .file) return try self.canonical(path);
+        const kind = self.statKind(path);
+        if (kind == .file) return try self.canonical(path);
         for (options.extensions) |extension| {
             if (extension.len == 0) continue;
-            const candidate = try std.fmt.allocPrint(self.alloc(), "{s}{s}", .{ path, extension });
+            const candidate = try self.appendSuffix(path, extension);
             if (self.statKind(candidate) == .file) return try self.canonical(candidate);
         }
-        if (self.statKind(path) == .directory) {
+        if (kind == .directory) {
             return self.loadAsDir(options, path, depth + 1);
         }
         return null;
@@ -305,7 +626,7 @@ pub const Resolver = struct {
         if (self.statKind(index) == .file) return try self.canonical(index);
         for (options.extensions) |extension| {
             if (extension.len == 0) continue;
-            const candidate = try std.fmt.allocPrint(self.alloc(), "{s}{s}", .{ index, extension });
+            const candidate = try self.appendSuffix(index, extension);
             if (self.statKind(candidate) == .file) return try self.canonical(candidate);
         }
         return null;
@@ -405,25 +726,45 @@ pub const Resolver = struct {
     /// Match `subpath` ("." or "./...") against an exports/imports
     /// object: exact key, then best pattern (longest prefix, then
     /// longest key), including trailing-slash folder mappings.
+    /// `patterns_cache` memoizes the object's pattern keys (in
+    /// declaration order) so an exact-key miss does not scan
+    /// every key of a package with thousands of exact exports.
     fn matchSubpath(
         self: *Resolver,
         options: Options,
         object: std.json.ObjectMap,
         subpath: []const u8,
         allow_bare: bool,
+        patterns_cache: *?[]const SubpathPattern,
     ) Error!Target {
         if (object.get(subpath)) |value| {
             return self.resolveTarget(options, value, null, allow_bare);
         }
+        const patterns = patterns_cache.* orelse blk: {
+            var list: std.ArrayList(SubpathPattern) = .empty;
+            var it = object.iterator();
+            while (it.next()) |entry| {
+                const key = entry.key_ptr.*;
+                if (std.mem.indexOfScalar(u8, key, '*') != null or
+                    std.mem.endsWith(u8, key, "/"))
+                {
+                    try list.append(self.alloc(), .{
+                        .key = key,
+                        .value = entry.value_ptr.*,
+                    });
+                }
+            }
+            patterns_cache.* = list.items;
+            break :blk list.items;
+        };
         var best: ?struct {
             value: Json,
             capture: []const u8,
             prefix_len: usize,
             key_len: usize,
         } = null;
-        var it = object.iterator();
-        while (it.next()) |entry| {
-            const key = entry.key_ptr.*;
+        for (patterns) |pattern| {
+            const key = pattern.key;
             var capture: ?[]const u8 = null;
             var prefix_len: usize = 0;
             if (std.mem.indexOfScalar(u8, key, '*')) |star| {
@@ -448,7 +789,7 @@ pub const Resolver = struct {
                     (prefix_len == best.?.prefix_len and key.len > best.?.key_len))
                 {
                     best = .{
-                        .value = entry.value_ptr.*,
+                        .value = pattern.value,
                         .capture = text,
                         .prefix_len = prefix_len,
                         .key_len = key.len,
@@ -478,27 +819,42 @@ pub const Resolver = struct {
                     break :blk try self.resolveTarget(options, exports, null, false);
                 },
                 .object => |object| {
-                    var has_dot_key = false;
-                    var has_condition_key = false;
-                    var it = object.iterator();
-                    while (it.next()) |entry| {
-                        if (std.mem.startsWith(u8, entry.key_ptr.*, ".")) {
-                            has_dot_key = true;
-                        } else {
-                            has_condition_key = true;
+                    if (pkg.exports_kind == .unknown) {
+                        var has_dot_key = false;
+                        var has_condition_key = false;
+                        var it = object.iterator();
+                        while (it.next()) |entry| {
+                            if (std.mem.startsWith(u8, entry.key_ptr.*, ".")) {
+                                has_dot_key = true;
+                            } else {
+                                has_condition_key = true;
+                            }
+                            if (has_dot_key and has_condition_key) break;
                         }
+                        pkg.exports_kind = if (has_dot_key and has_condition_key)
+                            .mixed
+                        else if (has_condition_key)
+                            .conditions
+                        else
+                            .subpaths;
                     }
-                    if (has_dot_key and has_condition_key) {
+                    if (pkg.exports_kind == .mixed) {
                         return self.fail(
                             "invalid \"exports\" in {s}: keys must be all subpaths or all conditions",
                             .{try self.relative(try self.join(&.{ pkg.dir, "package.json" }))},
                         );
                     }
-                    if (has_condition_key) {
+                    if (pkg.exports_kind == .conditions) {
                         if (!std.mem.eql(u8, subpath, ".")) break :blk .no_match;
                         break :blk try self.resolveTarget(options, exports, null, false);
                     }
-                    break :blk try self.matchSubpath(options, object, subpath, false);
+                    break :blk try self.matchSubpath(
+                        options,
+                        object,
+                        subpath,
+                        false,
+                        &pkg.exports_patterns,
+                    );
                 },
                 else => break :blk .no_match,
             }
@@ -556,7 +912,13 @@ pub const Resolver = struct {
                 .{try self.relative(try self.join(&.{ pkg.dir, "package.json" }))},
             );
         }
-        const target = try self.matchSubpath(options, imports.object, spec, true);
+        const target = try self.matchSubpath(
+            options,
+            imports.object,
+            spec,
+            true,
+            &pkg.imports_patterns,
+        );
         switch (target) {
             .path => |path| {
                 if (std.mem.startsWith(u8, path, "./") or
@@ -796,27 +1158,35 @@ pub const Resolver = struct {
         if (std.mem.endsWith(u8, absolute, ".js") or
             std.mem.endsWith(u8, absolute, ".jsx"))
         {
-            // Nearest package.json "type"; an unparseable
-            // package.json is skipped (host detectModuleType did
-            // the same), absent means commonjs.
-            var dir = std.fs.path.dirname(absolute) orelse return .commonjs;
-            while (true) {
-                const pkg = self.packageJson(dir) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.ResolveFailed => null,
-                };
-                if (pkg) |package| {
-                    const type_value = jsonString(jsonGet(package.value, "type"));
-                    return if (type_value != null and
-                        std.mem.eql(u8, type_value.?, "module"))
-                        .module
-                    else
-                        .commonjs;
-                }
-                dir = std.fs.path.dirname(dir) orelse return .commonjs;
-            }
+            const dir = std.fs.path.dirname(absolute) orelse return .commonjs;
+            return self.jsModuleType(dir);
         }
         return .module;
+    }
+
+    /// Nearest package.json "type" for a `.js`/`.jsx` file in
+    /// `dir`; an unparseable package.json is skipped (host
+    /// detectModuleType did the same), absent means commonjs.
+    /// Cached per directory.
+    fn jsModuleType(self: *Resolver, dir: []const u8) Error!ModuleType {
+        if (self.type_cache.get(dir)) |cached| return cached;
+        const pkg = self.packageJson(dir) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.ResolveFailed => null,
+        };
+        const result: ModuleType = if (pkg) |package| blk: {
+            const type_value = jsonString(jsonGet(package.value, "type"));
+            break :blk if (type_value != null and
+                std.mem.eql(u8, type_value.?, "module"))
+                .module
+            else
+                .commonjs;
+        } else if (std.fs.path.dirname(dir)) |parent|
+            try self.jsModuleType(parent)
+        else
+            .commonjs;
+        self.type_cache.put(dir, result) catch {};
+        return result;
     }
 
     // -----------------------------------------------------------------
@@ -827,11 +1197,23 @@ pub const Resolver = struct {
         if (importer.len == 0 or importer[0] == 0) return self.root;
         // Virtual/scheme importer ids have no directory.
         if (std.mem.indexOf(u8, importer, "://") != null) return self.root;
-        const absolute = if (std.fs.path.isAbsolute(importer))
-            importer
-        else
-            try self.join(&.{ self.root, importer });
-        return std.fs.path.dirname(absolute) orelse self.root;
+        if (std.fs.path.isAbsolute(importer)) {
+            return std.fs.path.dirname(importer) orelse self.root;
+        }
+        // Root-relative importer: dirname(join(root, importer))
+        // is join(root, dirname(importer)), except when the final
+        // segment is `.`/`..` (not a file id) or a drive-relative
+        // form, where the original computation is kept.
+        const base = std.fs.path.basename(importer);
+        if (base.len == 0 or std.mem.eql(u8, base, ".") or
+            std.mem.eql(u8, base, "..") or
+            (importer.len >= 2 and importer[1] == ':'))
+        {
+            const absolute = try self.join(&.{ self.root, importer });
+            return std.fs.path.dirname(absolute) orelse self.root;
+        }
+        const dir = std.fs.path.dirname(importer) orelse return self.root;
+        return self.join(&.{ self.root, dir });
     }
 
     pub fn resolve(
@@ -840,11 +1222,28 @@ pub const Resolver = struct {
         spec: []const u8,
         importer: []const u8,
     ) Error!Result {
+        // The result depends on the importer only through its
+        // directory (relative requests, package scope, and the
+        // node_modules walk all start there), so the cache is
+        // keyed by directory: importers cluster in a few
+        // directories even when every file imports `react`.
+        // Failures are not cached, so diagnostics still name the
+        // exact importer (the caller formats them).
+        const importer_dir = try self.importerDir(importer);
         // Cache key covers everything that can change the result.
         var key: std.ArrayList(u8) = .empty;
+        var key_len = spec.len + 1 + importer_dir.len + 3;
+        for (options.conditions) |condition| key_len += 1 + condition.len;
+        for (options.extensions) |extension| key_len += 1 + extension.len;
+        for (options.main_fields) |field| key_len += 1 + field.len;
+        for (options.alias) |alias| {
+            key_len += 1 + alias.from.len + 1 +
+                (if (alias.to) |to| to.len else "\x00external".len);
+        }
+        try key.ensureTotalCapacity(self.alloc(), key_len);
         try key.appendSlice(self.alloc(), spec);
         try key.append(self.alloc(), 0);
-        try key.appendSlice(self.alloc(), importer);
+        try key.appendSlice(self.alloc(), importer_dir);
         for (options.conditions) |condition| {
             try key.append(self.alloc(), 0);
             try key.appendSlice(self.alloc(), condition);
@@ -867,7 +1266,7 @@ pub const Resolver = struct {
             try key.appendSlice(self.alloc(), alias.to orelse "\x00external");
         }
         if (self.result_cache.get(key.items)) |cached| return cached;
-        const result = try self.resolveUncached(options, spec, importer, 0);
+        const result = try self.resolveUncached(options, spec, importer_dir, 0);
         self.result_cache.put(key.items, result) catch {};
         return result;
     }
@@ -876,7 +1275,7 @@ pub const Resolver = struct {
         self: *Resolver,
         options: Options,
         spec: []const u8,
-        importer: []const u8,
+        importer_dir: []const u8,
         depth: usize,
     ) Error!Result {
         if (depth > 16) {
@@ -936,12 +1335,10 @@ pub const Resolver = struct {
             return self.resolveUncached(
                 options,
                 try std.fmt.allocPrint(self.alloc(), "{s}{s}", .{ rewritten, suffix }),
-                importer,
+                importer_dir,
                 depth + 1,
             );
         }
-
-        const importer_dir = try self.importerDir(importer);
 
         const absolute: []const u8 = blk: {
             if (std.mem.startsWith(u8, request, "#")) {
