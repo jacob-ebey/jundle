@@ -210,10 +210,15 @@ fn oom(err: anyerror) BuildError {
 }
 
 // Profiled wrappers around the hot yuku entry points.
-fn parseTree(source: []const u8, options: parser.Options) Allocator.Error!ast.Tree {
+fn parseTree(source: []const u8, options_in: parser.Options) Allocator.Error!ast.Tree {
     const start = profile.begin();
     defer profile.end(.parse, start);
     profile.addBytes(.parse, source.len);
+    // Comments are never emitted (codegen only prints attached
+    // comments, and nothing attaches them), so collecting them
+    // is pure allocation retained in every tree arena.
+    var options = options_in;
+    options.comments = .none;
     return parser.parse(alloc(), source, options);
 }
 
@@ -4005,9 +4010,9 @@ const Analysis = struct {
     root_scope: ScopeId,
     body: []const NodeIndex,
     /// Top-level statement -> root bindings it references (non-type).
-    stmt_refs: std.AutoHashMap(NodeIndex, []const SymbolId),
+    stmt_refs: std.AutoHashMap(NodeIndex, std.ArrayList(SymbolId)),
     /// Root binding -> declaring top-level statements.
-    binding_stmts: std.AutoHashMap(SymbolId, []const NodeIndex),
+    binding_stmts: std.AutoHashMap(SymbolId, std.ArrayList(NodeIndex)),
     /// Import binding -> index into the module's imports (pre-elimination).
     import_binding: std.AutoHashMap(SymbolId, usize),
     /// Static import ref index -> declaration statement.
@@ -4015,7 +4020,7 @@ const Analysis = struct {
     /// Declaration statement -> static import ref index.
     decl_import: std.AutoHashMap(NodeIndex, usize),
     /// Top-level statement -> dynamic import expressions it contains.
-    stmt_dynamics: std.AutoHashMap(NodeIndex, []const NodeIndex),
+    stmt_dynamics: std.AutoHashMap(NodeIndex, std.ArrayList(NodeIndex)),
     /// Dynamic import expression -> target node.
     dynamic_target: std.AutoHashMap(NodeIndex, usize),
     default_export_stmt: ?NodeIndex,
@@ -4189,25 +4194,19 @@ fn computeAnalysis(index: usize) BuildError!?*Analysis {
     }
 
     const analysis = try alloc().create(Analysis);
-    var binding_stmts = std.AutoHashMap(SymbolId, []const NodeIndex).init(alloc());
-    var bs_it = binding_stmts_lists.iterator();
-    while (bs_it.next()) |entry| try binding_stmts.put(entry.key_ptr.*, entry.value_ptr.items);
-    var stmt_refs = std.AutoHashMap(NodeIndex, []const SymbolId).init(alloc());
-    var sr_it = stmt_refs_lists.iterator();
-    while (sr_it.next()) |entry| try stmt_refs.put(entry.key_ptr.*, entry.value_ptr.items);
-    var stmt_dynamics = std.AutoHashMap(NodeIndex, []const NodeIndex).init(alloc());
-    var sd_it = stmt_dynamics_lists.iterator();
-    while (sd_it.next()) |entry| try stmt_dynamics.put(entry.key_ptr.*, entry.value_ptr.items);
+    // The list maps are retained as-is: copying them into
+    // slice-valued maps doubled the per-module hash-map
+    // buckets retained in the bump arena for no benefit.
     analysis.* = .{
         .semantic = semantic,
         .root_scope = root_scope,
         .body = body,
-        .stmt_refs = stmt_refs,
-        .binding_stmts = binding_stmts,
+        .stmt_refs = stmt_refs_lists,
+        .binding_stmts = binding_stmts_lists,
         .import_binding = import_binding,
         .import_decl = import_decl,
         .decl_import = decl_import,
-        .stmt_dynamics = stmt_dynamics,
+        .stmt_dynamics = stmt_dynamics_lists,
         .dynamic_target = dynamic_target,
         .default_export_stmt = default_export_stmt,
     };
@@ -4953,7 +4952,8 @@ fn processExport(state: *Shake, index: usize, name: []const u8) BuildError!void 
         return;
     }
     const binding = def_analysis.semantic.binding(def_analysis.root_scope, ref.local.?) orelse return;
-    if (def_analysis.binding_stmts.get(binding)) |stmts| {
+    if (def_analysis.binding_stmts.get(binding)) |stmts_list| {
+        const stmts = stmts_list.items;
         for (stmts) |stmt| try state.markStmt(def_index, stmt);
     }
     // `export default <binding>` / `export { <binding> }`: the export
@@ -5002,7 +5002,8 @@ fn processStmt(state: *Shake, index: usize, stmt: NodeIndex) BuildError!void {
     const module = modulePtr(index) orelse return;
     const analysis = (try getAnalysis(index)) orelse return;
     const tree = module.tree.?;
-    if (analysis.stmt_refs.get(stmt)) |symbols| {
+    if (analysis.stmt_refs.get(stmt)) |symbols_list| {
+        const symbols = symbols_list.items;
         for (symbols) |symbol| {
             if (analysis.import_binding.get(symbol)) |ref_index| {
                 const ref = module.imports[ref_index];
@@ -5028,12 +5029,14 @@ fn processStmt(state: *Shake, index: usize, stmt: NodeIndex) BuildError!void {
                 } else {
                     try state.markExport(ref.target, binding.imported);
                 }
-            } else if (analysis.binding_stmts.get(symbol)) |stmts| {
+            } else if (analysis.binding_stmts.get(symbol)) |stmts_list| {
+                const stmts = stmts_list.items;
                 for (stmts) |decl_stmt| try state.markStmt(index, decl_stmt);
             }
         }
     }
-    if (analysis.stmt_dynamics.get(stmt)) |dynamics| {
+    if (analysis.stmt_dynamics.get(stmt)) |dynamics_list| {
+        const dynamics = dynamics_list.items;
         for (dynamics) |dyn| {
             const target = analysis.dynamic_target.get(dyn) orelse continue;
             try state.keep_modules.put(followReference(target), {});
@@ -5336,7 +5339,7 @@ fn eliminate(state: *Shake, index: usize, deferred_imports: ?*[]const ImportRef)
     var dynamics_it = analysis.stmt_dynamics.iterator();
     while (dynamics_it.next()) |entry| {
         if (!isLiveStmt(live_stmts, entry.key_ptr.*)) continue;
-        for (entry.value_ptr.*) |dyn| {
+        for (entry.value_ptr.items) |dyn| {
             const target = analysis.dynamic_target.get(dyn) orelse continue;
             // Find the matching dynamic ref by target + specifier.
             const specifier = switch (tree.data(dyn)) {
@@ -8094,6 +8097,7 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
     // No discovery worker may outlive a build (error paths stop
     // them too); join before resetting any arena they read.
     stopDiscovery();
+    host.resetDirCache();
     bump.reset();
     last_error = "";
     diag_context = null;
@@ -8129,6 +8133,15 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
     config.threads = 0;
     defer {
         profile.record(.core_total, profile.now() - core_start);
+        const bump_stats = bump.stats();
+        profile.setBumpStats(.{
+            .requested_bytes = bump_stats.requested_bytes,
+            .alloc_calls = bump_stats.alloc_calls,
+            .reserved_bytes = bump_stats.reserved_bytes,
+            .chunks = bump_stats.chunks,
+            .bucket_bytes = bump_stats.bucket_bytes,
+            .bucket_calls = bump_stats.bucket_calls,
+        });
         profile.print(nodes.items.len, chunks.items.len, workerCount());
     }
     {

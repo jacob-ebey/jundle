@@ -132,6 +132,17 @@ export function printPhaseProfile(stderr, wallMs, medianMs) {
           : ""),
     );
   }
+  if (get("core.bump_requested_bytes") !== undefined) {
+    console.log(
+      `  bump arena: requested=${formatBytes(get("core.bump_requested_bytes"))} ` +
+        `alloc-calls=${formatCount(get("core.bump_alloc_calls"))} ` +
+        `reserved=${formatBytes(get("core.bump_reserved_bytes"))} ` +
+        `chunks=${formatCount(get("core.bump_chunks"))}` +
+        (modules > 0
+          ? ` requested/module=${formatBytes(get("core.bump_requested_bytes") / modules)}`
+          : ""),
+    );
+  }
   if (get("host.user_ms") !== undefined || get("host.system_ms") !== undefined) {
     console.log(
       `  host CPU: user=${(get("host.user_ms") ?? 0).toFixed(1)}ms ` +

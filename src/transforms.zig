@@ -577,6 +577,7 @@ const DefineVisitor = struct {
             .lang = .js,
             .source_type = .module,
             .preserve_parens = false,
+            .comments = .none,
         });
         const program = parsed.data(parsed.root).program;
         if (program.body.len == 0) return null;

@@ -99,6 +99,23 @@ pub fn enabled() bool {
     return enabled_state;
 }
 
+/// Bump-arena accounting supplied by graph.build just before
+/// printing (profile cannot import bump: bump imports profile
+/// for the enabled check).
+pub const BumpStats = struct {
+    requested_bytes: u64 = 0,
+    alloc_calls: u64 = 0,
+    reserved_bytes: u64 = 0,
+    chunks: u64 = 0,
+    bucket_bytes: [7]u64 = @splat(0),
+    bucket_calls: [7]u64 = @splat(0),
+};
+var bump_stats: BumpStats = .{};
+
+pub fn setBumpStats(stats: BumpStats) void {
+    bump_stats = stats;
+}
+
 pub fn now() i96 {
     return std.Io.Timestamp.now(
         std.Io.Threaded.global_single_threaded.io(),
@@ -182,7 +199,7 @@ fn resourceUsage() ?ResourceUsage {
 
 pub fn print(modules: usize, chunks: usize, threads: usize) void {
     if (!enabled_state) return;
-    var buffer: [8192]u8 = undefined;
+    var buffer: [16384]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
     writer.print(
         "jundle-profile core modules={d} chunks={d} threads={d} cpus={d}",
@@ -204,6 +221,20 @@ pub fn print(modules: usize, chunks: usize, threads: usize) void {
         const total = counter_totals[index].load(.monotonic);
         if (total > 0) {
             writer.print(" {s}_count={d}", .{ name, total }) catch return;
+        }
+    }
+    if (bump_stats.alloc_calls > 0) {
+        writer.print(
+            " bump_requested_bytes={d} bump_alloc_calls={d} bump_reserved_bytes={d} bump_chunks={d}",
+            .{
+                bump_stats.requested_bytes,
+                bump_stats.alloc_calls,
+                bump_stats.reserved_bytes,
+                bump_stats.chunks,
+            },
+        ) catch return;
+        for (bump_stats.bucket_bytes, bump_stats.bucket_calls, 0..) |bytes, calls, i| {
+            writer.print(" bump_bucket{d}_bytes={d} bump_bucket{d}_calls={d}", .{ i, bytes, i, calls }) catch return;
         }
     }
     if (resourceUsage()) |usage| {

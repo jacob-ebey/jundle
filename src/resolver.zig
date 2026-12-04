@@ -686,8 +686,24 @@ pub const Resolver = struct {
     /// different case), so it falls back to stat, as do symlink
     /// and unknown-kind entries.
     fn statKind(self: *Resolver, path: []const u8) Error!StatKind {
+        return self.statKindMode(path, false);
+    }
+
+    /// `statKind` for a file-shaped candidate (loadAsFileOrDir
+    /// exact/extension/index probes): building the parent
+    /// listing here is not extra work when the file exists,
+    /// because `canonical` builds that same listing right
+    /// after the stat -- building it first proves the kind
+    /// and the canonical path together and skips the stat.
+    /// A listing miss still falls back to stat (the name may
+    /// exist under different case/normalization).
+    fn statKindFile(self: *Resolver, path: []const u8) Error!StatKind {
+        return self.statKindMode(path, true);
+    }
+
+    fn statKindMode(self: *Resolver, path: []const u8, build_listing: bool) Error!StatKind {
         if (cacheGet(&self.stat_mutex, &self.stat_cache, path)) |cached| return cached;
-        if (try self.listingKind(path)) |proven| {
+        if (try self.listingKind(path, build_listing)) |proven| {
             return cachePutFirst(&self.stat_mutex, &self.stat_cache, path, proven);
         }
         // A path under a proven non-directory is missing
@@ -716,7 +732,7 @@ pub const Resolver = struct {
     /// when the listing cannot prove it. A proven file also
     /// records its canonical path, so `canonical` is then a
     /// single cache hit.
-    fn listingKind(self: *Resolver, path: []const u8) Error!?StatKind {
+    fn listingKind(self: *Resolver, path: []const u8, build_listing: bool) Error!?StatKind {
         const dir = std.fs.path.dirname(path) orelse return null;
         const base = std.fs.path.basename(path);
         if (base.len == 0 or std.mem.eql(u8, base, ".") or
@@ -724,18 +740,39 @@ pub const Resolver = struct {
         {
             return null;
         }
-        const real_dir = (try self.canonicalDirFast(dir, false)) orelse return null;
-        // Cached listings only: building a listing to probe a
-        // possibly-missing candidate costs more than the stat
-        // it would save when the directory is not otherwise
-        // listed (bare-specifier-only importers). Confirmed
-        // files build the listing in `canonicalViaDir`.
-        const cached_listing = cacheGet(&self.listing_mutex, &self.listing_cache, real_dir) orelse return null;
-        const listing = cached_listing orelse return null;
-        const kind = listing.entries.get(base) orelse return null;
-        switch (kind) {
+        const real_dir = (try self.canonicalDirFast(dir, build_listing)) orelse return null;
+        // Cached listings only unless the caller knows the
+        // listing is needed anyway (statKindFile): building a
+        // listing to probe a possibly-missing candidate costs
+        // more than the stat it would save when the directory
+        // is not otherwise listed (bare-specifier-only
+        // importers).
+        const listing = if (build_listing)
+            self.dirListing(real_dir) orelse return null
+        else blk: {
+            const cached_listing = cacheGet(&self.listing_mutex, &self.listing_cache, real_dir) orelse return null;
+            break :blk cached_listing orelse return null;
+        };
+        var actual = base;
+        var kind = listing.entries.get(base);
+        if (kind == null and build_listing and listing.entries.count() <= 1024) {
+            // On-disk case may differ (case-insensitive
+            // filesystems); canonicalViaDir does the same
+            // scan. Bounded: a miss in a huge directory
+            // (icon packages) must not scan every entry --
+            // it falls back to stat instead.
+            var it = listing.entries.iterator();
+            while (it.next()) |entry| {
+                if (std.ascii.eqlIgnoreCase(entry.key_ptr.*, base)) {
+                    actual = entry.key_ptr.*;
+                    kind = entry.value_ptr.*;
+                    break;
+                }
+            }
+        }
+        switch (kind orelse return null) {
             .file => {
-                const composed = try self.joinDirBase(real_dir, base);
+                const composed = try self.joinDirBase(real_dir, actual);
                 _ = cachePutFirst(&self.realpath_mutex, &self.realpath_cache, path, composed);
                 return .file;
             },
@@ -951,6 +988,30 @@ pub const Resolver = struct {
     // package.json
     // -----------------------------------------------------------------
 
+    /// True only when a cached listing of `dir` proves there
+    /// is no package.json (exact or ASCII-case variant). Any
+    /// doubt -- no cached listing, huge listing, symlink --
+    /// returns false and the caller probes by opening.
+    fn listingProvesNoPackageJson(self: *Resolver, dir: []const u8) Error!bool {
+        const real_dir = (try self.canonicalDirFast(dir, false)) orelse return false;
+        const cached = cacheGet(&self.listing_mutex, &self.listing_cache, real_dir) orelse
+            return false;
+        const listing = cached orelse return false;
+        if (listing.entries.get("package.json")) |kind| {
+            return kind != .file and kind != .sym_link and kind != .unknown;
+        }
+        if (listing.entries.count() > 1024) return false;
+        var it = listing.entries.iterator();
+        while (it.next()) |entry| {
+            if (std.ascii.eqlIgnoreCase(entry.key_ptr.*, "package.json")) {
+                return entry.value_ptr.* != .file and
+                    entry.value_ptr.* != .sym_link and
+                    entry.value_ptr.* != .unknown;
+            }
+        }
+        return true;
+    }
+
     /// Parsed package.json for `dir`, null when absent. Invalid JSON
     /// is a detailed ResolveFailed (matching oxc-resolver).
     fn packageJson(self: *Resolver, dir: []const u8) Error!?*PackageJson {
@@ -962,6 +1023,13 @@ pub const Resolver = struct {
                 setDiagnostic(message);
                 return error.ResolveFailed;
             }
+        }
+        // A cached listing of this directory (built to
+        // canonicalize a module file in it) proves package.json
+        // absent without an open probe: at 19k modules the
+        // scope/type walk probed ~1k absent package.json files.
+        if (try self.listingProvesNoPackageJson(dir)) {
+            return cachePutFirst(&self.pkg_mutex, &self.pkg_cache, dir, @as(?*PackageJson, null));
         }
         const path = try self.join(&.{ dir, "package.json" });
         const text = host_mod.readFileAlloc(
@@ -1401,12 +1469,12 @@ pub const Resolver = struct {
         depth: usize,
     ) Error!?[]const u8 {
         if (depth > 16) return null;
-        const kind = try self.statKind(path);
+        const kind = try self.statKindFile(path);
         if (kind == .file) return try self.canonical(path);
         for (options.extensions) |extension| {
             if (extension.len == 0) continue;
             const candidate = try self.appendSuffix(path, extension);
-            if (try self.statKind(candidate) == .file) return try self.canonical(candidate);
+            if (try self.statKindFile(candidate) == .file) return try self.canonical(candidate);
         }
         if (kind == .directory) {
             return self.loadAsDir(options, path, depth + 1);
@@ -1431,11 +1499,11 @@ pub const Resolver = struct {
             }
         }
         const index = try self.join(&.{ dir, "index" });
-        if (try self.statKind(index) == .file) return try self.canonical(index);
+        if (try self.statKindFile(index) == .file) return try self.canonical(index);
         for (options.extensions) |extension| {
             if (extension.len == 0) continue;
             const candidate = try self.appendSuffix(index, extension);
-            if (try self.statKind(candidate) == .file) return try self.canonical(candidate);
+            if (try self.statKindFile(candidate) == .file) return try self.canonical(candidate);
         }
         return null;
     }

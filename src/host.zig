@@ -22,7 +22,9 @@
 //! Core -> host final: 'M' [manifestJson] or 'E' [errorMessage].
 
 const std = @import("std");
+const bump = @import("bump.zig");
 const profile = @import("profile.zig");
+const spin = @import("spin.zig");
 
 fn io() std.Io {
     return std.Io.Threaded.global_single_threaded.io();
@@ -458,24 +460,142 @@ fn writeOnce(abs: []const u8, contents: []const u8, op: *[]const u8) !void {
     try file.writeStreamingAll(io(), contents);
 }
 
-// Per-directory handles, thread-local and allocation-free.
-// The previous 8-entry round-robin cache thrashed whenever
-// modules spanned more than 8 directories (the common case):
-// every load missed, paid an openDir, and duped root+dir_path
-// through page_allocator -- two mmap + two munmap syscalls
-// per file, on top of open/read/close. That was most of
-// file_load. Now: 128 hash-indexed entries with inline path
-// buffers, so a hit is one hash + one compare and a miss is
-// one openDir with no allocation. Paths too long for the
-// inline buffer fall back to the root-relative read.
+// Per-directory handles: a thread-local cache in front of a
+// shared global cache. The TLS cache alone (128 hash-indexed
+// entries per thread) still thrashed at 19k modules: 8
+// workers each re-opened the same ~1k directories, and
+// collisions evicted handles that were about to be reused --
+// ~8k dir opens for ~1k directories, most of the system CPU
+// on macOS. Now a TLS miss consults the shared cache first
+// (one read-locked hash lookup, no syscall on a hit) and
+// only a shared miss opens the directory, once per build.
+// Shared handles are never evicted or closed during a build
+// (another thread may be openat-ing through one), so the
+// cache is capped; past the cap, loads fall back to the
+// TLS-owned handle behavior. `resetDirCache` closes shared
+// handles between builds and bumps the generation so stale
+// TLS entries (pointing at closed fds) never hit.
 const DirCacheEntry = struct {
     handle: ?std.Io.Dir = null,
+    shared: bool = false,
+    generation: u64 = 0,
     root_len: usize = 0,
     dir_len: usize = 0,
     root_buf: [512]u8 = undefined,
     dir_buf: [1024]u8 = undefined,
 };
 threadlocal var dir_cache: [128]DirCacheEntry = @splat(.{});
+
+const shared_dir_cap = 2048;
+var shared_dir_generation: std.atomic.Value(u64) = .init(1);
+var shared_dir_mutex: spin.RwMutex = .init;
+var shared_dir_map: ?std.HashMap(
+    []const u8,
+    std.Io.Dir,
+    SharedDirContext,
+    std.hash_map.default_max_load_percentage,
+) = null;
+
+const SharedDirKey = struct {
+    root: []const u8,
+    dir: []const u8,
+};
+
+const SharedDirContext = struct {
+    pub fn hash(_: SharedDirContext, key: []const u8) u64 {
+        return std.hash.Wyhash.hash(0, key);
+    }
+    pub fn eql(_: SharedDirContext, a: []const u8, b: []const u8) bool {
+        return std.mem.eql(u8, a, b);
+    }
+};
+
+const SharedDirAdaptedContext = struct {
+    pub fn hash(_: SharedDirAdaptedContext, key: SharedDirKey) u64 {
+        var hasher = std.hash.Wyhash.init(0);
+        hasher.update(key.root);
+        hasher.update(&.{0});
+        hasher.update(key.dir);
+        return hasher.final();
+    }
+    pub fn eql(_: SharedDirAdaptedContext, key: SharedDirKey, stored: []const u8) bool {
+        return stored.len == key.root.len + 1 + key.dir.len and
+            std.mem.startsWith(u8, stored, key.root) and
+            stored[key.root.len] == 0 and
+            std.mem.eql(u8, stored[key.root.len + 1 ..], key.dir);
+    }
+};
+
+fn sharedDirGet(root: []const u8, dir_path: []const u8) ?std.Io.Dir {
+    shared_dir_mutex.lockRead();
+    defer shared_dir_mutex.unlockRead();
+    const map = &(shared_dir_map orelse return null);
+    return map.getAdapted(
+        SharedDirKey{ .root = root, .dir = dir_path },
+        SharedDirAdaptedContext{},
+    );
+}
+
+/// Insert `handle` if absent and under the cap. Returns the
+/// handle to use and whether the shared cache owns it; on a
+/// race the existing handle wins and the caller closes its
+/// duplicate. Past the cap the caller owns the handle.
+const DirHandle = struct { handle: std.Io.Dir, shared: bool };
+
+fn sharedDirPut(
+    allocator: std.mem.Allocator,
+    root: []const u8,
+    dir_path: []const u8,
+    handle: std.Io.Dir,
+) DirHandle {
+    shared_dir_mutex.lock();
+    defer shared_dir_mutex.unlock();
+    if (shared_dir_map == null) {
+        shared_dir_map = std.HashMap(
+            []const u8,
+            std.Io.Dir,
+            SharedDirContext,
+            std.hash_map.default_max_load_percentage,
+        ).init(bump.allocator());
+    }
+    const map = &shared_dir_map.?;
+    if (map.getAdapted(
+        SharedDirKey{ .root = root, .dir = dir_path },
+        SharedDirAdaptedContext{},
+    )) |existing| {
+        profile.count(.dir_close);
+        handle.close(io());
+        return .{ .handle = existing, .shared = true };
+    }
+    if (map.count() >= shared_dir_cap) {
+        return .{ .handle = handle, .shared = false };
+    }
+    const key = allocator.alloc(u8, root.len + 1 + dir_path.len) catch
+        return .{ .handle = handle, .shared = false };
+    @memcpy(key[0..root.len], root);
+    key[root.len] = 0;
+    @memcpy(key[root.len + 1 ..], dir_path);
+    map.put(key, handle) catch
+        return .{ .handle = handle, .shared = false };
+    return .{ .handle = handle, .shared = true };
+}
+
+/// Close shared directory handles between builds. Call only
+/// when no worker is loading (graph.build, after discovery
+/// joins, before bump.reset unmaps the map buckets/keys).
+pub fn resetDirCache() void {
+    _ = shared_dir_generation.fetchAdd(1, .release);
+    shared_dir_mutex.lock();
+    defer shared_dir_mutex.unlock();
+    if (shared_dir_map) |*map| {
+        var it = map.valueIterator();
+        while (it.next()) |handle| {
+            profile.count(.dir_close);
+            handle.close(io());
+        }
+        shared_dir_map = null;
+    }
+}
 
 fn readViaDirCache(
     allocator: std.mem.Allocator,
@@ -498,39 +618,53 @@ fn readViaDirCache(
     hasher.update(&.{0});
     hasher.update(dir_path);
     const home = @as(usize, @intCast(hasher.final() & (dir_cache.len - 1)));
+    const generation = shared_dir_generation.load(.acquire);
     var probe: usize = 0;
     while (probe < 8) : (probe += 1) {
         const entry = &dir_cache[(home + probe) & (dir_cache.len - 1)];
-        if (entry.handle == null) break;
+        if (entry.handle == null or entry.generation != generation) break;
         if (std.mem.eql(u8, entry.root_buf[0..entry.root_len], root) and
             std.mem.eql(u8, entry.dir_buf[0..entry.dir_len], dir_path))
         {
             return readFileAlloc(allocator, entry.handle.?, base, null);
         }
     }
-    // Open the directory relative to the root handle when the
-    // fallback is that handle (sub_path == path then).
-    profile.count(.dir_open);
-    const handle = fallback_dir.openDir(io(), dir_path, .{}) catch
-        return readFileAlloc(allocator, fallback_dir, sub_path, null);
-    // Insert at the first empty probe slot, else evict home.
+    // TLS miss: the shared cache usually has it (another
+    // worker opened this directory); only a shared miss pays
+    // the openDir syscall, once per directory per build.
+    const resolved: DirHandle =
+        if (sharedDirGet(root, dir_path)) |shared|
+            .{ .handle = shared, .shared = true }
+        else blk: {
+            profile.count(.dir_open);
+            const opened = fallback_dir.openDir(io(), dir_path, .{}) catch
+                return readFileAlloc(allocator, fallback_dir, sub_path, null);
+            break :blk sharedDirPut(allocator, root, dir_path, opened);
+        };
+    // Insert at the first empty/stale probe slot, else evict
+    // home. Shared handles are not closed on eviction; the
+    // shared cache owns them until resetDirCache.
     var slot = &dir_cache[home];
     probe = 0;
     while (probe < 8) : (probe += 1) {
         const entry = &dir_cache[(home + probe) & (dir_cache.len - 1)];
-        if (entry.handle == null) {
+        if (entry.handle == null or entry.generation != generation) {
             slot = entry;
             break;
         }
     }
     if (slot.handle) |old| {
-        profile.count(.dir_close);
-        old.close(io());
+        if (!slot.shared and slot.generation == generation) {
+            profile.count(.dir_close);
+            old.close(io());
+        }
     }
     @memcpy(slot.root_buf[0..root.len], root);
     @memcpy(slot.dir_buf[0..dir_path.len], dir_path);
     slot.root_len = root.len;
     slot.dir_len = dir_path.len;
-    slot.handle = handle;
-    return readFileAlloc(allocator, handle, base, null);
+    slot.handle = resolved.handle;
+    slot.shared = resolved.shared;
+    slot.generation = generation;
+    return readFileAlloc(allocator, resolved.handle, base, null);
 }

@@ -10,7 +10,7 @@
 //! and system time dominated the build (2.5s system vs 1.25s
 //! user on an M1). Here threads carve thread-local blocks
 //! (256KB) out of large mmap chunks (16MB doubling to
-//! 256MB) with one atomic fetchAdd per block, then bump
+//! 64MB) with one atomic fetchAdd per block, then bump
 //! locally with no atomics at all: a fetchAdd per allocation
 //! put every worker on one cache line and resolve time
 //! tripled on an M1. Free is a no-op and the whole arena
@@ -26,6 +26,7 @@
 //! wholesale freeing.
 
 const std = @import("std");
+const profile = @import("profile.zig");
 const spin = @import("spin.zig");
 
 const Allocator = std.mem.Allocator;
@@ -39,7 +40,11 @@ const Chunk = struct {
 };
 
 const first_chunk_len = 16 * 1024 * 1024;
-const max_chunk_len = 256 * 1024 * 1024;
+// Capped well below the old 256MB: reserved-but-untouched
+// chunk tails (and race-loser chunks from installChunk)
+// showed up as >1.5GB reserved for a 6k-module synthetic
+// build. 64MB chunks still amortize mmap to noise.
+const max_chunk_len = 64 * 1024 * 1024;
 /// Thread-local block carved from the global chunk per refill.
 const local_block_len = 256 * 1024;
 /// Allocations larger than this bypass the local block (they
@@ -58,6 +63,49 @@ threadlocal var local_cursor: usize = 0;
 threadlocal var local_end: usize = 0;
 threadlocal var local_generation: u64 = 0;
 
+/// Profile-only allocation accounting: bytes/calls requested
+/// through the allocator interface (tree-arena chunk requests
+/// included, so this is capacity asked for, not live data),
+/// and bytes reserved from the OS in chunks. The gap between
+/// requested and peak RSS is untouched chunk tails; the gap
+/// between requested and live data is arena/hash-map growth
+/// waste retained until reset.
+var stat_requested_bytes: std.atomic.Value(u64) = .init(0);
+var stat_alloc_calls: std.atomic.Value(u64) = .init(0);
+var stat_reserved_bytes: std.atomic.Value(u64) = .init(0);
+var stat_chunks: std.atomic.Value(u64) = .init(0);
+/// Requested bytes/calls by size bucket (<=64, <=256, <=1K,
+/// <=4K, <=16K, <=64K, >64K): tells arena-chunk capacity
+/// (large buckets) from hash-map/list growth (small).
+var stat_bucket_bytes: [7]std.atomic.Value(u64) = @splat(.init(0));
+var stat_bucket_calls: [7]std.atomic.Value(u64) = @splat(.init(0));
+
+pub const Stats = struct {
+    requested_bytes: u64,
+    alloc_calls: u64,
+    reserved_bytes: u64,
+    chunks: u64,
+    bucket_bytes: [7]u64,
+    bucket_calls: [7]u64,
+};
+
+pub fn stats() Stats {
+    var bucket_bytes: [7]u64 = undefined;
+    var bucket_calls: [7]u64 = undefined;
+    for (0..7) |i| {
+        bucket_bytes[i] = stat_bucket_bytes[i].load(.monotonic);
+        bucket_calls[i] = stat_bucket_calls[i].load(.monotonic);
+    }
+    return .{
+        .requested_bytes = stat_requested_bytes.load(.monotonic),
+        .alloc_calls = stat_alloc_calls.load(.monotonic),
+        .reserved_bytes = stat_reserved_bytes.load(.monotonic),
+        .chunks = stat_chunks.load(.monotonic),
+        .bucket_bytes = bucket_bytes,
+        .bucket_calls = bucket_calls,
+    };
+}
+
 /// Unmap every chunk. Call only when no thread is allocating
 /// (build start, after discovery/parallel workers joined).
 pub fn reset() void {
@@ -74,6 +122,12 @@ pub fn reset() void {
     chunks = null;
     current.store(null, .release);
     next_chunk_len = first_chunk_len;
+    stat_requested_bytes.store(0, .monotonic);
+    stat_alloc_calls.store(0, .monotonic);
+    stat_reserved_bytes.store(0, .monotonic);
+    stat_chunks.store(0, .monotonic);
+    for (&stat_bucket_bytes) |*value| value.store(0, .monotonic);
+    for (&stat_bucket_calls) |*value| value.store(0, .monotonic);
 }
 
 pub fn allocator() Allocator {
@@ -94,6 +148,10 @@ fn newChunk(len: usize) ?*Chunk {
         return null;
     };
     chunk.* = .{ .base = base.ptr, .len = len };
+    if (profile.enabled()) {
+        _ = stat_reserved_bytes.fetchAdd(len, .monotonic);
+        _ = stat_chunks.fetchAdd(1, .monotonic);
+    }
     chunks_mutex.lock();
     defer chunks_mutex.unlock();
     chunk.next = chunks;
@@ -120,6 +178,26 @@ fn installChunk(stale: ?*Chunk) ?*Chunk {
 }
 
 fn alloc(_: *anyopaque, len: usize, alignment: Alignment, _: usize) ?[*]u8 {
+    if (profile.enabled()) {
+        _ = stat_requested_bytes.fetchAdd(len, .monotonic);
+        _ = stat_alloc_calls.fetchAdd(1, .monotonic);
+        const bucket: usize = if (len <= 64)
+            0
+        else if (len <= 256)
+            1
+        else if (len <= 1024)
+            2
+        else if (len <= 4096)
+            3
+        else if (len <= 16384)
+            4
+        else if (len <= 65536)
+            5
+        else
+            6;
+        _ = stat_bucket_bytes[bucket].fetchAdd(len, .monotonic);
+        _ = stat_bucket_calls[bucket].fetchAdd(1, .monotonic);
+    }
     const align_bytes = alignment.toByteUnits();
     if (len <= local_max_len) {
         const gen = generation.load(.acquire);
@@ -171,15 +249,35 @@ fn allocGlobal(len: usize, align_bytes: usize) ?[*]u8 {
 }
 
 fn resize(_: *anyopaque, memory: []u8, _: Alignment, new_len: usize, _: usize) bool {
-    // Shrinking in place is free; growing would need the
-    // bytes after this allocation, which may be another
-    // thread's. Callers fall back to alloc+copy.
-    return new_len <= memory.len;
+    if (new_len <= memory.len) return true;
+    // Grow in place when this allocation is the most recent
+    // bump on this thread: the bytes after it are the unused
+    // tail of the thread-local block. This is the tree-arena
+    // case -- yuku's ArenaAllocator asks its child (this
+    // allocator) to resize its chunk before allocating a new
+    // 1.5x chunk, and a module is prepared on one thread, so
+    // the chunk is normally the last bump. Without this,
+    // every tree paid a chain of ever-larger arena chunks
+    // (requested bytes ~100KB for a 500-byte module), all
+    // retained until reset. Shrinking does not rewind the
+    // cursor: the freed tail may already have been handed
+    // out as part of a later allocation's alignment slack,
+    // and callers that shrink then grow again (ArrayList)
+    // still see their full original slice.
+    const gen = generation.load(.acquire);
+    if (local_generation != gen) return false;
+    const start = @intFromPtr(memory.ptr);
+    if (start + memory.len != local_cursor) return false;
+    if (start + new_len > local_end) return false;
+    local_cursor = start + new_len;
+    return true;
 }
 
-fn remap(_: *anyopaque, memory: []u8, _: Alignment, new_len: usize, _: usize) ?[*]u8 {
-    if (new_len <= memory.len) return memory.ptr;
-    return null;
+fn remap(_: *anyopaque, memory: []u8, alignment: Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+    return if (resize(undefined, memory, alignment, new_len, ret_addr))
+        memory.ptr
+    else
+        null;
 }
 
 fn free(_: *anyopaque, _: []u8, _: Alignment, _: usize) void {}
