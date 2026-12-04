@@ -2,13 +2,13 @@ import "server-only";
 
 import "./browser.tsx";
 // @ts-ignore - no types
-import { test } from "./commonjs.cjs";
+import commonjs from "./commonjs.cjs";
 import { Page } from "./page.tsx";
 import { callAction, renderLocation } from "./rsc.tsx";
 
 export default {
   async fetch(request: Request) {
-    test();
+    commonjs.test();
 
     const actionResult = await callAction(request);
 
