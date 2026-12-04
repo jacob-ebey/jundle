@@ -8,9 +8,13 @@
 //! so tree chunk allocations and yuku scratch alloc/free pairs
 //! (semantic, traverser) churned smp slabs back to the OS,
 //! and system time dominated the build (2.5s system vs 1.25s
-//! user on an M1). Here allocation is an atomic fetchAdd into
-//! large mmap chunks (16MB doubling to 256MB); free is a
-//! no-op and the whole arena is unmapped wholesale by
+//! user on an M1). Here threads carve thread-local blocks
+//! (256KB) out of large mmap chunks (16MB doubling to
+//! 256MB) with one atomic fetchAdd per block, then bump
+//! locally with no atomics at all: a fetchAdd per allocation
+//! put every worker on one cache line and resolve time
+//! tripled on an M1. Free is a no-op and the whole arena
+//! is unmapped wholesale by
 //! `reset()` at the start of the next build, after all worker
 //! threads have joined. Nothing allocated here may outlive a
 //! build: the manifest/error slices returned by graph.build
@@ -36,15 +40,28 @@ const Chunk = struct {
 
 const first_chunk_len = 16 * 1024 * 1024;
 const max_chunk_len = 256 * 1024 * 1024;
+/// Thread-local block carved from the global chunk per refill.
+const local_block_len = 256 * 1024;
+/// Allocations larger than this bypass the local block (they
+/// would waste most of it) and reserve globally.
+const local_max_len = 64 * 1024;
 
 var current: std.atomic.Value(?*Chunk) = std.atomic.Value(?*Chunk).init(null);
 var chunks: ?*Chunk = null;
 var chunks_mutex: spin.Mutex = .init;
 var next_chunk_len: usize = first_chunk_len;
+/// Bumped by reset(); thread-local blocks from an older
+/// generation point into unmapped chunks and are discarded.
+var generation: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
+
+threadlocal var local_cursor: usize = 0;
+threadlocal var local_end: usize = 0;
+threadlocal var local_generation: u64 = 0;
 
 /// Unmap every chunk. Call only when no thread is allocating
 /// (build start, after discovery/parallel workers joined).
 pub fn reset() void {
+    _ = generation.fetchAdd(1, .release);
     chunks_mutex.lock();
     defer chunks_mutex.unlock();
     var chunk = chunks;
@@ -104,6 +121,33 @@ fn installChunk(stale: ?*Chunk) ?*Chunk {
 
 fn alloc(_: *anyopaque, len: usize, alignment: Alignment, _: usize) ?[*]u8 {
     const align_bytes = alignment.toByteUnits();
+    if (len <= local_max_len) {
+        const gen = generation.load(.acquire);
+        if (local_generation != gen) {
+            local_generation = gen;
+            local_cursor = 0;
+            local_end = 0;
+        }
+        const addr = std.mem.alignForward(usize, local_cursor, align_bytes);
+        if (addr + len <= local_end) {
+            local_cursor = addr + len;
+            return @ptrFromInt(addr);
+        }
+        // Refill: one global reservation serves thousands of
+        // local bumps. The old block's tail is wasted (at
+        // most one block per thread per build phase).
+        const block = allocGlobal(local_block_len, 64) orelse
+            return allocGlobal(len, align_bytes);
+        local_cursor = @intFromPtr(block);
+        local_end = local_cursor + local_block_len;
+        const aligned = std.mem.alignForward(usize, local_cursor, align_bytes);
+        local_cursor = aligned + len;
+        return @ptrFromInt(aligned);
+    }
+    return allocGlobal(len, align_bytes);
+}
+
+fn allocGlobal(len: usize, align_bytes: usize) ?[*]u8 {
     // Oversized allocations get a dedicated chunk so they do
     // not evict the current chunk's remaining space.
     if (len + align_bytes > max_chunk_len / 2) {
