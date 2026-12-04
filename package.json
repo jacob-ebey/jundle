@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "zig build -Doptimize=ReleaseFast",
+    "build": "zig build -Doptimize=ReleaseFast -p packages/jundle/zig-out",
     "fixture": "node fixture/build.js"
   }
 }

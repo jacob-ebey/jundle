@@ -6,7 +6,8 @@
     ".": "./src/index.js",
     "./plugins/cjs-to-esm": "./plugins/cjs-to-esm.js",
     "./plugins/react": "./plugins/react.js",
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./jundle.wasm": "./zig-out/bin/jundle.wasm"
   },
   "dependencies": {
     "oxc-resolver": "catalog:"

@@ -5,7 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { ResolverFactory } from "oxc-resolver";
 
-const wasmPath = new URL("../../../zig-out/bin/jundle.wasm", import.meta.url);
+const wasmPath = new URL("../zig-out/bin/jundle.wasm", import.meta.url);
 
 export async function build(config) {
   const root = config.root ?? process.cwd();

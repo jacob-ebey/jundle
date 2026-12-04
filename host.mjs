@@ -3,7 +3,7 @@ import path from "node:path";
 import { ResolverFactory } from "oxc-resolver";
 
 const root = new URL("./fixture/", import.meta.url).pathname;
-const bytes = fs.readFileSync(new URL("./zig-out/bin/jundle.wasm", import.meta.url));
+const bytes = fs.readFileSync(new URL("./packages/jundle/zig-out/bin/jundle.wasm", import.meta.url));
 
 let memory;
 const encoder = new TextEncoder();
