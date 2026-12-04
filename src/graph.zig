@@ -22,6 +22,7 @@ const parser = @import("parser");
 const ast = parser.ast;
 const transforms = @import("transforms.zig");
 const cjs = @import("cjs.zig");
+const regex = @import("regex.zig");
 
 const Allocator = std.mem.Allocator;
 const NodeIndex = ast.NodeIndex;
@@ -132,7 +133,7 @@ const Platform = enum { browser, cloudflare, neutral, node };
 
 const External = union(enum) {
     package: []const u8,
-    regex: []const u8,
+    regex: regex.Compiled,
 };
 
 const Resolution = struct {
@@ -308,7 +309,16 @@ fn parseResolution(value: ?Json, platform: Platform) BuildError!Resolution {
                     try externals.append(alloc(), .{ .package = name });
                 }
             } else if (jsonString(jsonGet(item, "regex"))) |pattern| {
-                try externals.append(alloc(), .{ .regex = pattern });
+                const flags = jsonString(jsonGet(item, "flags")) orelse "";
+                var diag: regex.Diagnostic = .{ .message = "", .offset = 0 };
+                const compiled = regex.compile(alloc(), pattern, flags, &diag) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return fail(
+                        "invalid RegExp external /{s}/{s}: {s} (at pattern offset {d})",
+                        .{ pattern, flags, diag.message, diag.offset },
+                    ),
+                };
+                try externals.append(alloc(), .{ .regex = compiled });
             }
         }
     } else {
@@ -807,10 +817,9 @@ fn isExternal(resolution: Resolution, spec: []const u8) BuildError!bool {
                 if (spec.len > name.len and std.mem.startsWith(u8, spec, name) and
                     spec[name.len] == '/') return true;
             },
-            .regex => |pattern| return fail(
-                "RegExp externals are not supported by the Zig core yet: /{s}/",
-                .{pattern},
-            ),
+            .regex => |*compiled| {
+                if (compiled.matches(spec)) return true;
+            },
         }
     }
     return false;
