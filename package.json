@@ -4,6 +4,6 @@
   "type": "module",
   "scripts": {
     "build": "zig build -Doptimize=ReleaseFast -p packages/jundle/zig-out && pnpm run -r build",
-    "fixture": "node fixture/build.js"
+    "fixture": "pnpm run --filter fixture bundle"
   }
 }
