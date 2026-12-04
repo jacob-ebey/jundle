@@ -71,15 +71,28 @@ function serializeResolution(
  * (chunkFileNames, moduleSideEffects) cannot cross and are
  * rejected loudly rather than silently dropped.
  */
-async function serializeConfig(config: JundleConfig): Promise<string> {
+async function serializeConfig(config: JundleConfig): Promise<{
+  json: string;
+  plugins: JundlePlugin[];
+  root: string;
+}> {
   let resolved = config;
-  const plugins = (resolved.plugins ?? []).filter(
-    (plugin): plugin is JundlePlugin =>
-      typeof plugin === "object" && plugin !== null,
-  );
-  for (const plugin of plugins) {
-    resolved = (await plugin.config?.(resolved)) || resolved;
+  const pluginsOf = (cfg: JundleConfig) =>
+    (cfg.plugins ?? []).filter(
+      (plugin): plugin is JundlePlugin =>
+        typeof plugin === "object" && plugin !== null,
+    );
+  // Config hooks may be async and may replace the config (including
+  // the plugin list); re-read the list after each hook so plugins
+  // added by an earlier hook still get their config hook run.
+  const seen = new Set<JundlePlugin>();
+  for (;;) {
+    const next = pluginsOf(resolved).find((plugin) => !seen.has(plugin));
+    if (!next) break;
+    seen.add(next);
+    resolved = (await next.config?.(resolved)) || resolved;
   }
+  const plugins = pluginsOf(resolved);
   if (resolved.output?.chunkFileNames) {
     throw new Error(
       "output.chunkFileNames is not supported by the Zig core yet.",
@@ -93,7 +106,7 @@ async function serializeConfig(config: JundleConfig): Promise<string> {
       "treeshake.moduleSideEffects function is not supported by the Zig core yet.",
     );
   }
-  return JSON.stringify({
+  const json = JSON.stringify({
     clientBundle: resolved.clientBundle,
     serverBundle: resolved.serverBundle,
     treeshake: resolved.treeshake !== false,
@@ -130,6 +143,7 @@ async function serializeConfig(config: JundleConfig): Promise<string> {
       options: (plugin as { options?: unknown }).options ?? {},
     })),
   });
+  return { json, plugins, root: resolved.root ?? process.cwd() };
 }
 
 function detectModuleType(file: string): string {
@@ -178,17 +192,12 @@ function encodeFrame(tag: string, fields: (string | Buffer)[]): Buffer {
 export async function build(
   config: JundleConfig,
 ): Promise<{ manifest: BuildManifest }> {
-  const root = config.root ?? process.cwd();
-  const plugins = (config.plugins ?? []).filter(
-    (plugin): plugin is JundlePlugin =>
-      typeof plugin === "object" && plugin !== null,
-  );
   const builtinNames = new Set(["jundle:cjs-to-esm", "jundle:react"]);
   const resolvers = new Map<string, { id: number; factory: ResolverFactory }>();
   const resolversById = new Map<number, ResolverFactory>();
   let nextResolverId = 1;
 
-  const configJson = await serializeConfig(config);
+  const { json: configJson, plugins, root } = await serializeConfig(config);
   const child = spawn(binaryPath(), [], { stdio: ["pipe", "pipe", "inherit"] });
 
   const result = await new Promise<BuildManifest>((resolvePromise, reject) => {
@@ -211,17 +220,35 @@ export async function build(
         value === null ? encodeFrame("n", []) : encodeFrame("r", [value]),
       );
     };
+    const respondError = (error: unknown) => {
+      const message =
+        error instanceof Error ? error.message : String(error);
+      child.stdin.write(encodeFrame("e", [message]));
+    };
 
-    const handle = (frame: Frame) => {
+    // Plugin hooks may be async: handle() awaits them while the
+    // core blocks on the response frame. Frames are processed in
+    // order through a promise chain so a slow hook cannot let a
+    // later frame (e.g. writeFile) overtake its response.
+    const handle = async (frame: Frame): Promise<void> => {
       const field = (i: number) => frame.fields[i]?.toString() ?? "";
       switch (frame.tag) {
         case "L": {
           try {
             respond(fs.readFileSync(path.resolve(root, field(0)), "utf8"));
-          } catch {
-            if (process.env.JUNDLE_DEBUG)
-              console.error("loadFile miss:", field(0));
-            respond(null);
+          } catch (error) {
+            const code = (error as NodeJS.ErrnoException).code;
+            if (code === "ENOENT" || code === "ENOTDIR" || code === "EISDIR") {
+              if (process.env.JUNDLE_DEBUG)
+                console.error("loadFile miss:", field(0));
+              respond(null);
+            } else {
+              respondError(
+                new Error(
+                  `failed to load "${field(0)}": ${(error as Error).message}`,
+                ),
+              );
+            }
           }
           break;
         }
@@ -232,54 +259,66 @@ export async function build(
           break;
         }
         case "P": {
-          respond(runPluginHooks(field(0), field(1)));
+          try {
+            respond(await runPluginHooks(field(0), field(1)));
+          } catch (error) {
+            respondError(error);
+          }
           break;
         }
         case "R": {
-          const optionsJson = field(0);
-          let entry = resolvers.get(optionsJson);
-          if (!entry) {
-            const options = JSON.parse(optionsJson) as {
-              conditionNames?: string[];
-            };
-            const factory = new ResolverFactory({
-              conditionNames: options.conditionNames,
-              moduleType: true,
-              tsconfig: "auto",
-            } as never);
-            entry = { id: nextResolverId++, factory };
-            resolvers.set(optionsJson, entry);
-            resolversById.set(entry.id, factory);
+          try {
+            const optionsJson = field(0);
+            let entry = resolvers.get(optionsJson);
+            if (!entry) {
+              const options = JSON.parse(optionsJson) as {
+                conditionNames?: string[];
+              };
+              const factory = new ResolverFactory({
+                conditionNames: options.conditionNames,
+                moduleType: true,
+                tsconfig: "auto",
+              } as never);
+              entry = { id: nextResolverId++, factory };
+              resolvers.set(optionsJson, entry);
+              resolversById.set(entry.id, factory);
+            }
+            const idBuf = Buffer.alloc(4);
+            idBuf.writeUInt32LE(entry.id);
+            respond(idBuf);
+          } catch (error) {
+            respondError(error);
           }
-          const idBuf = Buffer.alloc(4);
-          idBuf.writeUInt32LE(entry.id);
-          respond(idBuf);
           break;
         }
         case "S": {
-          const id = frame.fields[0].readUInt32LE(0);
-          const spec = field(1);
-          const importer = field(2);
-          const dir = importer
-            ? path.dirname(path.resolve(root, importer))
-            : root;
-          const resolved = resolversById.get(id)!.sync(dir, spec);
-          if (!resolved.path) {
-            if (process.env.JUNDLE_DEBUG) {
-              console.error(
-                "resolve miss:",
-                spec,
-                "from",
-                importer,
-                resolved.error ?? "",
-              );
+          try {
+            const id = frame.fields[0].readUInt32LE(0);
+            const spec = field(1);
+            const importer = field(2);
+            const dir = importer
+              ? path.dirname(path.resolve(root, importer))
+              : root;
+            const resolved = resolversById.get(id)!.sync(dir, spec);
+            if (!resolved.path) {
+              if (process.env.JUNDLE_DEBUG) {
+                console.error(
+                  "resolve miss:",
+                  spec,
+                  "from",
+                  importer,
+                  resolved.error ?? "",
+                );
+              }
+              respond(null);
+            } else {
+              const moduleType =
+                (resolved as { moduleType?: string }).moduleType ??
+                detectModuleType(resolved.path);
+              respond(`${moduleType}\t${path.relative(root, resolved.path)}`);
             }
-            respond(null);
-          } else {
-            const moduleType =
-              (resolved as { moduleType?: string }).moduleType ??
-              detectModuleType(resolved.path);
-            respond(`${moduleType}\t${path.relative(root, resolved.path)}`);
+          } catch (error) {
+            respondError(error);
           }
           break;
         }
@@ -298,9 +337,15 @@ export async function build(
       }
     };
 
-    // Plugin hooks are synchronous from the core's perspective;
-    // async plugin hooks cannot cross this boundary yet.
-    const runPluginHooks = (hook: string, payload: string): string | null => {
+    // Hooks run sequentially in plugin order; each may return a
+    // promise. The first non-null result wins for resolve/load/
+    // moduleSideEffects. Transform is invoked per plugin by the
+    // core (payload names the plugin), so ordering matches the
+    // built-in plugins interleaved in the plugin list.
+    const runPluginHooks = async (
+      hook: string,
+      payload: string,
+    ): Promise<string | null> => {
       const userPlugins = plugins.filter(
         (plugin) => !builtinNames.has(plugin.name),
       );
@@ -310,11 +355,22 @@ export async function build(
           importer?: string;
         };
         for (const plugin of userPlugins) {
-          const pluginResult = plugin.resolve?.(
-            args.request,
-            args.importer || undefined,
-          );
-          if (pluginResult && !(pluginResult instanceof Promise)) {
+          let pluginResult;
+          try {
+            pluginResult = await plugin.resolve?.(
+              args.request,
+              args.importer
+                ? path.resolve(root, args.importer)
+                : undefined,
+            );
+          } catch (error) {
+            throw new Error(
+              `plugin "${plugin.name}" resolve hook failed for "${args.request}"` +
+                (args.importer ? ` imported from "${args.importer}"` : "") +
+                `: ${(error as Error).message ?? error}`,
+            );
+          }
+          if (pluginResult) {
             return JSON.stringify({
               ...pluginResult,
               id: pluginResult.external
@@ -328,21 +384,24 @@ export async function build(
       if (hook === "load") {
         const args = JSON.parse(payload) as { id: string; moduleType?: string };
         for (const plugin of userPlugins) {
-          const pluginResult = plugin.load?.(
-            path.resolve(root, args.id),
-            args.moduleType as never,
-          ) as unknown;
-          if (pluginResult && !(pluginResult instanceof Promise)) {
-            const load = pluginResult as {
-              content: string | Uint8Array;
-              moduleType: string;
-            };
+          let pluginResult;
+          try {
+            pluginResult = await plugin.load?.(
+              path.resolve(root, args.id),
+              args.moduleType as never,
+            );
+          } catch (error) {
+            throw new Error(
+              `plugin "${plugin.name}" load hook failed for "${args.id}": ${(error as Error).message ?? error}`,
+            );
+          }
+          if (pluginResult) {
             return JSON.stringify({
               content:
-                typeof load.content === "string"
-                  ? load.content
-                  : Buffer.from(load.content).toString(),
-              moduleType: load.moduleType,
+                typeof pluginResult.content === "string"
+                  ? pluginResult.content
+                  : Buffer.from(pluginResult.content).toString(),
+              moduleType: pluginResult.moduleType,
             });
           }
         }
@@ -350,34 +409,72 @@ export async function build(
       }
       if (hook === "transform") {
         const nl = payload.indexOf("\n");
-        const args = JSON.parse(payload.slice(0, nl)) as { id: string };
-        let source = payload.slice(nl + 1);
-        let changed = false;
-        for (const plugin of userPlugins) {
+        const args = JSON.parse(payload.slice(0, nl)) as {
+          plugin: string;
+          id: string;
+          moduleType: string;
+          environment: string | null;
+          bundleName: string;
+        };
+        const source = payload.slice(nl + 1);
+        const plugin = userPlugins.find((p) => p.name === args.plugin);
+        if (!plugin) return null;
+        try {
           const transformSource = (
             plugin as {
-              transformSource?: (path: string, source: string) => string | null;
+              transformSource?: (
+                path: string,
+                source: string,
+              ) => string | null | Promise<string | null>;
             }
           ).transformSource;
-          const pluginResult = transformSource?.(args.id, source);
-          if (pluginResult != null && pluginResult !== source) {
-            source = pluginResult;
-            changed = true;
+          if (transformSource) {
+            const pluginResult = await transformSource(args.id, source);
+            return pluginResult != null && pluginResult !== source
+              ? `${args.moduleType}\n${pluginResult}`
+              : null;
           }
+          const pluginResult = await plugin.transform?.(
+            args.moduleType as never,
+            source,
+            path.resolve(root, args.id),
+            args.environment ?? undefined,
+            args.bundleName,
+          );
+          if (!pluginResult) return null;
+          if (
+            typeof pluginResult.content !== "string" &&
+            !(pluginResult.content instanceof Uint8Array)
+          ) {
+            throw new Error(
+              "returning a SourceFile AST from transform is not supported by the Zig core; return source text",
+            );
+          }
+          const content =
+            typeof pluginResult.content === "string"
+              ? pluginResult.content
+              : Buffer.from(pluginResult.content).toString();
+          return `${pluginResult.moduleType ?? args.moduleType}\n${content}`;
+        } catch (error) {
+          throw new Error(
+            `plugin "${plugin.name}" transform hook failed for "${args.id}": ${(error as Error).message ?? error}`,
+          );
         }
-        return changed ? source : null;
       }
       if (hook === "moduleSideEffects") {
         const args = JSON.parse(payload) as { id: string };
         for (const plugin of userPlugins) {
-          const pluginResult = plugin.moduleSideEffects?.(
-            path.resolve(root, args.id),
-          );
-          if (
-            pluginResult !== null &&
-            pluginResult !== undefined &&
-            !(pluginResult instanceof Promise)
-          ) {
+          let pluginResult;
+          try {
+            pluginResult = await plugin.moduleSideEffects?.(
+              path.resolve(root, args.id),
+            );
+          } catch (error) {
+            throw new Error(
+              `plugin "${plugin.name}" moduleSideEffects hook failed for "${args.id}": ${(error as Error).message ?? error}`,
+            );
+          }
+          if (pluginResult !== null && pluginResult !== undefined) {
             return JSON.stringify(pluginResult);
           }
         }
@@ -386,6 +483,7 @@ export async function build(
       return null;
     };
 
+    let queue: Promise<void> = Promise.resolve();
     child.stdout.on("data", (chunk: Buffer) => {
       buffer = Buffer.concat([buffer, chunk]);
       for (;;) {
@@ -402,12 +500,10 @@ export async function build(
           fields.push(payload.subarray(at, at + fieldLen));
           at += fieldLen;
         }
-        try {
-          handle({ tag: String.fromCharCode(payload[0]), fields });
-        } catch (error) {
+        const frame = { tag: String.fromCharCode(payload[0]), fields };
+        queue = queue.then(() => handle(frame)).catch((error: unknown) => {
           fail(error instanceof Error ? error : new Error(String(error)));
-          return;
-        }
+        });
       }
     });
 

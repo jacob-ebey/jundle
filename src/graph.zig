@@ -742,15 +742,23 @@ fn resolveExportInner(
 // Host bindings
 // ---------------------------------------------------------------------
 
-fn hostLoad(path: []const u8) ?[]const u8 {
+fn hostLoad(path: []const u8) BuildError!?[]const u8 {
     if (load_cache.get(path)) |cached| return cached;
-    const source = host.loadFile(alloc(), path) orelse return null;
+    const source = host.loadFile(alloc(), path) orelse {
+        if (host.takeError()) |message| return fail("{s}", .{message});
+        return null;
+    };
     load_cache.put(path, source) catch {};
     return source;
 }
 
-fn hostPlugin(hook: []const u8, payload: []const u8) ?[]const u8 {
-    return host.runPluginHooks(alloc(), hook, payload);
+/// Plugin hooks may be async on the host; the core blocks on the
+/// response frame. A hook throw/rejection arrives as an 'e' frame
+/// and becomes a build error with the host's detailed message.
+fn hostPlugin(hook: []const u8, payload: []const u8) BuildError!?[]const u8 {
+    const result = host.runPluginHooks(alloc(), hook, payload);
+    if (host.takeError()) |message| return fail("{s}", .{message});
+    return result;
 }
 
 const BufWriter = struct {
@@ -854,6 +862,7 @@ fn resolverFor(bundle: usize, env: ?[]const u8) BuildError!u32 {
         }
         try writer.writeAll("]}");
         const created = host.createResolver(alloc(), options.items);
+        if (host.takeError()) |message| return fail("{s}", .{message});
         try resolver_cache.put(key.items, created);
         break :blk created;
     };
@@ -899,7 +908,7 @@ fn resolveSpecifier(
         try writer.writeAll(",\"importer\":");
         try jsonEscape(writer, importer);
         try writer.writeByte('}');
-        if (hostPlugin("resolve", payload.items)) |result| {
+        if (try hostPlugin("resolve", payload.items)) |result| {
             const parsed = std.json.parseFromSlice(Json, alloc(), result, .{}) catch
                 return fail("plugin resolve hook returned invalid JSON", .{});
             const id = jsonString(jsonGet(parsed.value, "id")) orelse
@@ -914,8 +923,10 @@ fn resolveSpecifier(
         }
     }
     const resolver_id = try resolverFor(bundle, env);
-    const result = host.resolve(alloc(), resolver_id, spec, importer) orelse
+    const result = host.resolve(alloc(), resolver_id, spec, importer) orelse {
+        if (host.takeError()) |message| return fail("{s}", .{message});
         return fail("Failed to resolve \"{s}\" from \"{s}\".", .{ spec, importer });
+    };
     const tab = std.mem.indexOfScalar(u8, result, '\t') orelse
         return fail("host resolve returned malformed result for \"{s}\"", .{spec});
     const type_name = result[0..tab];
@@ -1114,7 +1125,7 @@ fn loadAndTransform(
             try writer.writeAll(",\"moduleType\":");
             try jsonEscape(writer, @tagName(module_type));
             try writer.writeByte('}');
-            if (hostPlugin("load", payload.items)) |result| {
+            if (try hostPlugin("load", payload.items)) |result| {
                 const parsed = std.json.parseFromSlice(Json, alloc(), result, .{}) catch
                     return fail("plugin load hook returned invalid JSON", .{});
                 loaded = jsonString(jsonGet(parsed.value, "content"));
@@ -1123,7 +1134,7 @@ fn loadAndTransform(
                 }
             }
         }
-        source = loaded orelse hostLoad(file) orelse
+        source = loaded orelse try hostLoad(file) orelse
             return fail("Failed to load \"{s}\".", .{file});
     }
 
@@ -1167,7 +1178,9 @@ fn loadAndTransform(
         } else {
             var payload: std.ArrayList(u8) = .empty;
             const writer = bufWriter(&payload);
-            try writer.writeAll("{\"id\":");
+            try writer.writeAll("{\"plugin\":");
+            try jsonEscape(writer, plugin.name);
+            try writer.writeAll(",\"id\":");
             try jsonEscape(writer, file);
             try writer.writeAll(",\"moduleType\":");
             try jsonEscape(writer, @tagName(effective_type));
@@ -1179,7 +1192,13 @@ fn loadAndTransform(
             // Current source: printed tree (define already applied).
             const printed = parser.codegen.generate(alloc(), tree, .{}) catch |err| return oom(err);
             try writer.writeAll(printed.code);
-            if (hostPlugin("transform", payload.items)) |transformed| {
+            if (try hostPlugin("transform", payload.items)) |result| {
+                // Result: "<moduleType>\n<source>".
+                const nl = std.mem.indexOfScalar(u8, result, '\n') orelse
+                    return fail("plugin transform hook returned malformed result for {s}", .{file});
+                effective_type = std.meta.stringToEnum(ModuleType, result[0..nl]) orelse
+                    return fail("plugin transform hook returned unknown moduleType \"{s}\" for {s}", .{ result[0..nl], file });
+                const transformed = result[nl + 1 ..];
                 tree.* = parser.parse(alloc(), transformed, .{
                     .lang = .fromPath(file),
                     .source_type = .module,
@@ -2870,7 +2889,7 @@ fn packageSideEffects(file: []const u8) BuildError!?PkgSideEffects {
             "package.json"
         else
             try std.fmt.allocPrint(alloc(), "{s}/package.json", .{dir});
-        if (hostLoad(pkg_path)) |text| {
+        if (try hostLoad(pkg_path)) |text| {
             const parsed = std.json.parseFromSlice(Json, alloc(), text, .{}) catch {
                 // Unparseable package.json: keep walking up.
                 dir = parentDir(dir);
@@ -2927,7 +2946,7 @@ fn isSideEffectFree(index: usize) BuildError!bool {
         try writer.writeAll("{\"id\":");
         try jsonEscape(writer, file);
         try writer.writeByte('}');
-        if (hostPlugin("moduleSideEffects", payload.items)) |result| {
+        if (try hostPlugin("moduleSideEffects", payload.items)) |result| {
             const parsed = std.json.parseFromSlice(Json, alloc(), result, .{}) catch
                 return fail("plugin moduleSideEffects hook returned invalid JSON", .{});
             if (parsed.value == .bool) decided = parsed.value.bool;

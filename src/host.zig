@@ -13,7 +13,10 @@
 //!   'P' [hook, payload]            runPluginHooks
 //!   'R' [optionsJson]              createResolver
 //!   'S' [resolverId u32le, specifier, importer]  resolve
-//! Host -> core responses: 'r' [result] or 'n' [] for null.
+//! Host -> core responses: 'r' [result], 'n' [] for null, or
+//!   'e' [message] when a host operation (e.g. an async plugin
+//!   hook) threw/rejected. The core blocks reading the response,
+//!   so host-side asynchrony needs no protocol change beyond 'e'.
 //!   createResolver result is a 4-byte little-endian id.
 //! Core -> host final: 'M' [manifestJson] or 'E' [errorMessage].
 
@@ -85,11 +88,28 @@ pub fn writeFrame(tag: u8, fields: []const []const u8) !void {
     try w.flush();
 }
 
+var pending_error: ?[]const u8 = null;
+
+/// Message from the most recent 'e' response, cleared on read.
+/// Callers must check after any request that returns null to
+/// distinguish "no result" from "host threw".
+pub fn takeError() ?[]const u8 {
+    const message = pending_error;
+    pending_error = null;
+    return message;
+}
+
 /// Send a request and wait for the host response; null on 'n'.
+/// The host may take arbitrarily long (async plugin hooks); the
+/// read simply blocks.
 fn request(allocator: std.mem.Allocator, tag: u8, fields: []const []const u8) ?[]const u8 {
     writeFrame(tag, fields) catch return null;
     const frame = readFrame(allocator) catch return null;
     if (frame.tag == 'n') return null;
+    if (frame.tag == 'e') {
+        pending_error = if (frame.fields.len > 0) frame.fields[0] else "host operation failed";
+        return null;
+    }
     if (frame.tag != 'r' or frame.fields.len == 0) return null;
     return frame.fields[0];
 }
