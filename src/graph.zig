@@ -52,6 +52,13 @@ fn alloc() Allocator {
     return arena_state.?.allocator();
 }
 
+/// Io handle for mutex/condition futex waits (same global the
+/// host file I/O uses; futex wake/wait is OS-level, so it works
+/// across the discovery worker threads).
+fn syncIo() std.Io {
+    return std.Io.Threaded.global_single_threaded.io();
+}
+
 /// Run `func(ctx, index)` for index in [0, count) on a thread pool
 /// (sequentially when threads=1). Tasks must write only disjoint
 /// slots / per-module state; results are therefore identical to
@@ -732,7 +739,18 @@ var nodes: std.ArrayList(Node) = .empty;
 var node_by_key: std.StringHashMap(usize) = undefined;
 var client_entry_imports: std.AutoHashMap(usize, std.ArrayList(usize)) = undefined;
 var load_cache: std.StringHashMap([]const u8) = undefined;
+var load_cache_mutex: std.Io.Mutex = .init;
 var module_resolver: resolver_mod.Resolver = undefined;
+/// Dedicated arena for the resolver and the resolve cache. Both
+/// are only touched under resolve_mutex while discovery workers
+/// run (main thread only otherwise), so a plain arena is safe
+/// there; allocating them from the main arena would race the
+/// main thread's own arena allocations.
+var resolver_arena_state: ?std.heap.ArenaAllocator = null;
+
+fn resolverAlloc() Allocator {
+    return resolver_arena_state.?.allocator();
+}
 
 fn keyOf(bundle: ?usize, env: ?[]const u8, file: []const u8) BuildError![]const u8 {
     return keyOfVariant(bundle, env, file, null);
@@ -1184,13 +1202,24 @@ fn importBindingSpan(module: *Module, local: ?[]const u8) ?ast.Span {
 
 /// Native file load (root-relative path), cached. This is the
 /// fast path, attempted before plugin load hooks; a miss here
-/// falls back to hooks at the call site.
+/// falls back to hooks at the call site. Safe to call from
+/// discovery workers: the cache map is mutex-guarded (smp
+/// allocator) and the read itself happens outside the lock, so
+/// reads proceed in parallel; racing readers of one file both
+/// read and the first stored copy wins.
 fn hostLoad(path: []const u8) BuildError!?[]const u8 {
-    if (load_cache.get(path)) |cached| return cached;
+    {
+        load_cache_mutex.lockUncancelable(syncIo());
+        defer load_cache_mutex.unlock(syncIo());
+        if (load_cache.get(path)) |cached| return cached;
+    }
     const source = host.loadFile(alloc(), config.root, path) orelse {
         if (host.takeError()) |message| return fail("{s}", .{message});
         return null;
     };
+    load_cache_mutex.lockUncancelable(syncIo());
+    defer load_cache_mutex.unlock(syncIo());
+    if (load_cache.get(path)) |cached| return cached;
     load_cache.put(path, source) catch {};
     return source;
 }
@@ -1337,7 +1366,8 @@ fn resolveSpecifier(
     attrs: ImportAttrs,
 ) BuildError!Resolved {
     // Without plugin resolve hooks resolution is pure within a
-    // build; cache it (prefetch + sequential DFS share results).
+    // build; cache it (discovery workers + sequential DFS share
+    // results, guarded by resolve_mutex while workers run).
     // Externals/manifests depend only on the specifier and the
     // native resolver only on the importer's directory, so the
     // key uses the importer directory: every file in a directory
@@ -1367,6 +1397,12 @@ fn resolveSpecifier(
         attrs.type_ orelse "",
         attrs.env orelse "",
     });
+    // Key allocation above is per-caller-arena and stays outside
+    // the lock; the cache map and the resolver's own caches
+    // (resolver arena) are only touched under resolve_mutex.
+    const locked = discovery_enabled;
+    if (locked) resolve_mutex.lockUncancelable(syncIo());
+    defer if (locked) resolve_mutex.unlock(syncIo());
     if (resolve_cache.get(key)) |cached| return cached;
     const resolved = try resolveSpecifierUncached(bundle, env, spec, importer, attrs);
     try resolve_cache.put(key, resolved);
@@ -1631,12 +1667,40 @@ const Prepared = struct {
 
 var prepared_cache: std.StringHashMap(Prepared) = undefined;
 var resolve_cache: std.StringHashMap(Resolved) = undefined;
+var resolve_mutex: std.Io.Mutex = .init;
+
+/// Background discovery queue state (see scanAndEnqueueImports /
+/// discoveryWorker below). prepared_cache, discovery_seen, and
+/// discovery_queue are only touched under discovery_mutex and
+/// use the smp allocator for their buckets; keys/jobs strings
+/// live in retained arenas (main, worker, resolver, config).
+const DiscoveryJob = struct {
+    key: []const u8,
+    bundle: usize,
+    env: ?[]const u8,
+    file: []const u8,
+    module_type: ModuleType,
+    type_attr: ?[]const u8,
+};
+var discovery_queue: std.ArrayList(DiscoveryJob) = .empty;
+var discovery_queue_head: usize = 0;
+var discovery_seen: std.StringHashMap(void) = undefined;
+var discovery_mutex: std.Io.Mutex = .init;
+var discovery_work_cond: std.Io.Condition = .init;
+var discovery_done_cond: std.Io.Condition = .init;
+var discovery_threads: std.ArrayList(std.Thread) = .empty;
+var discovery_maps_initialized: bool = false;
+/// Set by the main thread before spawning workers and cleared
+/// after joining them; read by resolveSpecifier/scan on worker
+/// and main threads while workers run (never written then).
+var discovery_enabled: bool = false;
+var discovery_stopped: bool = false;
 
 /// Parse + define + plugin pipeline for one module, without
 /// touching graph state. Safe to run on a worker thread when no
 /// user transform hook exists (the only RPC in the pipeline);
-/// speculative sibling preparation uses that to parallelize
-/// graph loading while node creation stays sequential DFS.
+/// the discovery queue uses that to parallelize graph loading
+/// while node creation/linking stays sequential DFS.
 fn prepareModule(
     bundle: usize,
     env: ?[]const u8,
@@ -1816,10 +1880,11 @@ fn loadAndTransform(
         );
     }
 
-    // Speculatively prepared sibling (see prefetchSiblings)?
+    // Prepared by background discovery (or help/wait for it)?
+    // Not seen: discoveryAwait marks the key seen and returns
+    // null, and this thread loads/prepares the module itself.
     const prepared_key = try keyOfVariant(bundle, env, file, variant);
-    if (prepared_cache.fetchRemove(prepared_key)) |entry| {
-        const prepared = entry.value;
+    if (try discoveryAwait(prepared_key)) |prepared| {
         if (prepared.err) |err| {
             last_error = prepared.message;
             return err;
@@ -3088,124 +3153,368 @@ fn assetTransform(
 // Linking (PORT.md §2)
 // ---------------------------------------------------------------------
 
-/// Speculatively parse/transform static-import siblings in
-/// parallel. Node creation and linking stay sequential DFS in
-/// import order, so output is identical; this only warms the
-/// resolve/load/prepared caches. Disabled when user plugin
-/// resolve/load/transform hooks exist (their call order is
-/// observable), and errors are swallowed here — the sequential
-/// path reproduces them in DFS order with diagnostics.
-fn prefetchSiblings(
-    index: usize,
+/// Background discovery queue: worker threads recursively
+/// resolve/load/prepare modules ahead of the sequential DFS,
+/// which remains the only thread creating nodes and linking, in
+/// the same order as a sequential build — output (and error
+/// order) is therefore identical regardless of scheduling.
+/// Enabled only when workerCount() > 1 and no user plugin
+/// resolve/load/transform hooks exist (hook call order is
+/// observable, and hooks are RPC to the host). Workers are
+/// spawned after config parse and stopped+joined after graph
+/// loading, including on error paths (see build()).
+///
+/// A job is enqueued at most once per module key (discovery_seen).
+/// Processing a job loads the file natively (hostLoad: parallel
+/// reads, shared cache), prepares it, scans its top-level
+/// import/re-export declarations, resolves each specifier
+/// (resolve_mutex serializes resolveSpecifier and the resolver
+/// caches; the main thread takes the same lock), and enqueues
+/// non-external, non-manifest, non-virtual, non-bare-JSON
+/// targets. Scan/resolve failures are swallowed: the DFS
+/// reproduces them in order with diagnostics (resolve failures
+/// are not cached). Load/prepare failures are stored in
+/// prepared_cache and surfaced by the DFS when it reaches the
+/// module, preserving sequential error order.
+///
+/// The scan runs before the Prepared is published, so no other
+/// thread can observe (and the DFS cannot mutate) the tree
+/// while it is being scanned. linkModule additionally scans the
+/// main-thread tree, which covers imports generated after
+/// preparation (JSX runtime, asset transforms, reference
+/// modules); seen-dedup makes the overlap a cache hit.
+fn enqueueDiscovery(job: DiscoveryJob) void {
+    discovery_mutex.lockUncancelable(syncIo());
+    defer discovery_mutex.unlock(syncIo());
+    if (discovery_stopped) return;
+    if (discovery_seen.contains(job.key)) return;
+    // Reserve queue space before marking seen, so a seen key
+    // always has a job (or a Prepared) behind it: the DFS waits
+    // on seen keys and must never wait on a dropped job.
+    discovery_queue.ensureUnusedCapacity(std.heap.smp_allocator, 1) catch return;
+    discovery_seen.put(job.key, {}) catch return;
+    discovery_queue.appendAssumeCapacity(job);
+    discovery_work_cond.signal(syncIo());
+    discovery_done_cond.signal(syncIo());
+}
+
+/// Pop the oldest queued job. Caller holds discovery_mutex.
+fn popDiscoveryLocked() ?DiscoveryJob {
+    if (discovery_queue_head >= discovery_queue.items.len) return null;
+    const job = discovery_queue.items[discovery_queue_head];
+    discovery_queue_head += 1;
+    if (discovery_queue_head == discovery_queue.items.len) {
+        discovery_queue.clearRetainingCapacity();
+        discovery_queue_head = 0;
+    } else if (discovery_queue_head >= 1024 and
+        discovery_queue_head * 2 >= discovery_queue.items.len)
+    {
+        const remaining = discovery_queue.items.len - discovery_queue_head;
+        std.mem.copyForwards(
+            DiscoveryJob,
+            discovery_queue.items[0..remaining],
+            discovery_queue.items[discovery_queue_head..],
+        );
+        discovery_queue.shrinkRetainingCapacity(remaining);
+        discovery_queue_head = 0;
+    }
+    return job;
+}
+
+fn storeDiscoveryPrepared(key: []const u8, prepared: Prepared) void {
+    discovery_mutex.lockUncancelable(syncIo());
+    defer discovery_mutex.unlock(syncIo());
+    prepared_cache.put(key, prepared) catch {
+        // Never leave a seen key with no Prepared behind it:
+        // unmark it so the DFS loads the module itself.
+        _ = discovery_seen.remove(key);
+    };
+    discovery_done_cond.broadcast(syncIo());
+}
+
+/// DFS side of discovery: return the Prepared for `key`,
+/// helping process queued jobs (then waiting) while it is
+/// seen/inflight. Returns null when discovery is disabled or
+/// the key was not seen — in the latter case the key is marked
+/// seen first, so workers will not duplicate the load this
+/// thread is about to do itself.
+fn discoveryAwait(key: []const u8) BuildError!?Prepared {
+    if (!discovery_enabled) return null;
+    discovery_mutex.lockUncancelable(syncIo());
+    while (true) {
+        if (prepared_cache.fetchRemove(key)) |entry| {
+            discovery_mutex.unlock(syncIo());
+            return entry.value;
+        }
+        if (!discovery_seen.contains(key)) {
+            discovery_seen.put(key, {}) catch {
+                discovery_mutex.unlock(syncIo());
+                last_error = "out of memory";
+                return error.OutOfMemory;
+            };
+            discovery_mutex.unlock(syncIo());
+            return null;
+        }
+        if (popDiscoveryLocked()) |job| {
+            discovery_mutex.unlock(syncIo());
+            const saved_diag = diag_context;
+            const saved_error = last_error;
+            processDiscoveryJob(job);
+            diag_context = saved_diag;
+            last_error = saved_error;
+            discovery_mutex.lockUncancelable(syncIo());
+            continue;
+        }
+        if (discovery_stopped) {
+            // Workers are gone (stop raced graph loading): load
+            // it on this thread rather than waiting forever.
+            discovery_mutex.unlock(syncIo());
+            return null;
+        }
+        discovery_done_cond.waitUncancelable(syncIo(), &discovery_mutex);
+    }
+}
+
+fn processDiscoveryJob(job: DiscoveryJob) void {
+    diag_context = null;
+    const variant: ?[]const u8 = job.type_attr orelse switch (job.module_type) {
+        .json => "json",
+        .text => "text",
+        else => null,
+    };
+    const prepared: Prepared = blk: {
+        const source = hostLoad(job.file) catch |err| break :blk .{
+            .tree = undefined,
+            .source = "",
+            .effective_type = job.module_type,
+            .err = err,
+            .message = last_error,
+        };
+        const loaded = source orelse {
+            // No load hooks while discovery runs, and virtual /
+            // manifest ids are never enqueued, so a native miss
+            // is exactly the DFS load failure.
+            last_error = std.fmt.allocPrint(
+                alloc(),
+                "Failed to load \"{s}\".",
+                .{job.file},
+            ) catch "out of memory";
+            break :blk .{
+                .tree = undefined,
+                .source = "",
+                .effective_type = job.module_type,
+                .err = error.BuildFailed,
+                .message = last_error,
+            };
+        };
+        break :blk prepareModule(
+            job.bundle,
+            job.env,
+            job.file,
+            variant,
+            loaded,
+            job.module_type,
+        ) catch |err| .{
+            .tree = undefined,
+            .source = loaded,
+            .effective_type = job.module_type,
+            .err = err,
+            .message = last_error,
+        };
+    };
+    if (prepared.err == null) {
+        scanAndEnqueueImports(job.bundle, job.env, job.file, prepared.tree, prepared.source);
+    }
+    storeDiscoveryPrepared(job.key, prepared);
+    diag_context = null;
+}
+
+/// Scan a tree's top-level import/re-export declarations and
+/// enqueue their targets for discovery. Runs on workers (on a
+/// not-yet-published prepared tree) and on the main thread in
+/// linkModule (covering generated imports). All failures are
+/// swallowed; the DFS reproduces them in order.
+fn scanAndEnqueueImports(
     bundle: usize,
     env: ?[]const u8,
     file: []const u8,
     tree: *ast.Tree,
-    records: parser.semantic.module_record.Records,
+    source: []const u8,
 ) void {
+    if (!discovery_enabled) return;
+    const saved_diag = diag_context;
+    const saved_error = last_error;
+    defer {
+        diag_context = saved_diag;
+        last_error = saved_error;
+    }
+    for (bodyOf(tree)) |stmt| {
+        switch (tree.data(stmt)) {
+            .import_declaration => |decl| {
+                if (decl.import_kind == .type) continue;
+                // Skip all-type-only imports; an empty specifier
+                // list is a side-effect import and is enqueued.
+                const specifiers = tree.extra(decl.specifiers);
+                var all_type_only = specifiers.len > 0;
+                for (specifiers) |spec_node| {
+                    switch (tree.data(spec_node)) {
+                        .import_specifier => |spec| {
+                            if (spec.import_kind != .type) all_type_only = false;
+                        },
+                        else => all_type_only = false,
+                    }
+                }
+                if (all_type_only) continue;
+                enqueueDiscoverySpecifier(
+                    bundle,
+                    env,
+                    file,
+                    source,
+                    nodeName(tree, decl.source),
+                    tree.span(decl.source),
+                    importAttributes(tree, stmt),
+                );
+            },
+            .export_named_declaration => |decl| {
+                if (decl.export_kind == .type or decl.source == .null) continue;
+                const specifiers = tree.extra(decl.specifiers);
+                var all_type_only = specifiers.len > 0;
+                for (specifiers) |spec_node| {
+                    switch (tree.data(spec_node)) {
+                        .export_specifier => |spec| {
+                            if (spec.export_kind != .type) all_type_only = false;
+                        },
+                        else => all_type_only = false,
+                    }
+                }
+                if (all_type_only) continue;
+                enqueueDiscoverySpecifier(
+                    bundle,
+                    env,
+                    file,
+                    source,
+                    nodeName(tree, decl.source),
+                    tree.span(decl.source),
+                    importAttributes(tree, stmt),
+                );
+            },
+            .export_all_declaration => |decl| {
+                if (decl.export_kind == .type) continue;
+                enqueueDiscoverySpecifier(
+                    bundle,
+                    env,
+                    file,
+                    source,
+                    nodeName(tree, decl.source),
+                    tree.span(decl.source),
+                    importAttributes(tree, stmt),
+                );
+            },
+            else => {},
+        }
+    }
+}
+
+fn enqueueDiscoverySpecifier(
+    bundle: usize,
+    env: ?[]const u8,
+    file: []const u8,
+    source: []const u8,
+    spec: []const u8,
+    span: ast.Span,
+    attrs: ImportAttrs,
+) void {
+    if (parseKey(spec) != null) return;
+    validateTypeAttr(attrs, file, source) catch return;
+    const effective_env = attrs.env orelse env;
+    manifestGate(spec, bundle, effective_env) catch return;
+    diag_context = .{ .file = file, .source = source, .span = span };
+    const resolved = resolveSpecifier(bundle, effective_env, spec, file, attrs) catch {
+        diag_context = null;
+        return;
+    };
+    diag_context = null;
+    if (resolved.external or isManifestSpecifier(resolved.id) or
+        isVirtualId(resolved.id)) return;
+    // Bare .json (no type attribute) errors in the DFS; do not
+    // prepare it as a synthetic module behind its back.
+    if (attrs.type_ == null and resolved.module_type == .json) return;
+    const variant: ?[]const u8 = attrs.type_ orelse switch (resolved.module_type) {
+        .json => "json",
+        .text => "text",
+        else => null,
+    };
+    const key = keyOfVariant(bundle, effective_env, resolved.id, variant) catch return;
+    enqueueDiscovery(.{
+        .key = key,
+        .bundle = bundle,
+        .env = effective_env,
+        .file = resolved.id,
+        .module_type = resolved.module_type,
+        .type_attr = attrs.type_,
+    });
+}
+
+fn discoveryWorker() void {
+    const arena = std.heap.smp_allocator.create(std.heap.ArenaAllocator) catch return;
+    arena.* = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    {
+        while (!worker_arenas_mutex.tryLock()) std.Thread.yield() catch {};
+        defer worker_arenas_mutex.unlock();
+        worker_arenas.append(std.heap.smp_allocator, arena) catch {};
+    }
+    worker_arena = arena;
+    defer worker_arena = null;
+    while (true) {
+        discovery_mutex.lockUncancelable(syncIo());
+        while (!discovery_stopped and
+            discovery_queue_head >= discovery_queue.items.len)
+        {
+            discovery_work_cond.waitUncancelable(syncIo(), &discovery_mutex);
+        }
+        if (discovery_stopped) {
+            discovery_mutex.unlock(syncIo());
+            return;
+        }
+        const job = popDiscoveryLocked().?;
+        discovery_mutex.unlock(syncIo());
+        processDiscoveryJob(job);
+    }
+}
+
+/// Spawn workerCount()-1 discovery workers. Spawn failures just
+/// reduce parallelism: the DFS helps process the queue itself
+/// whenever it waits on a seen module.
+fn startDiscovery() void {
     if (workerCount() <= 1) return;
     if (config.plugin_hooks.resolve or config.plugin_hooks.load or
         config.plugin_hooks.transform) return;
-    const Job = struct {
-        key: []const u8,
-        env: ?[]const u8,
-        file: []const u8,
-        module_type: ModuleType,
-        type_attr: ?[]const u8,
-        source: []const u8,
-        prepared: ?Prepared = null,
-    };
-    var jobs: std.ArrayList(Job) = .empty;
-    var seen = std.StringHashMap(void).init(alloc());
-    var total_bytes: usize = 0;
-    for (bodyOf(tree)) |stmt| {
-        const decl = switch (tree.data(stmt)) {
-            .import_declaration => |d| d,
-            else => continue,
-        };
-        var all_type_only = true;
-        var has_records = false;
-        for (records.imports) |record| {
-            if (record.kind == .augmentation or record.kind == .dynamic or
-                record.kind == .require) continue;
-            const matches = record.node == stmt or blk: {
-                for (tree.extra(decl.specifiers)) |spec_node| {
-                    if (spec_node == record.node) break :blk true;
-                }
-                break :blk false;
-            };
-            if (!matches) continue;
-            has_records = true;
-            if (!record.type_only) all_type_only = false;
-        }
-        if (!has_records or all_type_only) continue;
-        const spec = nodeName(tree, decl.source);
-        if (parseKey(spec) != null) continue;
-        const attrs = importAttributes(tree, stmt);
-        validateTypeAttr(attrs, file, modulePtr(index).?.source) catch continue;
-        const effective_env = attrs.env orelse env;
-        manifestGate(spec, bundle, effective_env) catch continue;
-        diag_context = .{ .file = file, .source = modulePtr(index).?.source, .span = tree.span(decl.source) };
-        const resolved = resolveSpecifier(bundle, effective_env, spec, file, attrs) catch {
-            diag_context = null;
-            continue;
-        };
-        diag_context = null;
-        if (resolved.external or isManifestSpecifier(resolved.id)) continue;
-        if (attrs.type_ == null and resolved.module_type == .json) continue;
-        const variant: ?[]const u8 = attrs.type_ orelse switch (resolved.module_type) {
-            .json => "json",
-            .text => "text",
-            else => null,
-        };
-        const key = keyOfVariant(bundle, effective_env, resolved.id, variant) catch continue;
-        if (node_by_key.contains(key) or prepared_cache.contains(key) or
-            seen.contains(key)) continue;
-        seen.put(key, {}) catch continue;
-        const source = (hostLoad(resolved.id) catch continue) orelse continue;
-        total_bytes += source.len;
-        jobs.append(alloc(), .{
-            .key = key,
-            .env = effective_env,
-            .file = resolved.id,
-            .module_type = resolved.module_type,
-            .type_attr = attrs.type_,
-            .source = source,
-        }) catch continue;
+    discovery_threads.ensureUnusedCapacity(
+        std.heap.smp_allocator,
+        workerCount() - 1,
+    ) catch return;
+    discovery_stopped = false;
+    discovery_enabled = true;
+    for (0..workerCount() - 1) |_| {
+        const thread = std.Thread.spawn(.{}, discoveryWorker, .{}) catch continue;
+        discovery_threads.appendAssumeCapacity(thread);
     }
-    if (jobs.items.len < 2 or total_bytes < 16384) return;
-    const Ctx = struct {
-        bundle: usize,
-        jobs: []Job,
-        fn run(ctx: @This(), i: usize) BuildError!void {
-            const job = &ctx.jobs[i];
-            const variant: ?[]const u8 = job.type_attr orelse switch (job.module_type) {
-                .json => "json",
-                .text => "text",
-                else => null,
-            };
-            job.prepared = prepareModule(
-                ctx.bundle,
-                job.env,
-                job.file,
-                variant,
-                job.source,
-                job.module_type,
-            ) catch |err| Prepared{
-                .tree = undefined,
-                .source = job.source,
-                .effective_type = job.module_type,
-                .err = err,
-                .message = last_error,
-            };
-        }
-    };
-    parallelFor(jobs.items.len, Ctx{ .bundle = bundle, .jobs = jobs.items }, Ctx.run) catch return;
-    for (jobs.items) |job| {
-        if (job.prepared) |prepared| {
-            prepared_cache.put(job.key, prepared) catch {};
-        }
-    }
+}
+
+/// Stop and join discovery workers. Workers finish their
+/// current job, then exit without popping more; queued
+/// speculative jobs are abandoned. Safe to call when discovery
+/// never started.
+fn stopDiscovery() void {
+    if (!discovery_enabled and discovery_threads.items.len == 0) return;
+    discovery_mutex.lockUncancelable(syncIo());
+    discovery_stopped = true;
+    discovery_work_cond.broadcast(syncIo());
+    discovery_done_cond.broadcast(syncIo());
+    discovery_mutex.unlock(syncIo());
+    for (discovery_threads.items) |thread| thread.join();
+    discovery_threads.clearRetainingCapacity();
+    discovery_enabled = false;
 }
 
 fn linkModule(
@@ -3216,9 +3525,12 @@ fn linkModule(
     chain: []const usize,
 ) BuildError!void {
     const tree = modulePtr(index).?.tree.?;
+    // Enqueue static import/re-export targets (including
+    // generated JSX-runtime / asset / reference imports) for
+    // background discovery before this thread's semantic pass.
+    scanAndEnqueueImports(bundle, env, file, tree, modulePtr(index).?.source);
     const semantic = analyzeSemantic(tree) catch |err| return oom(err);
     const records = parser.semantic.module_record.collect(tree, &semantic) catch |err| return oom(err);
-    prefetchSiblings(index, bundle, env, file, tree, records);
 
     var refs: std.ArrayList(ImportRef) = .empty;
     var strip = std.AutoHashMap(NodeIndex, void).init(alloc());
@@ -7463,17 +7775,58 @@ fn workerCount() usize {
 // Build entry
 // ---------------------------------------------------------------------
 
+/// Entries, sequentially in bundle/insertion order (deterministic;
+/// PORT.md §10.1). Background discovery prepares modules ahead
+/// of this DFS; node creation and linking stay on this thread.
+fn loadEntryModules() BuildError!void {
+    for (config.bundles, 0..) |*bundle, bundle_idx| {
+        for (bundle.entries) |entry| {
+            const resolved = try resolveSpecifier(bundle_idx, entry.environment, entry.request, "", .{});
+            if (resolved.external) {
+                return fail(
+                    "Entry \"{s}\" in bundle \"{s}\" must not resolve to an external module.",
+                    .{ entry.request, bundle.name },
+                );
+            }
+            const index = try loadAndTransform(
+                bundle_idx,
+                entry.environment,
+                resolved.id,
+                resolved.module_type,
+                &.{},
+                null,
+            );
+            try addToBundleList(&config.bundles[bundle_idx].entry_nodes, followReference(index));
+        }
+    }
+}
+
 pub fn build(config_json: []const u8) BuildError![]const u8 {
+    // No discovery worker may outlive a build (error paths stop
+    // them too); join before resetting any arena they read.
+    stopDiscovery();
     if (arena_state) |*arena| arena.deinit();
     arena_state = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    if (resolver_arena_state) |*arena| arena.deinit();
+    resolver_arena_state = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
     last_error = "";
     diag_context = null;
     nodes = .empty;
     node_by_key = std.StringHashMap(usize).init(alloc());
     client_entry_imports = std.AutoHashMap(usize, std.ArrayList(usize)).init(alloc());
-    load_cache = std.StringHashMap([]const u8).init(alloc());
-    prepared_cache = std.StringHashMap(Prepared).init(alloc());
-    resolve_cache = std.StringHashMap(Resolved).init(alloc());
+    if (discovery_maps_initialized) {
+        load_cache.deinit();
+        prepared_cache.deinit();
+        discovery_seen.deinit();
+    }
+    load_cache = std.StringHashMap([]const u8).init(std.heap.smp_allocator);
+    prepared_cache = std.StringHashMap(Prepared).init(std.heap.smp_allocator);
+    discovery_seen = std.StringHashMap(void).init(std.heap.smp_allocator);
+    discovery_maps_initialized = true;
+    discovery_queue.clearRetainingCapacity();
+    discovery_queue_head = 0;
+    discovery_stopped = false;
+    resolve_cache = std.StringHashMap(Resolved).init(resolverAlloc());
     analyses = std.AutoHashMap(usize, *Analysis).init(alloc());
     pkg_side_effects_cache = std.StringHashMap(?PkgSideEffects).init(alloc());
     chunks = .empty;
@@ -7503,38 +7856,19 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
         defer profile.end(.config, start);
         config = try parseConfig(parsed.value);
         module_resolver = resolver_mod.Resolver.init(
-            alloc(),
+            resolverAlloc(),
             config.root,
             config.node_path,
             config.tsconfig_paths,
         );
     }
 
-    // Entries, sequentially in bundle/insertion order (deterministic;
-    // PORT.md §10.1).
     const graph_start = profile.begin();
-    for (config.bundles, 0..) |*bundle, bundle_idx| {
-        for (bundle.entries) |entry| {
-            const resolved = try resolveSpecifier(bundle_idx, entry.environment, entry.request, "", .{});
-            if (resolved.external) {
-                return fail(
-                    "Entry \"{s}\" in bundle \"{s}\" must not resolve to an external module.",
-                    .{ entry.request, bundle.name },
-                );
-            }
-            const index = try loadAndTransform(
-                bundle_idx,
-                entry.environment,
-                resolved.id,
-                resolved.module_type,
-                &.{},
-                null,
-            );
-            try addToBundleList(&config.bundles[bundle_idx].entry_nodes, followReference(index));
-        }
-    }
-
+    startDiscovery();
+    const graph_result = loadEntryModules();
+    stopDiscovery();
     profile.end(.graph_load, graph_start);
+    try graph_result;
     {
         const start = profile.begin();
         defer profile.end(.validate, start);
