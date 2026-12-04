@@ -12,3 +12,9 @@ pnpm run --filter react-10000 bench
 
 Production bundle with source maps, cold builds in fresh processes
 (startup included), median/min/max over timed runs after warmups.
+
+Profile with phase breakdown:
+
+```sh
+pnpm run --filter react-10000 profile
+```

@@ -10,7 +10,8 @@
   "private": true,
   "scripts": {
     "bench": "node run.mjs",
-    "bundle": "node build.mjs"
+    "bundle": "node build.mjs",
+    "profile": "node profile.mjs"
   },
   "type": "module"
 }
