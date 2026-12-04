@@ -2,6 +2,8 @@
 // packages/jundle-<host>/ (the per-target optional-dependency
 // package) plus packages/jundle/zig-out as a dev fallback.
 // --all cross-compiles every published target.
+// Optimize mode/strip defaults live in build.zig (ReleaseFast +
+// stripped), so plain `zig build` and this script agree.
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -25,7 +27,7 @@ for (const target of selected) {
   const prefix = path.join(root, "packages", `jundle-${target}`, ".zig-out");
   execFileSync(
     "zig",
-    ["build", "-Doptimize=ReleaseFast", `-Dtarget=${zigTarget}`, "-p", prefix],
+    ["build", `-Dtarget=${zigTarget}`, "-p", prefix],
     { cwd: root, stdio: "inherit" },
   );
   const built = path.join(prefix, "bin", exe);
