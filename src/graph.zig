@@ -24,6 +24,7 @@ const parser = @import("parser");
 const ast = parser.ast;
 const transforms = @import("transforms.zig");
 const cjs = @import("cjs.zig");
+const css_mod = @import("css.zig");
 const regex = @import("regex.zig");
 const resolver_mod = @import("resolver.zig");
 const spin = @import("spin.zig");
@@ -255,7 +256,7 @@ const Resolution = struct {
     conditions: []const []const u8,
     externals: []const External,
     context: ?[]const u8,
-    extensions: []const []const u8 = &.{ ".js", ".json", ".node" },
+    extensions: []const []const u8 = &.{ ".js", ".json", ".node", ".css" },
     main_fields: []const []const u8 = &.{"main"},
     alias: []const resolver_mod.Alias = &.{},
 };
@@ -498,7 +499,7 @@ fn parseResolution(value: ?Json, platform: Platform) BuildError!Resolution {
         .conditions = conditions.items,
         .externals = externals.items,
         .context = jsonString(jsonGet(value orelse .null, "context")),
-        .extensions = if (extensions.items.len > 0) extensions.items else &.{ ".js", ".json", ".node" },
+        .extensions = if (extensions.items.len > 0) extensions.items else &.{ ".js", ".json", ".node", ".css" },
         .main_fields = if (main_fields.items.len > 0) main_fields.items else &.{"main"},
         .alias = alias.items,
     };
@@ -686,6 +687,10 @@ const ImportRef = struct {
     specifier: []const u8,
     bindings: []const Binding = &.{},
     phase: ?[]const u8 = null,
+    /// Static import position in the importer, for CSS asset
+    /// ordering (DFS import order across erased side-effect
+    /// CSS imports and regular JS imports).
+    order: usize = 0,
 };
 
 const ExportRef = struct {
@@ -708,6 +713,35 @@ const Placeholder = union(enum) {
     client_entries: usize, // server-entry node
     client_entry_deps: usize,
     client_module_preload: usize,
+    /// CSS asset files reachable from this root module
+    /// (server entry or client component), DFS import order.
+    css_assets: usize,
+};
+
+/// A CSS module's asset side: the JS module synthesized for
+/// it (empty for plain CSS, scoped class exports for
+/// .module.css) is what linking/shaking/chunking see; the
+/// stylesheet itself is extracted to a fingerprinted asset
+/// in the client bundle (see generateCssAssets). @import
+/// deps are graph nodes in the client bundle, inlined into
+/// this module's asset in DFS order at generation time.
+const CssDep = struct {
+    target: usize,
+    condition: []const u8,
+};
+const CssModule = struct {
+    /// Final CSS after plugin transforms, before @import
+    /// inlining, url() rewriting, and class scoping.
+    source: []const u8,
+    is_module: bool,
+    classes: []const css_mod.Class = &.{},
+    deps: []const CssDep = &.{},
+    deps_loaded: bool = false,
+    /// Fingerprinted asset file name once generated (client
+    /// bundle copy only; other copies stay null).
+    asset_file: ?[]const u8 = null,
+    /// Module keys inlined into the asset (@import closure).
+    asset_modules: []const []const u8 = &.{},
 };
 
 const Module = struct {
@@ -727,6 +761,10 @@ const Module = struct {
     /// JSON/text synthetic module (import attribute type, or a
     /// plugin-declared json/text module type): default export only.
     synthetic_type: ?ModuleType = null,
+    /// CSS asset side, when this module is CSS (moduleType
+    /// "css" after plugin transforms). The tree is the
+    /// synthesized JS module.
+    css: ?*CssModule = null,
     /// Dynamic-import / require specifier literal node -> target node,
     /// recorded at link time so emission can rewrite the literal to
     /// the target chunk's path without re-matching records.
@@ -784,6 +822,21 @@ const Node = struct {
 var nodes: std.ArrayList(Node) = .empty;
 var node_by_key: std.StringHashMap(usize) = undefined;
 var client_entry_imports: std.AutoHashMap(usize, std.ArrayList(usize)) = undefined;
+/// Importer -> client-bundle CSS nodes it imports, for
+/// imports erased/routed like client-entry (side-effect CSS
+/// from a non-client bundle, and the asset side of a
+/// bindings import whose JS copy lives in the importer).
+const CssImport = struct { target: usize, order: usize = 0 };
+var css_imports: std.AutoHashMap(usize, std.ArrayList(CssImport)) = undefined;
+/// Emitted non-CSS asset files from CSS url() references,
+/// deduped by resolved source path.
+const UrlAsset = struct {
+    source_path: []const u8,
+    bundle: usize,
+    file: []const u8,
+    contents: []const u8,
+};
+var url_assets: std.ArrayList(UrlAsset) = .empty;
 /// Sharded string cache with a thread-local front cache:
 /// 128 independently spinlocked maps behind a direct-mapped
 /// TLS cache, so repeat lookups on one worker (the common
@@ -1317,6 +1370,44 @@ fn validateSyntheticExports() BuildError!void {
         for (module.imports) |ref| {
             if (ref.kind != .static) continue;
             const target = followReference(ref.target);
+            // CSS modules have no default export; plain CSS
+            // has no exports at all. Named imports must name
+            // a defined class.
+            if (modulePtr(target)) |target_module| {
+                if (target_module.css) |css| {
+                    for (ref.bindings) |binding| {
+                        if (binding.type_only) continue;
+                        if (std.mem.eql(u8, binding.imported, "*")) continue;
+                        var known = false;
+                        for (css.classes) |class| {
+                            if (std.mem.eql(u8, class.name, binding.imported)) known = true;
+                        }
+                        if (!known) {
+                            const span = importBindingSpan(module, binding.local) orelse
+                                ast.Span{ .start = 0, .end = 0 };
+                            return failAt(
+                                nodes.items[index].file,
+                                module.source,
+                                span,
+                                "Cannot resolve export \"{s}\" of {s} imported by {s}: " ++
+                                    "{s}.",
+                                .{
+                                    binding.imported,
+                                    nodes.items[target].key,
+                                    nodes.items[index].key,
+                                    if (std.mem.eql(u8, binding.imported, "default"))
+                                        "CSS modules have no default export; import the class names or the namespace"
+                                    else if (css.is_module)
+                                        "the CSS module defines no such class"
+                                    else
+                                        "plain CSS has no exports; use a side-effect import",
+                                },
+                            );
+                        }
+                    }
+                    continue;
+                }
+            }
             const synthetic = syntheticTypeOf(target) orelse continue;
             for (ref.bindings) |binding| {
                 if (binding.type_only) continue;
@@ -1529,7 +1620,7 @@ fn jsonStringLiteral(s: []const u8) BuildError![]const u8 {
     return out.items;
 }
 
-const ModuleType = enum { module, commonjs, json, wasm, addon, text, external };
+const ModuleType = enum { module, commonjs, json, wasm, addon, text, css, external };
 
 const Resolved = struct {
     external: bool,
@@ -1972,6 +2063,7 @@ const Prepared = struct {
     source: []const u8,
     effective_type: ModuleType,
     synthetic_type: ?ModuleType = null,
+    css: ?*CssModule = null,
     was_commonjs: bool = false,
     semantic: ?parser.semantic.Semantic = null,
     records: ?parser.semantic.module_record.Records = null,
@@ -2100,6 +2192,109 @@ var discovery_threads: std.ArrayList(std.Thread) = .empty;
 var discovery_enabled: bool = false;
 var discovery_stopped: bool = false;
 
+/// One plugin transform hook call. Result is the new module
+/// type + source, or null when the plugin declines.
+fn pluginTransform(
+    plugin: Plugin,
+    bundle: usize,
+    env: ?[]const u8,
+    file: []const u8,
+    module_type: ModuleType,
+    source: []const u8,
+) BuildError!?struct { module_type: ModuleType, source: []const u8 } {
+    var payload: std.ArrayList(u8) = .empty;
+    const writer = bufWriter(&payload);
+    try writer.writeAll("{\"plugin\":");
+    try jsonEscape(writer, plugin.name);
+    try writer.writeAll(",\"id\":");
+    try jsonEscape(writer, file);
+    try writer.writeAll(",\"moduleType\":");
+    try jsonEscape(writer, @tagName(module_type));
+    try writer.writeAll(",\"environment\":");
+    if (env) |e| try jsonEscape(writer, e) else try writer.writeAll("null");
+    try writer.writeAll(",\"bundleName\":");
+    try jsonEscape(writer, config.bundles[bundle].name);
+    try writer.writeAll("}\n");
+    try writer.writeAll(source);
+    const result = (try hostPlugin("transform", payload.items)) orelse return null;
+    const nl = std.mem.indexOfScalar(u8, result, '\n') orelse
+        return fail("plugin transform hook returned malformed result for {s}", .{file});
+    const result_type = std.meta.stringToEnum(ModuleType, result[0..nl]) orelse
+        return fail("plugin transform hook returned unknown moduleType \"{s}\" for {s}", .{ result[0..nl], file });
+    return .{ .module_type = result_type, .source = result[nl + 1 ..] };
+}
+
+/// Run plugins[start..] over CSS text. Hooks see moduleType
+/// "css" and the raw stylesheet; returning "css" continues
+/// to extraction, returning another type hands the module
+/// back to the JS pipeline at the next plugin.
+fn cssPluginPipeline(
+    bundle: usize,
+    env: ?[]const u8,
+    file: []const u8,
+    start: usize,
+    source_in: []const u8,
+) BuildError!struct { source: []const u8, effective_type: ModuleType, next: usize } {
+    var source = source_in;
+    var i = start;
+    while (i < config.plugins.len) : (i += 1) {
+        const plugin = config.plugins[i];
+        if (std.mem.eql(u8, plugin.name, "jundle:cjs-to-esm") or
+            std.mem.eql(u8, plugin.name, "jundle:react")) continue;
+        if (!config.plugin_hooks.transform) continue;
+        if (try pluginTransform(plugin, bundle, env, file, .css, source)) |result| {
+            source = result.source;
+            if (result.module_type != .css) {
+                return .{ .source = source, .effective_type = result.module_type, .next = i + 1 };
+            }
+        }
+    }
+    return .{ .source = source, .effective_type = .css, .next = config.plugins.len };
+}
+
+const reserved_words = [_][]const u8{
+    "break",     "case",      "catch",        "class",     "const",    "continue",   "debugger",
+    "default",   "delete",    "do",           "else",      "export",   "extends",    "false",
+    "finally",   "for",       "function",     "if",        "import",   "in",         "instanceof",
+    "new",       "null",      "return",       "super",     "switch",   "this",       "throw",
+    "true",      "try",       "typeof",       "var",       "void",     "while",      "with",
+    "yield",     "let",       "static",       "enum",      "await",    "implements", "package",
+    "protected", "interface", "private",      "public",    "abstract", "boolean",    "byte",
+    "char",      "double",    "final",        "float",     "goto",     "int",        "long",
+    "native",    "short",     "synchronized", "transient", "volatile",
+};
+
+/// Build the CssModule + synthesized JS source for final CSS
+/// (after plugin transforms): plain CSS is an empty module,
+/// .module.css exports each class's scoped name. No default
+/// export, ever.
+fn makeCssModule(
+    file: []const u8,
+    css_source: []const u8,
+) BuildError!struct { css: *CssModule, js_source: []const u8 } {
+    const is_module = css_mod.isModuleCss(file);
+    const classes = if (is_module)
+        css_mod.extractClasses(alloc(), css_source, file) catch |err| return oom(err)
+    else
+        &.{};
+    const css = try alloc().create(CssModule);
+    css.* = .{ .source = css_source, .is_module = is_module, .classes = classes };
+    var js: std.ArrayList(u8) = .empty;
+    const writer = bufWriter(&js);
+    for (classes) |class| {
+        var reserved = false;
+        for (reserved_words) |word| {
+            if (std.mem.eql(u8, word, class.name)) reserved = true;
+        }
+        if (reserved) continue;
+        try writer.print(
+            "export const {s} = {s};\n",
+            .{ class.name, try jsonStringLiteral(class.scoped) },
+        );
+    }
+    return .{ .css = css, .js_source = js.items };
+}
+
 /// Parse + define + plugin pipeline for one module, without
 /// touching graph state. Safe to run on a worker thread when no
 /// user transform hook exists (the only RPC in the pipeline);
@@ -2116,6 +2311,8 @@ fn prepareModule(
     var source = source_in;
     var effective_type = effective_in;
     var synthetic_type_out: ?ModuleType = null;
+    var css_out: ?*CssModule = null;
+    var plugin_start: usize = 0;
     var was_commonjs = false;
     // JSON/text synthetic modules: default export only. The type
     // attribute wins over extension and resolved type; a plugin
@@ -2146,16 +2343,25 @@ fn prepareModule(
             );
         }
         effective_type = .module;
-    } else if (std.mem.endsWith(u8, file, ".css")) {
-        // Matches jundle-js today: CSS parses to an empty program.
-        // A real CSS module type is future work (flagged in report).
-        source = "";
-        effective_type = .module;
+    } else if (effective_type == .css) {
+        // CSS: plugins transform the stylesheet text first;
+        // core scoping/extraction runs on the final CSS, so
+        // class exports always match the emitted asset.
+        const piped = try cssPluginPipeline(bundle, env, file, 0, source);
+        source = piped.source;
+        effective_type = piped.effective_type;
+        plugin_start = piped.next;
+        if (effective_type == .css) {
+            const made = try makeCssModule(file, source);
+            css_out = made.css;
+            source = made.js_source;
+            effective_type = .module;
+        }
     }
 
     const tree = try alloc().create(ast.Tree);
     tree.* = parseTree(source, .{
-        .lang = if (synthetic != null) .js else .fromPath(file),
+        .lang = if (synthetic != null or css_out != null) .js else .fromPath(file),
         .source_type = .module,
         .preserve_parens = false,
     }) catch |err| return oom(err);
@@ -2171,7 +2377,9 @@ fn prepareModule(
 
     // Plugin pipeline in order. Built-ins run in Zig; unknown
     // plugins may provide a source transform via the host hook.
-    for (config.plugins) |plugin| {
+    var plugin_index = plugin_start;
+    while (plugin_index < config.plugins.len) : (plugin_index += 1) {
+        const plugin = config.plugins[plugin_index];
         if (std.mem.eql(u8, plugin.name, "jundle:cjs-to-esm")) {
             if (effective_type == .commonjs) {
                 {
@@ -2188,35 +2396,37 @@ fn prepareModule(
             // Asset transforms run in buildParsedModule, where
             // directive/context are known.
         } else if (config.plugin_hooks.transform) {
-            var payload: std.ArrayList(u8) = .empty;
-            const writer = bufWriter(&payload);
-            try writer.writeAll("{\"plugin\":");
-            try jsonEscape(writer, plugin.name);
-            try writer.writeAll(",\"id\":");
-            try jsonEscape(writer, file);
-            try writer.writeAll(",\"moduleType\":");
-            try jsonEscape(writer, @tagName(effective_type));
-            try writer.writeAll(",\"environment\":");
-            if (env) |e| try jsonEscape(writer, e) else try writer.writeAll("null");
-            try writer.writeAll(",\"bundleName\":");
-            try jsonEscape(writer, config.bundles[bundle].name);
-            try writer.writeAll("}\n");
             // Current source: printed tree (define already applied).
             const printed = generateCode(tree, .{}) catch |err| return oom(err);
-            try writer.writeAll(printed.code);
-            if (try hostPlugin("transform", payload.items)) |result| {
-                // Result: "<moduleType>\n<source>".
-                const nl = std.mem.indexOfScalar(u8, result, '\n') orelse
-                    return fail("plugin transform hook returned malformed result for {s}", .{file});
-                effective_type = std.meta.stringToEnum(ModuleType, result[0..nl]) orelse
-                    return fail("plugin transform hook returned unknown moduleType \"{s}\" for {s}", .{ result[0..nl], file });
-                const transformed = result[nl + 1 ..];
-                tree.* = parseTree(transformed, .{
-                    .lang = .fromPath(file),
+            if (try pluginTransform(plugin, bundle, env, file, effective_type, printed.code)) |result| {
+                effective_type = result.module_type;
+                source = result.source;
+                if (effective_type == .css) {
+                    // A JS module transformed into CSS: remaining
+                    // plugins see CSS, then extraction takes over.
+                    const piped = try cssPluginPipeline(
+                        bundle,
+                        env,
+                        file,
+                        plugin_index + 1,
+                        source,
+                    );
+                    source = piped.source;
+                    effective_type = piped.effective_type;
+                    if (effective_type == .css) {
+                        const made = try makeCssModule(file, source);
+                        css_out = made.css;
+                        source = made.js_source;
+                        effective_type = .module;
+                        break;
+                    }
+                    plugin_index = piped.next - 1;
+                }
+                tree.* = parseTree(source, .{
+                    .lang = if (css_out != null) .js else .fromPath(file),
                     .source_type = .module,
                     .preserve_parens = false,
                 }) catch |err| return oom(err);
-                source = transformed;
             }
         }
     }
@@ -2273,6 +2483,7 @@ fn prepareModule(
         .source = source,
         .effective_type = effective_type,
         .synthetic_type = synthetic_type_out,
+        .css = css_out,
         .was_commonjs = was_commonjs,
         .semantic = semantic_out,
         .records = records_out,
@@ -2347,6 +2558,7 @@ fn loadAndTransform(
         }
         if (modulePtr(index)) |module| {
             module.synthetic_type = prepared.synthetic_type;
+            module.css = prepared.css;
             module.was_commonjs = prepared.was_commonjs;
             module.semantic = prepared.semantic;
             module.records = prepared.records;
@@ -2424,6 +2636,7 @@ fn loadAndTransform(
     const tree = prepared.tree;
     if (modulePtr(index)) |module| {
         module.synthetic_type = prepared.synthetic_type;
+        module.css = prepared.css;
         module.was_commonjs = prepared.was_commonjs;
         module.semantic = prepared.semantic;
         module.records = prepared.records;
@@ -2818,6 +3031,47 @@ fn checkErasableTree(file: []const u8, source: []const u8, tree: *ast.Tree) Buil
     }
 }
 
+fn recordCssImport(importer: usize, target: usize, order: usize) BuildError!void {
+    const assoc = try css_imports.getOrPut(importer);
+    if (!assoc.found_existing) assoc.value_ptr.* = .empty;
+    for (assoc.value_ptr.items) |existing| {
+        if (existing.target == target) return;
+    }
+    try assoc.value_ptr.append(alloc(), .{ .target = target, .order = order });
+}
+
+/// Resolve a CSS module's @import deps through the graph:
+/// each dep is a CSS node in the client bundle (asset
+/// linking like client-entry), inlined into this module's
+/// asset at generation. External @imports stay in the
+/// stylesheet and are hoisted at generation.
+fn loadCssDeps(
+    index: usize,
+    bundle: usize,
+    file: []const u8,
+    chain: []const usize,
+) BuildError!void {
+    const module = modulePtr(index) orelse return;
+    const css = module.css orelse return;
+    if (css.deps_loaded) return;
+    css.deps_loaded = true;
+    const imports = css_mod.scanImports(alloc(), css.source) catch |err| return oom(err);
+    var deps: std.ArrayList(CssDep) = .empty;
+    const client_bundle = bundleIndex(config.client_bundle) orelse bundle;
+    for (imports) |import| {
+        if (css_mod.isExternalUrl(import.spec)) continue;
+        const target = try resolveAndLoad(client_bundle, null, import.spec, file, chain, .{});
+        const target_module = modulePtr(target) orelse
+            return fail("@import \"{s}\" in {s} did not resolve to a CSS module.", .{ import.spec, file });
+        if (target_module.css == null) {
+            return fail("@import \"{s}\" in {s} did not resolve to a CSS module.", .{ import.spec, file });
+        }
+        try deps.append(alloc(), .{ .target = target, .condition = import.condition });
+        try recordCssImport(index, target, 0);
+    }
+    css.deps = deps.items;
+}
+
 fn buildParsedModule(
     index: usize,
     bundle: usize,
@@ -2908,14 +3162,16 @@ fn buildParsedModule(
         module.server_entry = is_server_entry;
     }
 
-    // React asset transforms (PORT.md §6).
+    // React asset transforms (PORT.md §6). Style preinit
+    // runs on BOTH server and client transforms: components
+    // render in both places and both need their styles.
     if (reactPlugin() != null) {
         if (is_server_entry) {
             try assetTransform(index, bundle, env, file, .server_entry);
         } else if (is_client and
             !std.mem.eql(u8, config.bundles[bundle].name, config.client_bundle))
         {
-            // SSR copy only: client-context graph outside client bundle.
+            // SSR copy: client-context graph outside client bundle.
             const ctx = contextFor(bundle, env);
             const client_ctx = if (bundleIndex(config.client_bundle)) |cb|
                 contextFor(cb, null)
@@ -2924,6 +3180,12 @@ fn buildParsedModule(
             if (ctx != null and client_ctx != null and std.mem.eql(u8, ctx.?, client_ctx.?)) {
                 try assetTransform(index, bundle, env, file, .client);
             }
+        } else if (std.mem.eql(u8, config.bundles[bundle].name, config.client_bundle) and
+            (is_client or moduleImportsCss(index)))
+        {
+            // Client-bundle copy: same component rendering in
+            // the browser loads its styles itself.
+            try assetTransform(index, bundle, env, file, .client_bundle);
         }
     }
 
@@ -2950,6 +3212,7 @@ fn buildParsedModule(
     }
 
     try linkModule(index, bundle, env, file, chain);
+    try loadCssDeps(index, bundle, file, chain);
 }
 
 /// Scan a tree for generated placeholder literals, record them in
@@ -2968,12 +3231,13 @@ fn internPlaceholders(index: usize) BuildError!void {
         };
         const value = tree.string(lit.value);
         const placeholder: ?Placeholder = blk: {
-            const prefixes = [_]struct { prefix: []const u8, kind: enum { client_ref, server_ref, entries, deps, preload } }{
+            const prefixes = [_]struct { prefix: []const u8, kind: enum { client_ref, server_ref, entries, deps, preload, css_assets } }{
                 .{ .prefix = "jundle:client-reference:", .kind = .client_ref },
                 .{ .prefix = "jundle:server-reference:", .kind = .server_ref },
                 .{ .prefix = "jundle:client-entries:", .kind = .entries },
                 .{ .prefix = "jundle:client-entry-deps:", .kind = .deps },
                 .{ .prefix = "jundle:client-module-preload:", .kind = .preload },
+                .{ .prefix = "jundle:css-assets:", .kind = .css_assets },
             };
             for (prefixes) |entry| {
                 if (!std.mem.startsWith(u8, value, entry.prefix)) continue;
@@ -2993,6 +3257,7 @@ fn internPlaceholders(index: usize) BuildError!void {
                     .entries => .{ .client_entries = target },
                     .deps => .{ .client_entry_deps = target },
                     .preload => .{ .client_module_preload = target },
+                    .css_assets => .{ .css_assets = target },
                 };
             }
             break :blk null;
@@ -3542,12 +3807,32 @@ fn propsArg(tree: *ast.Tree, params: NodeIndex) BuildError!?[]const u8 {
     }
 }
 
+fn moduleImportsCss(index: usize) bool {
+    const module = modulePtr(index) orelse return false;
+    if (module.link_plan) |plan| {
+        for (plan.statics) |entry| {
+            if (entryIsCss(entry.spec, entry.resolved)) return true;
+        }
+        return false;
+    }
+    const tree = module.tree orelse return false;
+    for (bodyOf(tree)) |stmt| {
+        switch (tree.data(stmt)) {
+            .import_declaration => |decl| {
+                if (std.mem.endsWith(u8, nodeName(tree, decl.source), ".css")) return true;
+            },
+            else => {},
+        }
+    }
+    return false;
+}
+
 fn assetTransform(
     index: usize,
     bundle: usize,
     env: ?[]const u8,
     file: []const u8,
-    kind: enum { server_entry, client },
+    kind: enum { server_entry, client, client_bundle },
 ) BuildError!void {
     _ = bundle;
     _ = env;
@@ -3557,7 +3842,7 @@ fn assetTransform(
 
     // Uncollected capital export (client only).
     var uncollected = false;
-    if (kind == .client) {
+    if (kind == .client or kind == .client_bundle) {
         const records = modulePtr(index).?.records orelse try analyzeRecords(tree);
         for (records.exports) |record| {
             if (record.type_only) continue;
@@ -3566,6 +3851,9 @@ fn assetTransform(
             if (!collected.local_names.contains(name)) uncollected = true;
         }
     }
+    // Client-bundle modules importing CSS get a top-level
+    // style helper even without a collected component.
+    if (kind == .client_bundle and collected.components.len == 0) uncollected = true;
     if (collected.components.len == 0 and !uncollected) return;
     // Helper injection rewrites the tree: cached semantic
     // model/records no longer describe it.
@@ -3584,8 +3872,8 @@ fn assetTransform(
     switch (kind) {
         .server_entry => {
             try writer.print(
-                "import {{ preinitModule as __jundle_preinitModule_{s}, preloadModule as __jundle_preloadModule_{s} }} from \"react-dom\";\n",
-                .{ suffix, suffix },
+                "import {{ preinitModule as __jundle_preinitModule_{s}, preloadModule as __jundle_preloadModule_{s}, preinit as __jundle_preinitStyle_{s} }} from \"react-dom\";\n",
+                .{ suffix, suffix, suffix },
             );
             try writer.print(
                 "import {{ getNonceRef as __jundle_getNonceRef_{s} }} from {s};\n",
@@ -3601,17 +3889,24 @@ fn assetTransform(
                 },
             );
             try writer.print(
-                "  for (const dep of [{s}]) {{\n    __jundle_preloadModule_{s}(dep, {{ as: \"script\", nonce: ref.nonce }});\n  }}\n}}\n",
+                "  for (const dep of [{s}]) {{\n    __jundle_preloadModule_{s}(dep, {{ as: \"script\", nonce: ref.nonce }});\n  }}\n",
                 .{
                     try jsonStringLiteral(try std.fmt.allocPrint(alloc(), "jundle:client-entry-deps:{s}", .{key})),
                     suffix,
                 },
             );
-        },
-        .client => {
             try writer.print(
-                "import {{ preloadModule as __jundle_preloadModule_{s} }} from \"react-dom\";\n",
-                .{suffix},
+                "  for (const style of [{s}]) {{\n    __jundle_preinitStyle_{s}(style, {{ as: \"style\", precedence: \"default\", nonce: ref.nonce }});\n  }}\n}}\n",
+                .{
+                    try jsonStringLiteral(try std.fmt.allocPrint(alloc(), "jundle:css-assets:{s}", .{key})),
+                    suffix,
+                },
+            );
+        },
+        .client, .client_bundle => {
+            try writer.print(
+                "import {{ preloadModule as __jundle_preloadModule_{s}, preinit as __jundle_preinitStyle_{s} }} from \"react-dom\";\n",
+                .{ suffix, suffix },
             );
             if (collected.components.len > 0) {
                 try writer.print(
@@ -3624,9 +3919,16 @@ fn assetTransform(
                     .{suffix},
                 );
                 try writer.print(
-                    "  for (const chunk of [{s}]) {{\n    __jundle_preloadModule_{s}(chunk, {{ as: \"script\", nonce }});\n  }}\n}}\n",
+                    "  for (const chunk of [{s}]) {{\n    __jundle_preloadModule_{s}(chunk, {{ as: \"script\", nonce }});\n  }}\n",
                     .{
                         try jsonStringLiteral(try std.fmt.allocPrint(alloc(), "jundle:client-module-preload:{s}", .{key})),
+                        suffix,
+                    },
+                );
+                try writer.print(
+                    "  for (const style of [{s}]) {{\n    __jundle_preinitStyle_{s}(style, {{ as: \"style\", precedence: \"default\", nonce }});\n  }}\n}}\n",
+                    .{
+                        try jsonStringLiteral(try std.fmt.allocPrint(alloc(), "jundle:css-assets:{s}", .{key})),
                         suffix,
                     },
                 );
@@ -3634,9 +3936,16 @@ fn assetTransform(
             if (uncollected) {
                 try writer.print("function {s}TopLevel() {{\n", .{helper});
                 try writer.print(
-                    "  for (const chunk of [{s}]) {{\n    __jundle_preloadModule_{s}(chunk, {{ as: \"script\" }});\n  }}\n}}\n{s}TopLevel();\n",
+                    "  for (const chunk of [{s}]) {{\n    __jundle_preloadModule_{s}(chunk, {{ as: \"script\" }});\n  }}\n",
                     .{
                         try jsonStringLiteral(try std.fmt.allocPrint(alloc(), "jundle:client-module-preload:{s}", .{key})),
+                        suffix,
+                    },
+                );
+                try writer.print(
+                    "  for (const style of [{s}]) {{\n    __jundle_preinitStyle_{s}(style, {{ as: \"style\", precedence: \"default\" }});\n  }}\n}}\n{s}TopLevel();\n",
+                    .{
+                        try jsonStringLiteral(try std.fmt.allocPrint(alloc(), "jundle:css-assets:{s}", .{key})),
                         suffix,
                         helper,
                     },
@@ -4456,6 +4765,39 @@ fn setSpecifierLiteral(
     try setStringLiteral(tree, node, nodes.items[target].key);
 }
 
+/// Whether a link-plan entry targets CSS (resolved type, or
+/// a .css specifier when resolution was speculative-skipped).
+fn entryIsCss(spec: []const u8, resolved: ?Resolved) bool {
+    if (resolved) |r| return r.module_type == .css;
+    return std.mem.endsWith(u8, spec, ".css");
+}
+
+/// Load the client-bundle copy of a CSS import and record
+/// the asset association, client-entry style. Null when the
+/// importer already is the client bundle (its own copy is
+/// the asset) or no client bundle is configured.
+fn loadCssClientTarget(
+    index: usize,
+    bundle: usize,
+    spec: []const u8,
+    importer: []const u8,
+    resolved: ?Resolved,
+    chain: []const usize,
+    attrs: ImportAttrs,
+    order: usize,
+) BuildError!?usize {
+    const client_bundle = bundleIndex(config.client_bundle) orelse return null;
+    if (client_bundle == bundle) return null;
+    const target = if (resolved) |r|
+        try loadResolvedTarget(client_bundle, null, r, chain, attrs)
+    else
+        try resolveAndLoad(client_bundle, null, spec, importer, chain, attrs);
+    const target_module = modulePtr(target) orelse return null;
+    if (target_module.css == null) return null;
+    try recordCssImport(index, target, order);
+    return target;
+}
+
 fn linkModule(
     index: usize,
     bundle: usize,
@@ -4499,7 +4841,7 @@ fn linkModule(
     var strip: std.ArrayList(NodeIndex) = .empty;
 
     // Static import groups, in body order.
-    for (plan.statics) |entry| {
+    for (plan.statics, 0..) |entry, entry_order| {
         if (entry.all_type_only) {
             try strip.append(alloc(), entry.stmt);
             continue;
@@ -4513,6 +4855,29 @@ fn linkModule(
         const effective_env = entry.attrs.env orelse env;
         diag_context = .{ .file = file, .source = source, .span = entry.source_span };
         if (entry.resolved == null) try manifestGate(entry.spec, bundle, effective_env);
+        // CSS asset linking, like client-entry: the asset
+        // copy lives in the client bundle; a side-effect
+        // import from another bundle is erased there, a
+        // bindings import also gets a JS copy in this bundle
+        // (scoped class names for SSR).
+        var css_client_target: ?usize = null;
+        if (entryIsCss(entry.spec, entry.resolved)) {
+            css_client_target = try loadCssClientTarget(
+                index,
+                bundle,
+                entry.spec,
+                file,
+                entry.resolved,
+                chain,
+                entry.attrs,
+                entry_order,
+            );
+            if (css_client_target != null and entry.bindings.len == 0) {
+                diag_context = null;
+                try strip.append(alloc(), entry.stmt);
+                continue;
+            }
+        }
         const target = if (entry.resolved) |resolved|
             try loadResolvedTarget(bundle, effective_env, resolved, chain, entry.attrs)
         else
@@ -4543,6 +4908,7 @@ fn linkModule(
             .specifier = entry.spec,
             .bindings = entry.bindings,
             .phase = entry.phase,
+            .order = entry_order,
         });
     }
 
@@ -4561,6 +4927,18 @@ fn linkModule(
         // must gate here, as static entries do.
         if (entry.resolved == null)
             try manifestGate(entry.spec, bundle, entry.attrs.env orelse env);
+        if (entryIsCss(entry.spec, entry.resolved)) {
+            _ = try loadCssClientTarget(
+                index,
+                bundle,
+                entry.spec,
+                file,
+                entry.resolved,
+                chain,
+                entry.attrs,
+                std.math.maxInt(usize) / 2,
+            );
+        }
         const target = if (entry.resolved) |resolved|
             try loadResolvedTarget(bundle, entry.attrs.env orelse env, resolved, chain, entry.attrs)
         else
@@ -4608,6 +4986,18 @@ fn linkModule(
             diag_context = .{ .file = file, .source = source, .span = tree.span(entry.record_node) };
             if (entry.resolved == null)
                 try manifestGate(specifier, bundle, entry.attrs.env orelse env);
+            if (entryIsCss(specifier, entry.resolved)) {
+                _ = try loadCssClientTarget(
+                    index,
+                    bundle,
+                    specifier,
+                    file,
+                    entry.resolved,
+                    chain,
+                    entry.attrs,
+                    std.math.maxInt(usize) / 2,
+                );
+            }
             const target = if (entry.resolved) |resolved|
                 try loadResolvedTarget(bundle, entry.attrs.env orelse env, resolved, chain, entry.attrs)
             else
@@ -5291,6 +5681,9 @@ fn parentDir(dir: []const u8) []const u8 {
 /// field: it is the package boundary, and an outer package's
 /// declaration must not apply to this package's files.
 fn isSideEffectFree(index: usize) BuildError!bool {
+    if (modulePtr(index)) |module| {
+        if (module.css != null) return false;
+    }
     const analysis = (try getAnalysis(index)) orelse return true;
     if (analysis.side_effect_free) |cached| return cached;
     const file = nodes.items[index].file;
@@ -5998,6 +6391,26 @@ fn shake() BuildError!void {
         state.keep_modules[index].store(true, .release);
         try state.markModule(index);
         try state.markAllExports(index);
+    }
+
+    // CSS assets reachable from entries/server entries seed
+    // live like split points: side-effect CSS imports from
+    // non-client bundles have no graph edge to mark them.
+    for (config.bundles) |*bundle| {
+        for (bundle.entry_nodes.items) |entry| {
+            for (try collectCssAssets(entry)) |css_node| {
+                state.keep_modules[css_node].store(true, .release);
+                try state.markModule(css_node);
+                try state.markAllExports(css_node);
+            }
+        }
+        for (bundle.server_entries.items) |entry| {
+            for (try collectCssAssets(entry)) |css_node| {
+                state.keep_modules[css_node].store(true, .release);
+                try state.markModule(css_node);
+                try state.markAllExports(css_node);
+            }
+        }
     }
 
     {
@@ -8365,6 +8778,66 @@ fn generateManifestModules() BuildError!void {
     }
 }
 
+/// Client-bundle CSS asset nodes reachable from `root`, in
+/// DFS import order, deduped. Follows JS imports (merged with
+/// erased side-effect CSS associations by import position),
+/// client-entry associations, and cross-context references.
+/// @import deps are inlined into their importer's asset, so
+/// they are not listed separately.
+fn collectCssAssets(root: usize) BuildError![]const usize {
+    var result: std.ArrayList(usize) = .empty;
+    var seen = std.AutoHashMap(usize, void).init(alloc());
+    try visitCssAssets(root, &seen, &result);
+    return result.items;
+}
+
+fn visitCssAssets(
+    index: usize,
+    seen: *std.AutoHashMap(usize, void),
+    result: *std.ArrayList(usize),
+) BuildError!void {
+    if (seen.contains(index)) return;
+    try seen.put(index, {});
+    const node = nodes.items[index];
+    switch (node.kind) {
+        .client_entry, .server_entry => |target| {
+            try visitCssAssets(target, seen, result);
+            return;
+        },
+        .external => return,
+        .module => {},
+    }
+    const module = modulePtr(index).?;
+    if (module.dropped) return;
+    if (module.css != null) {
+        const client_bundle = bundleIndex(config.client_bundle);
+        if (client_bundle == null or node.bundle == client_bundle) {
+            try result.append(alloc(), index);
+        }
+        return;
+    }
+    if (module.reference_target) |target| {
+        try visitCssAssets(target, seen, result);
+    }
+    // Merge CSS associations and static JS imports by import
+    // position so asset order is DFS import order.
+    const css_list: []const CssImport = if (css_imports.get(index)) |list| list.items else &.{};
+    var css_at: usize = 0;
+    for (module.imports) |ref| {
+        if (ref.kind != .static) continue;
+        while (css_at < css_list.len and css_list[css_at].order <= ref.order) : (css_at += 1) {
+            try visitCssAssets(css_list[css_at].target, seen, result);
+        }
+        try visitCssAssets(ref.target, seen, result);
+    }
+    while (css_at < css_list.len) : (css_at += 1) {
+        try visitCssAssets(css_list[css_at].target, seen, result);
+    }
+    if (client_entry_imports.get(index)) |imports| {
+        for (imports.items) |target| try visitCssAssets(target, seen, result);
+    }
+}
+
 /// Client-entry chunks a server entry depends on, in discovery
 /// order: client-entry references imported by the server entry or
 /// anything it transitively imports (following cross-context
@@ -8535,6 +9008,19 @@ fn expandPlaceholders(index: usize, tree: *ast.Tree) BuildError!void {
                                     try clientEntryChunks(server_entry),
                                     false,
                                 ),
+                                .css_assets => |root| blk: {
+                                    var list: std.ArrayList([]const u8) = .empty;
+                                    for (try collectCssAssets(root)) |css_node| {
+                                        const css = modulePtr(css_node).?.css.?;
+                                        const asset_file = css.asset_file orelse continue;
+                                        try list.append(alloc(), try std.fmt.allocPrint(
+                                            alloc(),
+                                            "/{s}",
+                                            .{asset_file},
+                                        ));
+                                    }
+                                    break :blk list.items;
+                                },
                                 .client_module_preload => |target| blk: {
                                     const file = nodes.items[target].file;
                                     const client_chunk = clientChunkForFile(file) orelse
@@ -9690,6 +10176,201 @@ fn emitChunk(chunk_index: usize) BuildError!EmitResult {
     return .{ .map_file = map_file, .files = files.items };
 }
 
+// ---------------------------------------------------------------------
+// CSS asset generation
+//
+// Each client-bundle CSS module becomes one fingerprinted
+// .css asset. @import deps are inlined ahead of the importer
+// (DFS order, deduped per asset, conditions wrapped in
+// @media/@supports/@layer); external @imports are hoisted
+// verbatim. url() local/module specifiers are emitted as
+// fingerprinted asset files and rewritten relative to the
+// CSS asset; external URLs are left untouched. Class
+// scoping runs here, on final CSS after plugin transforms.
+// ---------------------------------------------------------------------
+
+const UrlResolveCtx = struct {
+    bundle: usize,
+    importer: []const u8,
+
+    fn resolve(ctx: *UrlResolveCtx, spec: []const u8) BuildError!?[]const u8 {
+        if (css_mod.isExternalUrl(spec)) return null;
+        var path = spec;
+        var suffix: []const u8 = "";
+        if (std.mem.indexOfAny(u8, spec, "?#")) |at| {
+            path = spec[0..at];
+            suffix = spec[at..];
+        }
+        if (path.len == 0) return null;
+        if (std.mem.startsWith(u8, path, "~")) path = path[1..];
+        const resolved = try resolveSpecifier(ctx.bundle, null, path, ctx.importer, .{});
+        if (resolved.external) return null;
+        for (url_assets.items) |asset| {
+            if (asset.bundle == ctx.bundle and
+                std.mem.eql(u8, asset.source_path, resolved.id))
+            {
+                return try std.fmt.allocPrint(alloc(), "./{s}{s}", .{ asset.file, suffix });
+            }
+        }
+        const contents = host.loadFileBytes(alloc(), config.root, resolved.id) orelse {
+            if (host.takeError()) |message| return fail("{s}", .{message});
+            return fail(
+                "Failed to load url() asset \"{s}\" referenced from {s}.",
+                .{ spec, ctx.importer },
+            );
+        };
+        const base = std.fs.path.basename(resolved.id);
+        const ext = if (std.mem.lastIndexOfScalar(u8, base, '.')) |dot|
+            base[dot..]
+        else
+            "";
+        const file = try std.fmt.allocPrint(
+            alloc(),
+            "{s}-{s}{s}",
+            .{ try replaceExt(resolved.id, ""), shortHash(contents), ext },
+        );
+        try url_assets.append(alloc(), .{
+            .source_path = resolved.id,
+            .bundle = ctx.bundle,
+            .file = file,
+            .contents = contents,
+        });
+        return try std.fmt.allocPrint(alloc(), "./{s}{s}", .{ file, suffix });
+    }
+};
+
+fn wrapCssCondition(condition: []const u8, body: []const u8) BuildError![]const u8 {
+    const cond = std.mem.trim(u8, condition, " \t\r\n");
+    if (cond.len == 0) return body;
+    if (std.ascii.startsWithIgnoreCase(cond, "supports(") or
+        std.ascii.startsWithIgnoreCase(cond, "supports ("))
+    {
+        // supports(...) may be followed by media conditions.
+        var depth: usize = 0;
+        var end: usize = cond.len;
+        for (cond, 0..) |c, i| {
+            if (c == '(') depth += 1;
+            if (c == ')') {
+                depth -= 1;
+                if (depth == 0) {
+                    end = i + 1;
+                    break;
+                }
+            }
+        }
+        const supports = cond[0..end];
+        const rest = std.mem.trim(u8, cond[end..], " \t\r\n");
+        const inner = if (rest.len > 0)
+            try std.fmt.allocPrint(alloc(), "@media {s} {{\n{s}\n}}\n", .{ rest, body })
+        else
+            body;
+        return std.fmt.allocPrint(alloc(), "@{s} {{\n{s}\n}}\n", .{ supports, inner });
+    }
+    if (std.ascii.startsWithIgnoreCase(cond, "layer")) {
+        const rest = std.mem.trim(u8, cond["layer".len..], " \t\r\n");
+        if (rest.len == 0) {
+            return std.fmt.allocPrint(alloc(), "@layer {{\n{s}\n}}\n", .{body});
+        }
+        // layer <name> [media...]: media after the name wraps inside.
+        const split = std.mem.indexOfAny(u8, rest, " \t\r\n") orelse rest.len;
+        const name = rest[0..split];
+        const media = std.mem.trim(u8, rest[split..], " \t\r\n");
+        const inner = if (media.len > 0)
+            try std.fmt.allocPrint(alloc(), "@media {s} {{\n{s}\n}}\n", .{ media, body })
+        else
+            body;
+        return std.fmt.allocPrint(alloc(), "@layer {s} {{\n{s}\n}}\n", .{ name, inner });
+    }
+    return std.fmt.allocPrint(alloc(), "@media {s} {{\n{s}\n}}\n", .{ cond, body });
+}
+
+fn renderCss(
+    index: usize,
+    visited: *std.AutoHashMap(usize, void),
+    external_imports: *std.ArrayList([]const u8),
+    asset_modules: *std.ArrayList([]const u8),
+) BuildError![]const u8 {
+    if (visited.contains(index)) return "";
+    try visited.put(index, {});
+    const node = nodes.items[index];
+    const module = modulePtr(index).?;
+    const css = module.css.?;
+    try asset_modules.append(alloc(), node.key);
+    const imports = css_mod.scanImports(alloc(), css.source) catch |err| return oom(err);
+    for (imports) |import| {
+        if (!css_mod.isExternalUrl(import.spec)) continue;
+        const statement = css.source[import.start..import.end];
+        var exists = false;
+        for (external_imports.items) |existing| {
+            if (std.mem.eql(u8, existing, statement)) exists = true;
+        }
+        if (!exists) try external_imports.append(alloc(), statement);
+    }
+    var out: std.ArrayList(u8) = .empty;
+    const writer = bufWriter(&out);
+    for (css.deps) |dep| {
+        const dep_css = try renderCss(dep.target, visited, external_imports, asset_modules);
+        if (dep_css.len == 0) continue;
+        try writer.writeAll(try wrapCssCondition(dep.condition, dep_css));
+        if (!std.mem.endsWith(u8, out.items, "\n")) try writer.writeByte('\n');
+    }
+    const body = css_mod.stripImports(alloc(), css.source, imports) catch |err| return oom(err);
+    var url_ctx = UrlResolveCtx{ .bundle = node.bundle.?, .importer = node.file };
+    var processed = css_mod.rewriteUrls(alloc(), body, &url_ctx, UrlResolveCtx.resolve) catch |err| switch (err) {
+        error.OutOfMemory => return oom(error.OutOfMemory),
+        error.BuildFailed => return error.BuildFailed,
+        else => return fail("Failed to rewrite url() references in {s}.", .{node.file}),
+    };
+    if (css.is_module) {
+        processed = css_mod.scopeClasses(alloc(), processed, node.file) catch |err| return oom(err);
+    }
+    try writer.writeAll(processed);
+    return out.items;
+}
+
+fn generateCssAssets() BuildError!void {
+    const client_bundle = bundleIndex(config.client_bundle);
+    for (nodes.items, 0..) |node, index| {
+        const module = modulePtr(index) orelse continue;
+        const css = module.css orelse continue;
+        if (module.dropped) continue;
+        if (client_bundle != null and node.bundle != client_bundle) continue;
+        var visited = std.AutoHashMap(usize, void).init(alloc());
+        var external_imports: std.ArrayList([]const u8) = .empty;
+        var asset_modules: std.ArrayList([]const u8) = .empty;
+        const rendered = try renderCss(index, &visited, &external_imports, &asset_modules);
+        var contents: std.ArrayList(u8) = .empty;
+        const writer = bufWriter(&contents);
+        for (external_imports.items) |statement| {
+            try writer.writeAll(statement);
+            try writer.writeByte('\n');
+        }
+        try writer.writeAll(rendered);
+        css.asset_file = try std.fmt.allocPrint(
+            alloc(),
+            "{s}-{s}.css",
+            .{ try replaceExt(node.file, ""), shortHash(contents.items) },
+        );
+        css.asset_modules = asset_modules.items;
+        // Stash contents on the module source side table via
+        // a parallel list keyed by node in css_asset_contents.
+        try css_asset_contents.append(alloc(), .{
+            .node = index,
+            .bundle = node.bundle.?,
+            .file = css.asset_file.?,
+            .contents = contents.items,
+        });
+    }
+}
+
+const CssAssetFile = struct {
+    node: usize,
+    bundle: usize,
+    file: []const u8,
+    contents: []const u8,
+};
+var css_asset_contents: std.ArrayList(CssAssetFile) = .empty;
+
 /// Server entry -> client chunk ids that page needs, deps first.
 /// Only client-bundle chunks are client assets; the server's own
 /// split-point chunk is a server-side dep, excluded.
@@ -9793,6 +10474,9 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
     node_by_key = std.StringHashMap(usize).init(alloc());
     node_by_key.ensureTotalCapacity(32768) catch {};
     client_entry_imports = std.AutoHashMap(usize, std.ArrayList(usize)).init(alloc());
+    css_imports = std.AutoHashMap(usize, std.ArrayList(CssImport)).init(alloc());
+    url_assets = .empty;
+    css_asset_contents = .empty;
     load_cache.reset();
     resolve_cache.reset();
     prepared_cache.reset();
@@ -9880,6 +10564,7 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
         defer profile.end(.chunk, start);
         try chunkAll();
     }
+    try generateCssAssets();
     emit_semantics = try alloc().alloc(?Semantic, nodes.items.len);
     @memset(emit_semantics, null);
     emit_root_scopes = try alloc().alloc(?ScopeId, nodes.items.len);
@@ -9924,6 +10609,26 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
         var flat: std.ArrayList(EmitFile) = .empty;
         for (emit_results) |result| {
             for (result.files) |file| try flat.append(alloc(), file);
+        }
+        for (css_asset_contents.items) |asset| {
+            try flat.append(alloc(), .{
+                .path = try std.fmt.allocPrint(
+                    alloc(),
+                    "{s}/{s}",
+                    .{ config.bundles[asset.bundle].out_dir, asset.file },
+                ),
+                .contents = asset.contents,
+            });
+        }
+        for (url_assets.items) |asset| {
+            try flat.append(alloc(), .{
+                .path = try std.fmt.allocPrint(
+                    alloc(),
+                    "{s}/{s}",
+                    .{ config.bundles[asset.bundle].out_dir, asset.file },
+                ),
+                .contents = asset.contents,
+            });
         }
         const WriteCtx = struct {
             files: []const EmitFile,
@@ -10000,6 +10705,59 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
             for (by_server_entry.get(entry) orelse &.{}, 0..) |chunk_id, j| {
                 if (j > 0) try writer.writeByte(',');
                 try jsonEscape(writer, chunk_id);
+            }
+            try writer.writeByte(']');
+        }
+        // CSS assets: every asset emitted into this bundle,
+        // plus per-entry asset ids in DFS import order.
+        try writer.writeAll("},\"cssAssets\":[");
+        var first_asset = true;
+        for (css_asset_contents.items) |asset| {
+            if (asset.bundle != bundle_idx) continue;
+            if (!first_asset) try writer.writeByte(',');
+            first_asset = false;
+            try writer.writeAll("{\"id\":");
+            try jsonEscape(writer, nodes.items[asset.node].key);
+            try writer.writeAll(",\"file\":");
+            try jsonEscape(writer, asset.file);
+            try writer.writeAll(",\"modules\":[");
+            const asset_css = modulePtr(asset.node).?.css.?;
+            for (asset_css.asset_modules, 0..) |module_key, i| {
+                if (i > 0) try writer.writeByte(',');
+                try jsonEscape(writer, module_key);
+            }
+            try writer.writeAll("]}");
+        }
+        try writer.writeAll("],\"cssAssetsByEntry\":{");
+        var entry_roots: std.ArrayList(usize) = .empty;
+        for (bundle.entry_nodes.items) |entry| try addUniqueUsize(&entry_roots, entry);
+        for (bundle.server_entries.items) |entry| try addUniqueUsize(&entry_roots, entry);
+        for (entry_roots.items, 0..) |entry, i| {
+            if (i > 0) try writer.writeByte(',');
+            try jsonEscape(writer, nodes.items[entry].key);
+            try writer.writeAll(":[");
+            var first_id = true;
+            for (try collectCssAssets(entry)) |css_node| {
+                const css = modulePtr(css_node).?.css.?;
+                if (css.asset_file == null) continue;
+                if (!first_id) try writer.writeByte(',');
+                first_id = false;
+                try jsonEscape(writer, nodes.items[css_node].key);
+            }
+            try writer.writeByte(']');
+        }
+        try writer.writeAll("},\"cssAssetsByServerEntry\":{");
+        for (bundle.server_entries.items, 0..) |entry, i| {
+            if (i > 0) try writer.writeByte(',');
+            try jsonEscape(writer, nodes.items[entry].key);
+            try writer.writeAll(":[");
+            var first_id = true;
+            for (try collectCssAssets(entry)) |css_node| {
+                const css = modulePtr(css_node).?.css.?;
+                if (css.asset_file == null) continue;
+                if (!first_id) try writer.writeByte(',');
+                first_id = false;
+                try jsonEscape(writer, nodes.items[css_node].key);
             }
             try writer.writeByte(']');
         }

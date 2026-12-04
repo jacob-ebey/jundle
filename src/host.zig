@@ -159,6 +159,27 @@ pub fn openDirAbsolute(path: []const u8) ?std.Io.Dir {
 /// Kind of `sub_path` under `dir` (following symlinks), or
 /// null on any failure. Direct fstatat on POSIX.
 pub fn statKindAt(dir: std.Io.Dir, sub_path: []const u8) ?std.Io.File.Kind {
+    if (is_posix and @import("builtin").os.tag == .linux) {
+        var path_buf: [std.posix.PATH_MAX]u8 = undefined;
+        if (sub_path.len >= path_buf.len) return null;
+        @memcpy(path_buf[0..sub_path.len], sub_path);
+        path_buf[sub_path.len] = 0;
+        var stat: std.os.linux.Statx = undefined;
+        const rc = std.os.linux.statx(
+            dir.handle,
+            path_buf[0..sub_path.len :0],
+            0,
+            .{ .TYPE = true },
+            &stat,
+        );
+        if (std.posix.errno(rc) != .SUCCESS) return null;
+        return switch (stat.mode & std.posix.S.IFMT) {
+            std.posix.S.IFREG => .file,
+            std.posix.S.IFDIR => .directory,
+            std.posix.S.IFLNK => .sym_link,
+            else => .unknown,
+        };
+    }
     if (is_posix) {
         var path_buf: [std.posix.PATH_MAX]u8 = undefined;
         if (sub_path.len >= path_buf.len) return null;
@@ -185,7 +206,7 @@ pub fn statKindAt(dir: std.Io.Dir, sub_path: []const u8) ?std.Io.File.Kind {
 
 /// Canonical path via libc realpath on POSIX.
 pub fn realPathAlloc(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
-    if (is_posix) {
+    if (is_posix and @import("builtin").os.tag != .linux) {
         var path_buf: [std.posix.PATH_MAX]u8 = undefined;
         if (path.len >= path_buf.len) return error.NameTooLong;
         @memcpy(path_buf[0..path.len], path);
@@ -743,6 +764,16 @@ fn rootDir(root: []const u8) ?std.Io.Dir {
 /// residual path work, cumulative across discovery threads
 /// (so it can exceed wall time; it is not host RPC).
 pub fn loadFile(allocator: std.mem.Allocator, root: []const u8, path: []const u8) ?[]const u8 {
+    return loadFileImpl(allocator, root, path, true);
+}
+
+/// Binary variant for CSS url() assets: no lossy UTF-8 pass,
+/// so fonts/images survive byte-for-byte.
+pub fn loadFileBytes(allocator: std.mem.Allocator, root: []const u8, path: []const u8) ?[]const u8 {
+    return loadFileImpl(allocator, root, path, false);
+}
+
+fn loadFileImpl(allocator: std.mem.Allocator, root: []const u8, path: []const u8, lossy: bool) ?[]const u8 {
     const start = profile.begin();
     defer profile.end(.file_load, start);
     if (std.mem.indexOfScalar(u8, path, 0) != null) return null;
@@ -777,6 +808,7 @@ pub fn loadFile(allocator: std.mem.Allocator, root: []const u8, path: []const u8
         },
     };
     profile.addBytes(.file_load, data.len);
+    if (!lossy) return data;
     profile.addBytes(.file_load_utf8, data.len);
     const utf8_start = profile.begin();
     defer profile.end(.file_load_utf8, utf8_start);

@@ -3,7 +3,7 @@
 //! Semantics match the previous host configuration
 //! (`ResolverFactory({ conditionNames, moduleType: true,
 //! tsconfig: "auto" })` with oxc defaults) unless noted:
-//! - extensions default `[".js", ".json", ".node"]`, probed in
+//! - extensions default `[".js", ".json", ".node", ".css"]`, probed in
 //!   order for extensionless (and extensioned) file requests;
 //! - mainFields default `["main"]` (`module`/`browser` are only
 //!   consulted when configured; a non-string field value such as a
@@ -72,7 +72,7 @@ const profile = @import("profile.zig");
 const Allocator = std.mem.Allocator;
 const Json = std.json.Value;
 
-pub const ModuleType = enum { module, commonjs, json, wasm, addon, text, external };
+pub const ModuleType = enum { module, commonjs, json, wasm, addon, text, css, external };
 
 pub const Alias = struct {
     from: []const u8,
@@ -101,7 +101,7 @@ pub const TsConfigPaths = struct {
 
 pub const Options = struct {
     conditions: []const []const u8,
-    extensions: []const []const u8 = &.{ ".js", ".json", ".node" },
+    extensions: []const []const u8 = &.{ ".js", ".json", ".node", ".css" },
     main_fields: []const []const u8 = &.{"main"},
     alias: []const Alias = &.{},
 };
@@ -1581,6 +1581,18 @@ pub const Resolver = struct {
                     return found;
                 }
             }
+            // CSS-only packages declare "style" instead of a JS
+            // entry; consulted only after the configured
+            // mainFields miss, so a package with both keeps its
+            // JS entry for bare imports.
+            if (pkg.stringField("style")) |value| {
+                if (value.len > 0) {
+                    const candidate = try self.join(&.{ dir, value });
+                    if (try self.loadAsFileOrDir(options, candidate, depth + 1)) |found| {
+                        return found;
+                    }
+                }
+            }
         }
         const index = try self.join(&.{ dir, "index" });
         if (try self.statKindFile(index) == .file) return try self.canonical(index);
@@ -2321,6 +2333,7 @@ pub const Resolver = struct {
             return .commonjs;
         }
         if (std.mem.eql(u8, ext, "json")) return .json;
+        if (std.mem.eql(u8, ext, "css")) return .css;
         if (std.mem.eql(u8, ext, "wasm")) return .wasm;
         if (std.mem.eql(u8, ext, "node")) return .addon;
         // `.mjs`/`.mts` and everything else.

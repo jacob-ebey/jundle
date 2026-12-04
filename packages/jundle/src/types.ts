@@ -10,7 +10,7 @@ export type ResolutionConfig = {
   externals?: (string | RegExp)[];
   /**
    * Extensions probed, in order, for extensionless file requests.
-   * Defaults to `[".js", ".json", ".node"]`.
+   * Defaults to `[".js", ".json", ".node", ".css"]`.
    */
   extensions?: string[];
   /**
@@ -161,10 +161,13 @@ export type JundlePlugin = {
   ): ResolveResult | null | undefined | Promise<ResolveResult | null | undefined>;
   load?(id: string, moduleType: ModuleType | undefined): Promise<LoadResult | null | undefined>;
   /**
-   * Transform a module. Content arrives as a parsed SourceFile
-   * (AST-first: core parses once); return source text or a
-   * SourceFile. A returned SourceFile may have a stale semantic
-   * model — core reanalyzes once before linking.
+   * Transform a module. Content arrives as source text (CSS
+   * modules arrive as CSS text with moduleType "css"); return
+   * source text or a SourceFile. Returning moduleType "css"
+   * continues to CSS extraction/scoping; returning "module"
+   * takes over the module entirely. A returned SourceFile may
+   * have a stale semantic model — core reanalyzes once before
+   * linking.
    */
   transform?(
     moduleType: ModuleType,
@@ -212,7 +215,15 @@ export type JundlePlugin = {
   ) => boolean | null | undefined | Promise<boolean | null | undefined>;
 };
 
-export type ModuleType = "module" | "commonjs" | "json" | "wasm" | "addon" | "text" | "external";
+export type ModuleType =
+  | "module"
+  | "commonjs"
+  | "json"
+  | "wasm"
+  | "addon"
+  | "text"
+  | "css"
+  | "external";
 
 export type ResolveResult = {
   external: boolean;
@@ -307,9 +318,28 @@ export type ChunkManifestEntry = {
   clientEntryPoints: string[];
 };
 
+export type CssAssetManifestEntry = {
+  /** Canonical module key of the CSS module. */
+  id: string;
+  /** Fingerprinted output path, relative to the bundle's output directory. */
+  file: string;
+  /** Canonical module keys whose CSS is inlined into this asset (@import closure). */
+  modules: string[];
+};
+
 export type BundleManifest = {
   outDir: string;
   chunks: ChunkManifestEntry[];
+  /** Extracted CSS assets emitted into this bundle, in module order. */
+  cssAssets: CssAssetManifestEntry[];
+  /**
+   * Entry (canonical module key) -> CSS asset ids that entry
+   * needs, in DFS import order, deduped. Covers bundle entries
+   * and server entries.
+   */
+  cssAssetsByEntry: Record<string, string[]>;
+  /** Server entry (canonical module key) -> CSS asset ids, same order. */
+  cssAssetsByServerEntry: Record<string, string[]>;
   /**
    * Server entry (canonical module key) -> the client chunk ids that
    * page needs loaded, in load order (entry-point chunks first).
