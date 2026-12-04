@@ -2562,7 +2562,10 @@ fn getAnalysis(index: usize) BuildError!?*Analysis {
         var target: ?usize = null;
         for (module.imports) |ref| {
             if (ref.kind != .dynamic) continue;
-            if (!std.mem.eql(u8, ref.specifier, specifier)) continue;
+            // The record specifier is the literal as linked: the
+            // graph key for internal targets, original for external.
+            if (!std.mem.eql(u8, ref.specifier, specifier) and
+                !std.mem.eql(u8, nodes.items[ref.target].key, specifier)) continue;
             if (seen == nth) {
                 target = ref.target;
                 break;
