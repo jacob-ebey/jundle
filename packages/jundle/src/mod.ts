@@ -62,10 +62,7 @@ function canonicalPath(file: string): string {
 
 /** Root-relative, `/`-separated path for the Zig core. */
 function rootRelativePath(root: string, file: string): string {
-  return path
-    .relative(root, canonicalPath(file))
-    .split(path.sep)
-    .join("/");
+  return path.relative(root, canonicalPath(file)).split(path.sep).join("/");
 }
 
 /**
@@ -152,23 +149,36 @@ function readTsConfigFile(file: string): TsConfig | null {
   }
 }
 
-function resolveExtends(root: string, fromDir: string, spec: string): string | null {
-  const candidates = spec.startsWith(".") || path.isAbsolute(spec)
-    ? [path.resolve(fromDir, spec)]
-    : (() => {
-        const req = createRequire(path.join(root, "package.json"));
-        const found: string[] = [];
-        for (const candidate of [spec, `${spec}.json`, `${spec}/tsconfig.json`]) {
-          try {
-            found.push(req.resolve(candidate));
-          } catch {
-            // try next candidate
+function resolveExtends(
+  root: string,
+  fromDir: string,
+  spec: string,
+): string | null {
+  const candidates =
+    spec.startsWith(".") || path.isAbsolute(spec)
+      ? [path.resolve(fromDir, spec)]
+      : (() => {
+          const req = createRequire(path.join(root, "package.json"));
+          const found: string[] = [];
+          for (const candidate of [
+            spec,
+            `${spec}.json`,
+            `${spec}/tsconfig.json`,
+          ]) {
+            try {
+              found.push(req.resolve(candidate));
+            } catch {
+              // try next candidate
+            }
           }
-        }
-        return found;
-      })();
+          return found;
+        })();
   for (const candidate of candidates) {
-    for (const file of [candidate, `${candidate}.json`, path.join(candidate, "tsconfig.json")]) {
+    for (const file of [
+      candidate,
+      `${candidate}.json`,
+      path.join(candidate, "tsconfig.json"),
+    ]) {
       if (fs.existsSync(file) && fs.statSync(file).isFile()) return file;
     }
   }
@@ -199,7 +209,7 @@ function readEsModuleInterop(root: string): boolean {
       const resolved = resolveExtends(root, path.dirname(file), spec);
       if (resolved) options = { ...options, ...visit(resolved) };
     }
-    return { ...options, ...(config.compilerOptions ?? {}) };
+    return { ...options, ...config.compilerOptions };
   };
   const options = visit(path.join(root, "tsconfig.json"));
   return options.esModuleInterop === true;
@@ -394,8 +404,7 @@ export async function build(
       );
     };
     const respondError = (error: unknown) => {
-      const message =
-        error instanceof Error ? error.message : String(error);
+      const message = error instanceof Error ? error.message : String(error);
       child.stdin.write(encodeFrame("e", [message]));
     };
 
@@ -534,7 +543,9 @@ export async function build(
           try {
             pluginResult = await plugin.resolve?.(
               args.request,
-              args.importer ? coreIdToHook(root, args.importer, virtualIds) : undefined,
+              args.importer
+                ? coreIdToHook(root, args.importer, virtualIds)
+                : undefined,
             );
           } catch (error) {
             throw new Error(
@@ -675,9 +686,11 @@ export async function build(
           at += fieldLen;
         }
         const frame = { tag: String.fromCharCode(payload[0]), fields };
-        queue = queue.then(() => handle(frame)).catch((error: unknown) => {
-          fail(error instanceof Error ? error : new Error(String(error)));
-        });
+        queue = queue
+          .then(() => handle(frame))
+          .catch((error: unknown) => {
+            fail(error instanceof Error ? error : new Error(String(error)));
+          });
       }
     });
 
