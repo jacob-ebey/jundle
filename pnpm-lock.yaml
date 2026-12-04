@@ -9,6 +9,12 @@ catalogs:
     '@hono/node-server':
       specifier: ^2.1.11
       version: 2.1.11
+    '@iconify-icons/material-symbols':
+      specifier: ^2.0.5
+      version: 2.0.11
+    '@iconify/react':
+      specifier: ^6.0.2
+      version: 6.0.4
     '@tsconfig/node-ts':
       specifier: 23.6.5
       version: 23.6.5
@@ -55,6 +61,24 @@ catalogs:
 importers:
 
   .: {}
+
+  benches/react-10000:
+    dependencies:
+      '@iconify-icons/material-symbols':
+        specifier: 'catalog:'
+        version: 2.0.11
+      '@iconify/react':
+        specifier: 'catalog:'
+        version: 6.0.4(react@19.3.1)
+      jundle:
+        specifier: workspace:*
+        version: link:../../packages/jundle
+      react:
+        specifier: 'catalog:'
+        version: 19.3.1
+      react-dom:
+        specifier: 'catalog:'
+        version: 19.3.1(react@19.3.1)
 
   fixture:
     dependencies:
@@ -187,6 +211,17 @@ packages:
     engines: {node: '>=20'}
     peerDependencies:
       hono: ^4 || ^5.0.0-0
+
+  '@iconify-icons/material-symbols@2.0.11':
+    resolution: {integrity: sha512-nqlHH2Ca+grSy9Mc/uO5hPSiTdk2M/o0w41kA3Zxzqjq/l/6YorMxeMfJxuTYZjW2WAMZTVqVrr84iLMVihB4g==}
+
+  '@iconify/react@6.0.4':
+    resolution: {integrity: sha512-7nKd1eF52E1QGIl46eDWfMNPuTQHUxsXoK2Evgtu5jr386jCWTuWFLHM9vfsTNbUcKp+uq6ao+3skNUalDhH/w==}
+    peerDependencies:
+      react: '>=18.0.0'
+
+  '@iconify/types@2.0.0':
+    resolution: {integrity: sha512-+wluvCrRhXrhyOmRDJ3q8mux9JkKy5SJ/v8ol2tu4FVjyYvtEzkc/3pK15ET6RKg4b4w4BmTk1+gsCUhf21Ykg==}
 
   '@jridgewell/gen-mapping@0.3.13':
     resolution: {integrity: sha512-2kkt/7niJ6MgEPxF0bYdQ6etZaA+fQvDcLKckhy1yIQOzaoKjBBjSj63/aLVjYE3qhRt5dvM+uUyfCg6UKCBbA==}
@@ -540,6 +575,17 @@ snapshots:
   '@hono/node-server@2.1.11(hono@4.13.23)':
     dependencies:
       hono: 4.13.23
+
+  '@iconify-icons/material-symbols@2.0.11':
+    dependencies:
+      '@iconify/types': 2.0.0
+
+  '@iconify/react@6.0.4(react@19.3.1)':
+    dependencies:
+      '@iconify/types': 2.0.0
+      react: 19.3.1
+
+  '@iconify/types@2.0.0': {}
 
   '@jridgewell/gen-mapping@0.3.13':
     dependencies:

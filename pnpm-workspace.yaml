@@ -1,5 +1,6 @@
 packages:
   - fixture
+  - benches/*
   - packages/*
 catalog:
   "@tsconfig/node-ts": "23.6.5"
@@ -15,5 +16,7 @@ catalog:
   rsc-html-stream: 0.0.8
   client-only: "0.0.1"
   server-only: "0.0.1"
+  "@iconify-icons/material-symbols": "^2.0.5"
+  "@iconify/react": "^6.0.2"
   hono: ^4.13.23
   "@hono/node-server": ^2.1.11

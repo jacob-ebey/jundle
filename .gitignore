@@ -7,3 +7,5 @@ dist/
 packages/jundle-*/jundle
 packages/jundle-*/jundle.exe
 packages/jundle-*/.zig-out/
+
+benches/*/dist/

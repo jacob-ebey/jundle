@@ -1,0 +1,16 @@
+{
+  "dependencies": {
+    "@iconify-icons/material-symbols": "catalog:",
+    "@iconify/react": "catalog:",
+    "jundle": "workspace:*",
+    "react": "catalog:",
+    "react-dom": "catalog:"
+  },
+  "name": "react-10000",
+  "private": true,
+  "scripts": {
+    "bench": "node run.mjs",
+    "bundle": "node build.mjs"
+  },
+  "type": "module"
+}
