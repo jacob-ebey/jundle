@@ -8,36 +8,57 @@
   "type": "module",
   "exports": {
     "./client": {
-      "browser": "./src/client.browser.ts",
-      "edge": "./src/client.edge.ts",
-      "node": "./src/client.node.ts",
-      "default": "./src/client.browser.ts"
+      "types": "./dist/client.browser.d.ts",
+      "browser": "./dist/client.browser.js",
+      "edge": "./dist/client.edge.js",
+      "node": "./dist/client.node.js",
+      "default": "./dist/client.browser.js"
     },
     "./client.browser": {
-      "default": "./src/client.browser.ts"
+      "types": "./dist/client.browser.d.ts",
+      "default": "./dist/client.browser.js"
     },
     "./client.edge": {
-      "default": "./src/client.edge.ts"
+      "types": "./dist/client.edge.d.ts",
+      "default": "./dist/client.edge.js"
     },
     "./client.node": {
-      "default": "./src/client.node.ts"
+      "types": "./dist/client.node.d.ts",
+      "default": "./dist/client.node.js"
     },
     "./server": {
-      "browser": "./src/server.browser.ts",
-      "edge": "./src/server.edge.ts",
-      "node": "./src/server.node.ts",
-      "default": "./src/server.browser.ts"
+      "types": "./dist/server.edge.d.ts",
+      "browser": "./dist/server.browser.js",
+      "edge": "./dist/server.edge.js",
+      "node": "./dist/server.node.js",
+      "default": "./dist/server.browser.js"
     },
     "./server.browser": {
-      "default": "./src/server.browser.ts"
+      "types": "./dist/server.browser.d.ts",
+      "default": "./dist/server.browser.js"
     },
     "./server.edge": {
-      "default": "./src/server.edge.ts"
+      "types": "./dist/server.edge.d.ts",
+      "default": "./dist/server.edge.js"
     },
     "./server.node": {
-      "default": "./src/server.node.ts"
+      "types": "./dist/server.node.d.ts",
+      "default": "./dist/server.node.js"
     },
     "./package.json": "./package.json"
+  },
+  "scripts": {
+    "build": "tsc"
+  },
+  "devDependencies": {
+    "@tsconfig/node-ts": "catalog:",
+    "@tsconfig/node26": "catalog:",
+    "@types/node": "catalog:",
+    "@types/react": "catalog:",
+    "@types/react-dom": "catalog:",
+    "jundle": "workspace:",
+    "react-server-dom-webpack": "catalog:",
+    "typescript": "catalog:"
   },
   "peerDependencies": {
     "react": "catalog:",

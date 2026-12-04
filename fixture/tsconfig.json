@@ -1,0 +1,9 @@
+{
+  "extends": ["@tsconfig/node26/tsconfig.json", "@tsconfig/node-ts/tsconfig.json"],
+  "include": ["./src"],
+  "compilerOptions": {
+    "lib": ["DOM"],
+    "jsx": "react-jsx",
+    "noEmit": true
+  }
+}

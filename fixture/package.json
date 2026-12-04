@@ -3,7 +3,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "bundle": "node build.js"
+    "bundle": "node build.js",
+    "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "jundle": "workspace:*",
@@ -15,5 +16,13 @@
     "server-only": "catalog:",
     "hono": "catalog:",
     "@hono/node-server": "catalog:"
+  },
+  "devDependencies": {
+    "@tsconfig/node-ts": "catalog:",
+    "@tsconfig/node26": "catalog:",
+    "@types/node": "catalog:",
+    "@types/react": "catalog:",
+    "@types/react-dom": "catalog:",
+    "typescript": "catalog:"
   }
 }

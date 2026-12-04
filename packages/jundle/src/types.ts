@@ -1,0 +1,308 @@
+// Public API types, matching jundle-js. Graph/chunk internals live
+// in the Zig core; these are the shapes crossing the host boundary.
+export type SourceFile = unknown;
+export type ModuleKey = string;
+export type ExportRef = { name: string | null; kind: string; local: string | null };
+export type UnifiedGraph = unknown;
+
+export type ResolutionConfig = {
+  conditions?: string[];
+  externals?: (string | RegExp)[];
+  /**
+   * The resolution context this scope belongs to, e.g. "react-server" or
+   * "react-client". The root graph's context comes from the bundle's
+   * `resolution`; an environment's from its own entry (inheriting the
+   * bundle's when absent). Directives route modules between contexts:
+   * a "use client" module imported from a server context is built in the
+   * matching client-context subgraph, and vice versa for "use server".
+   */
+  context?: string;
+};
+
+export type GraphConfig = {
+  environments?: Record<string, ResolutionConfig>;
+  resolution?: ResolutionConfig;
+};
+
+export type EntryConfig = {
+  request: string;
+  environment?: string;
+};
+
+type Platform = "browser" | "cloudflare" | "neutral" | "node";
+
+export type BundleConfig = {
+  entries?: (EntryConfig | string)[];
+  graph?: GraphConfig;
+  platform?: Platform;
+  /**
+   * Inline define replacements for this bundle, e.g.
+   * `{ "process.env.NODE_ENV": '"production"' }`. Values are
+   * expressions. When the platform is not "node",
+   * `process.env.NODE_ENV` defaults to `"production"` unless
+   * provided here.
+   */
+  define?: Record<string, string>;
+  /** Output directory for this bundle's chunks. Overrides `output.dir`. */
+  outDir?: string;
+  /**
+   * Source maps for this bundle. Overrides `output.sourceMaps`.
+   * Defaults to off for browser-platform bundles, on otherwise.
+   */
+  sourceMaps?: boolean | "inline";
+};
+
+export type TreeshakeConfig = {
+  /**
+   * Whether modules have side effects. A boolean applies to every module;
+   * a function decides per module id. Overrides the `moduleSideEffects`
+   * plugin hook and `package.json` "sideEffects". Defaults to AST analysis
+   * (+ `package.json` "sideEffects").
+   */
+  moduleSideEffects?: boolean | ((id: string) => boolean);
+};
+
+export type OutputConfig = {
+  /** Output directory. Defaults to "dist" (relative to `root`). */
+  dir?: string;
+  /** ESM only, ever. CJS is converted to ESM by a plugin before the core. */
+  format?: "esm";
+  /**
+   * Source maps: `true` writes an external `.map` file per chunk,
+   * `"inline"` embeds the map, `false` disables them. On by default,
+   * except browser-platform bundles default to off; a bundle's own
+   * `sourceMaps` overrides this.
+   */
+  sourceMaps?: boolean | "inline";
+  /** Override a chunk's file name. Defaults to entry/module/owner naming. */
+  chunkFileNames?: (chunk: Chunk) => string;
+};
+
+export type JundleConfig = {
+  bundles?: Record<string, BundleConfig>;
+  clientBundle?: string;
+  /** The bundle whose root graph is the server context. Defaults to "node". */
+  serverBundle?: string;
+  plugins?: (JundlePlugin | false | null | undefined)[];
+  root?: string;
+  /** Tree-shaking. On by default in build mode; `false` disables it. */
+  treeshake?: boolean | TreeshakeConfig;
+  output?: OutputConfig;
+};
+
+/**
+ * Input to a cross-context transform hook. `target` is the split point:
+ * the real module, built in the matching-context subgraph. `exports` are
+ * the real module's exports, which the generated reference must provide.
+ * `fromContext` is the importing graph's context, `toContext` the
+ * module's own context.
+ */
+export type CrossContextTransformArgs = {
+  id: string;
+  target: ModuleKey;
+  exports: ExportRef[];
+  /** The importing graph's context. Undefined when it has none configured. */
+  fromContext: string | undefined;
+  toContext: string;
+  bundleName: string;
+};
+
+/**
+ * Input to the server-module transform hook. `key` is the module's own
+ * key (its canonical identity); `content` is its source after the
+ * regular plugin transforms; `exports` are its exports — exported name,
+ * kind, the local binding each comes from (null for re-exports and
+ * anonymous defaults), and whether it is type-only — from the parsed
+ * AST (not yet linked, so re-exports have no `from` here).
+ */
+export type ServerModuleTransformArgs = {
+  id: string;
+  key: ModuleKey;
+  content: string | Uint8Array;
+  exports: {
+    name: string | null;
+    kind: string;
+    local: string | null;
+    typeOnly: boolean;
+  }[];
+  context: string;
+  bundleName: string;
+};
+
+export type JundlePlugin = {
+  name: string;
+  config?(
+    userConfig: JundleConfig,
+  ): JundleConfig | null | undefined | Promise<JundleConfig | null | undefined>;
+  resolve?(
+    request: string,
+    importer?: string,
+    attributes?: Record<string, unknown>,
+  ): ResolveResult | null | undefined | Promise<ResolveResult | null | undefined>;
+  load?(id: string, moduleType: ModuleType | undefined): Promise<LoadResult | null | undefined>;
+  /**
+   * Transform a module. Content arrives as a parsed SourceFile
+   * (AST-first: core parses once); return source text or a
+   * SourceFile. A returned SourceFile may have a stale semantic
+   * model — core reanalyzes once before linking.
+   */
+  transform?(
+    moduleType: ModuleType,
+    content: string | Uint8Array | SourceFile,
+    id: string,
+    environment: string | undefined,
+    bundleName: string,
+  ): TransformResult | null | undefined | Promise<TransformResult | null | undefined>;
+  /**
+   * Generate the module the importing (server-context) graph gets for a
+   * "use client" module. The real module lives at `target` (a code split
+   * point); the generated reference is what the server graph imports.
+   * Return null to leave a bare reference node instead.
+   */
+  transformClientModuleForServerGraph?: (
+    args: CrossContextTransformArgs,
+  ) => TransformResult | null | undefined | Promise<TransformResult | null | undefined>;
+  /**
+   * Generate the module the importing (client-context) graph gets for a
+   * "use server" module. Symmetric to transformClientModuleForServerGraph.
+   */
+  transformServerModuleForClientGraph?: (
+    args: CrossContextTransformArgs,
+  ) => TransformResult | null | undefined | Promise<TransformResult | null | undefined>;
+  /**
+   * Transform a "use server" module built in a server-context graph, in
+   * place: the module stays in the server graph, under the same key, but
+   * its content is replaced by the hook's result. This is where a
+   * framework registers the module's exports as server references, so
+   * they can be called from a client graph. Fires only when the graph's
+   * context is the server context; without any contexts configured it
+   * never fires. Return null to leave the module untransformed.
+   */
+  transformServerModuleForServerGraph?: (
+    args: ServerModuleTransformArgs,
+  ) => TransformResult | null | undefined | Promise<TransformResult | null | undefined>;
+  /**
+   * Whether a module has side effects. The first plugin to return a
+   * non-null value decides. Config `treeshake.moduleSideEffects` takes
+   * precedence over this hook; `package.json` "sideEffects" and AST
+   * analysis are the fallbacks. Return null to defer to the next plugin.
+   */
+  moduleSideEffects?: (
+    id: string,
+  ) => boolean | null | undefined | Promise<boolean | null | undefined>;
+};
+
+export type ModuleType = "module" | "commonjs" | "json" | "wasm" | "addon" | "text" | "external";
+
+export type ResolveResult = {
+  external: boolean;
+  id: string;
+  moduleType: ModuleType;
+};
+
+export type LoadResult = {
+  content: string | Uint8Array;
+  moduleType: ModuleType;
+};
+
+export type TransformResult = {
+  /**
+   * Transformed content: source text, or a parsed yuku SourceFile.
+   * An AST result skips the print/reparse round trip through source.
+   * A transform may return a mutated SourceFile without reanalyzing
+   * it: the graph builder reanalyzes once, after all transforms,
+   * before linking. A transform that needs a current semantic model
+   * of an earlier transform's output reanalyzes it itself.
+   */
+  content: string | Uint8Array | SourceFile;
+  moduleType: ModuleType;
+};
+
+export type ResolvedBundle = {
+  entries: EntryConfig[];
+  graph: GraphConfig;
+  platform: Platform;
+  define: Record<string, string>;
+  sourceMaps: boolean | "inline";
+  /** Resolved output directory for this bundle, when `outDir` is set. */
+  outDir?: string;
+};
+
+export type ResolvedTreeshake = {
+  enabled: boolean;
+  moduleSideEffects?: boolean | ((id: string) => boolean);
+};
+
+export type ResolvedOutput = {
+  dir: string;
+  sourceMaps: boolean | "inline";
+  chunkFileNames?: (chunk: Chunk) => string;
+};
+
+export type ResolvedConfig = {
+  bundles: Record<string, ResolvedBundle>;
+  clientBundle: string;
+  serverBundle: string;
+  plugins: JundlePlugin[];
+  root: string;
+  treeshake: ResolvedTreeshake;
+  output: ResolvedOutput;
+};
+
+/**
+ * One emitted chunk. `staticDeps` / `dynamicDeps` are chunk ids; the
+ * chunk graph is a DAG over static deps (cycles share a chunk, so no
+ * static cycle can exist between chunks).
+ */
+export type Chunk = {
+  id: string;
+  name: string;
+  bundle: string;
+  modules: ModuleKey[];
+  staticDeps: string[];
+  dynamicDeps: string[];
+  isEntry: boolean;
+  isSplitPoint: boolean;
+  /**
+   * The server entries (canonical module keys) this chunk serves, when
+   * it is client-side: the split points it contains or shares are members
+   * of those server entries' client entry points.
+   */
+  clientEntryPoints: string[];
+};
+
+export type ChunkManifestEntry = {
+  id: string;
+  name: string;
+  /** Output path, relative to the bundle's output directory. */
+  file: string;
+  /** External `.map` file, relative to the bundle's output directory. */
+  mapFile: string | null;
+  /** Canonical module keys in the chunk, in emission order. */
+  modules: string[];
+  staticDeps: string[];
+  dynamicDeps: string[];
+  isEntry: boolean;
+  isSplitPoint: boolean;
+  clientEntryPoints: string[];
+};
+
+export type BundleManifest = {
+  outDir: string;
+  chunks: ChunkManifestEntry[];
+  /**
+   * Server entry (canonical module key) -> the client chunk ids that
+   * page needs loaded, in load order (entry-point chunks first).
+   */
+  clientChunksByServerEntry: Record<string, string[]>;
+};
+
+export type BuildManifest = {
+  bundles: Record<string, BundleManifest>;
+};
+
+export type BuildResult = {
+  graph: UnifiedGraph;
+  chunks: Chunk[];
+  manifest: BuildManifest;
+};

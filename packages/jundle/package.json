@@ -3,16 +3,31 @@
   "version": "0.0.0",
   "type": "module",
   "exports": {
-    ".": "./src/index.js",
-    "./plugins/cjs-to-esm": "./plugins/cjs-to-esm.js",
-    "./plugins/react": "./plugins/react.js",
-    "./package.json": "./package.json",
-    "./jundle.wasm": "./zig-out/bin/jundle.wasm"
+    ".": {
+      "types": "./dist/types/mod.d.ts",
+      "default": "./dist/node/mod.js"
+    },
+    "./plugins/cjs-to-esm": {
+      "types": "./dist/types/plugins/cjs-to-esm.d.ts",
+      "default": "./dist/node/plugins/cjs-to-esm.js"
+    },
+    "./plugins/react": {
+      "types": "./dist/types/plugins/react.d.ts",
+      "default": "./dist/node/plugins/react.js"
+    },
+    "./jundle.wasm": "./zig-out/bin/jundle.wasm",
+    "./package.json": "./package.json"
+  },
+  "scripts": {
+    "build": "tsc"
   },
   "dependencies": {
     "oxc-resolver": "catalog:"
   },
-  "scripts": {
-    "build": "node -e \"require('fs').accessSync('zig-out/bin/jundle.wasm')\""
+  "devDependencies": {
+    "@tsconfig/node-ts": "catalog:",
+    "@tsconfig/node26": "catalog:",
+    "@types/node": "catalog:",
+    "typescript": "catalog:"
   }
 }
