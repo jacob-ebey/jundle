@@ -200,20 +200,41 @@ function resolveExtends(
   return null;
 }
 
+type TsConfigPaths = {
+  /** Absolute directory substitutions resolve against. */
+  base: string;
+  /** Whether baseUrl was set (enables baseUrl-relative lookup). */
+  baseUrl: boolean;
+  patterns: { pattern: string; substitutions: string[] }[];
+};
+
 /**
- * Effective compilerOptions.esModuleInterop from the root
- * tsconfig.json, following `extends` (string or array; later
- * entries and the extending config win). Absent tsconfig or
- * option means false, matching TypeScript's default.
+ * Effective compilerOptions from the root tsconfig.json, following
+ * `extends` (string or array; later entries and the extending
+ * config win): esModuleInterop (absent means false, matching
+ * TypeScript's default) and `paths`/`baseUrl` for the core
+ * resolver. Relative `baseUrl` resolves against the directory of
+ * the config that declared it; path substitutions resolve against
+ * baseUrl, or against the declaring config's directory when no
+ * baseUrl is set (TypeScript semantics). A bare baseUrl with no
+ * paths still crosses, for baseUrl-relative bare specifiers.
  */
-function readEsModuleInterop(root: string): boolean {
+function readTsConfig(root: string): {
+  esModuleInterop: boolean;
+  tsconfigPaths?: TsConfigPaths;
+} {
   const seen = new Set<string>();
-  const visit = (file: string): Record<string, unknown> => {
-    if (seen.has(file)) return {};
+  type Effective = {
+    options: Record<string, unknown>;
+    /** Directory of the config that declared each option. */
+    origins: Record<string, string>;
+  };
+  const visit = (file: string): Effective => {
+    if (seen.has(file)) return { options: {}, origins: {} };
     seen.add(file);
     const config = readTsConfigFile(file);
-    if (!config) return {};
-    let options: Record<string, unknown> = {};
+    if (!config) return { options: {}, origins: {} };
+    let effective: Effective = { options: {}, origins: {} };
     const extendsList =
       config.extends == null
         ? []
@@ -222,12 +243,48 @@ function readEsModuleInterop(root: string): boolean {
           : [config.extends];
     for (const spec of extendsList) {
       const resolved = resolveExtends(root, path.dirname(file), spec);
-      if (resolved) options = { ...options, ...visit(resolved) };
+      if (!resolved) continue;
+      const inherited = visit(resolved);
+      effective = {
+        options: { ...effective.options, ...inherited.options },
+        origins: { ...effective.origins, ...inherited.origins },
+      };
     }
-    return { ...options, ...config.compilerOptions };
+    const dir = path.dirname(file);
+    for (const [key, value] of Object.entries(config.compilerOptions ?? {})) {
+      effective.options[key] = value;
+      effective.origins[key] = dir;
+    }
+    return effective;
   };
-  const options = visit(path.join(root, "tsconfig.json"));
-  return options.esModuleInterop === true;
+  const { options, origins } = visit(path.join(root, "tsconfig.json"));
+
+  const baseUrl =
+    typeof options.baseUrl === "string" ? options.baseUrl : undefined;
+  const rawPaths =
+    options.paths != null &&
+    typeof options.paths === "object" &&
+    !Array.isArray(options.paths)
+      ? (options.paths as Record<string, unknown>)
+      : undefined;
+  let tsconfigPaths: TsConfigPaths | undefined;
+  if (baseUrl !== undefined || rawPaths !== undefined) {
+    const base = canonicalPath(
+      baseUrl !== undefined
+        ? path.resolve(origins.baseUrl ?? root, baseUrl)
+        : (origins.paths ?? root),
+    );
+    const patterns: TsConfigPaths["patterns"] = [];
+    for (const [pattern, substitutions] of Object.entries(rawPaths ?? {})) {
+      if (!Array.isArray(substitutions)) continue;
+      const strings = substitutions.filter(
+        (entry): entry is string => typeof entry === "string",
+      );
+      if (strings.length > 0) patterns.push({ pattern, substitutions: strings });
+    }
+    tsconfigPaths = { base, baseUrl: baseUrl !== undefined, patterns };
+  }
+  return { esModuleInterop: options.esModuleInterop === true, tsconfigPaths };
 }
 
 type SerializedResolution = {
@@ -315,6 +372,7 @@ async function serializeConfig(config: JundleConfig): Promise<{
     );
   }
   const root = canonicalPath(resolved.root ?? process.cwd());
+  const tsconfig = readTsConfig(root);
   const threads = Number.parseInt(process.env.JUNDLE_THREADS ?? "", 10);
   const json = JSON.stringify({
     root,
@@ -323,7 +381,8 @@ async function serializeConfig(config: JundleConfig): Promise<{
       .filter(Boolean),
     profile: Boolean(process.env.JUNDLE_PROFILE),
     threads: Number.isFinite(threads) && threads > 0 ? threads : undefined,
-    esModuleInterop: readEsModuleInterop(root),
+    esModuleInterop: tsconfig.esModuleInterop,
+    tsconfigPaths: tsconfig.tsconfigPaths,
     clientBundle: resolved.clientBundle,
     serverBundle: resolved.serverBundle,
     treeshake: resolved.treeshake !== false,

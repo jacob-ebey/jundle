@@ -382,3 +382,185 @@ test("NODE_PATH directories are searched for packages", async (t) => {
   // Assert
   assert.equal(entry.out, "vendored");
 });
+
+test("tsconfig paths wildcard resolves against baseUrl", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "tsconfig.json":
+      '{"compilerOptions":{"baseUrl":".","paths":{"@/*":["./src/*"]}}}',
+    "src/index.js": 'import { msg } from "@/msg";\nexport const out = msg;\n',
+    "src/msg.js": 'export const msg = "from-paths";\n',
+  });
+
+  // Act
+  const result = await buildMain(root);
+  const entry = await importEntry(root, result);
+
+  // Assert
+  assert.equal(entry.out, "from-paths");
+});
+
+test("tsconfig paths exact pattern beats a wildcard pattern", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "tsconfig.json":
+      '{"compilerOptions":{"baseUrl":".","paths":{"@/*":["./src/*"],"@/special":["./src/exact.js"]}}}',
+    "src/index.js":
+      'import { msg } from "@/special";\nexport const out = msg;\n',
+    "src/special.js": 'export const msg = "wildcard";\n',
+    "src/exact.js": 'export const msg = "exact";\n',
+  });
+
+  // Act
+  const result = await buildMain(root);
+  const entry = await importEntry(root, result);
+
+  // Assert
+  assert.equal(entry.out, "exact");
+});
+
+test("tsconfig paths longest wildcard prefix wins", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "tsconfig.json":
+      '{"compilerOptions":{"baseUrl":".","paths":{"@/*":["./src/*"],"@/lib/*":["./vendor/*"]}}}',
+    "src/index.js":
+      'import { msg } from "@/lib/thing.js";\nexport const out = msg;\n',
+    "src/lib/thing.js": 'export const msg = "src";\n',
+    "vendor/thing.js": 'export const msg = "vendor";\n',
+  });
+
+  // Act
+  const result = await buildMain(root);
+  const entry = await importEntry(root, result);
+
+  // Assert
+  assert.equal(entry.out, "vendor");
+});
+
+test("tsconfig paths substitutions are tried in order", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "tsconfig.json":
+      '{"compilerOptions":{"baseUrl":".","paths":{"@/*":["./missing/*","./src/*"]}}}',
+    "src/index.js":
+      'import { msg } from "@/msg.js";\nexport const out = msg;\n',
+    "src/msg.js": 'export const msg = "second-substitution";\n',
+  });
+
+  // Act
+  const result = await buildMain(root);
+  const entry = await importEntry(root, result);
+
+  // Assert
+  assert.equal(entry.out, "second-substitution");
+});
+
+test("tsconfig paths without baseUrl resolve relative to the tsconfig", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "tsconfig.json": '{"compilerOptions":{"paths":{"@/*":["./src/*"]}}}',
+    "src/index.js":
+      'import { msg } from "@/msg.js";\nexport const out = msg;\n',
+    "src/msg.js": 'export const msg = "no-base-url";\n',
+  });
+
+  // Act
+  const result = await buildMain(root);
+  const entry = await importEntry(root, result);
+
+  // Assert
+  assert.equal(entry.out, "no-base-url");
+});
+
+test("tsconfig paths fall through to node_modules when the file is missing", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "tsconfig.json":
+      '{"compilerOptions":{"baseUrl":".","paths":{"pkg":["./src/pkg.js"]}}}',
+    "src/index.js": 'import { msg } from "pkg";\nexport const out = msg;\n',
+    "node_modules/pkg/package.json":
+      '{"name":"pkg","type":"module","main":"index.js"}',
+    "node_modules/pkg/index.js": 'export const msg = "node-modules";\n',
+  });
+
+  // Act
+  const result = await buildMain(root);
+  const entry = await importEntry(root, result);
+
+  // Assert
+  assert.equal(entry.out, "node-modules");
+});
+
+test("tsconfig paths take precedence over alias config", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "tsconfig.json":
+      '{"compilerOptions":{"baseUrl":".","paths":{"@/*":["./src/*"]}}}',
+    "src/index.js":
+      'import { msg } from "@/msg.js";\nexport const out = msg;\n',
+    "src/msg.js": 'export const msg = "paths";\n',
+    "other/msg.js": 'export const msg = "alias";\n',
+  });
+
+  // Act
+  const result = await buildMain(root, { alias: { "@": "./other" } });
+  const entry = await importEntry(root, result);
+
+  // Assert
+  assert.equal(entry.out, "paths");
+});
+
+test("baseUrl resolves bare specifiers relative to it", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "tsconfig.json": '{"compilerOptions":{"baseUrl":"./src"}}',
+    "src/index.js": 'import { msg } from "msg.js";\nexport const out = msg;\n',
+    "src/msg.js": 'export const msg = "base-url";\n',
+  });
+
+  // Act
+  const result = await buildMain(root);
+  const entry = await importEntry(root, result);
+
+  // Assert
+  assert.equal(entry.out, "base-url");
+});
+
+test("tsconfig paths are inherited through extends", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "tsconfig.json": '{"extends":"./config/tsconfig.base.json"}',
+    "config/tsconfig.base.json":
+      '{"compilerOptions":{"baseUrl":"..","paths":{"@/*":["./src/*"]}}}',
+    "src/index.js":
+      'import { msg } from "@/msg.js";\nexport const out = msg;\n',
+    "src/msg.js": 'export const msg = "inherited";\n',
+  });
+
+  // Act
+  const result = await buildMain(root);
+  const entry = await importEntry(root, result);
+
+  // Assert
+  assert.equal(entry.out, "inherited");
+});
+
+test("tsconfig paths do not apply to relative imports", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "tsconfig.json":
+      '{"compilerOptions":{"baseUrl":".","paths":{"./msg.js":["./src/other.js"]}}}',
+    "src/index.js":
+      'import { msg } from "./msg.js";\nexport const out = msg;\n',
+    "src/msg.js": 'export const msg = "relative";\n',
+    "src/other.js": 'export const msg = "paths";\n',
+  });
+
+  // Act
+  const result = await buildMain(root);
+  const entry = await importEntry(root, result);
+
+  // Assert
+  assert.equal(entry.out, "relative");
+});

@@ -296,6 +296,8 @@ const Config = struct {
     module_side_effects: ?bool = null,
     /// tsconfig compilerOptions.esModuleInterop (host-read).
     es_module_interop: bool = false,
+    /// tsconfig compilerOptions.paths/baseUrl (host-read).
+    tsconfig_paths: ?resolver_mod.TsConfigPaths = null,
     /// Worker threads for independent stages; 0 = auto (CPU count).
     threads: usize = 0,
     /// Which user-plugin hooks exist; absent hooks never cross RPC.
@@ -579,6 +581,31 @@ fn parseConfig(root: Json) BuildError!Config {
         if (jsonString(item)) |entry| try node_path.append(alloc(), entry);
     }
 
+    var tsconfig_paths: ?resolver_mod.TsConfigPaths = null;
+    if (jsonGet(root, "tsconfigPaths")) |raw| {
+        if (jsonString(jsonGet(raw, "base"))) |base| {
+            var patterns: std.ArrayList(resolver_mod.PathMapping) = .empty;
+            for (jsonArray(jsonGet(raw, "patterns"))) |item| {
+                const pattern = jsonString(jsonGet(item, "pattern")) orelse continue;
+                var substitutions: std.ArrayList([]const u8) = .empty;
+                for (jsonArray(jsonGet(item, "substitutions"))) |sub| {
+                    if (jsonString(sub)) |text| try substitutions.append(alloc(), text);
+                }
+                if (substitutions.items.len > 0) {
+                    try patterns.append(alloc(), .{
+                        .pattern = pattern,
+                        .substitutions = substitutions.items,
+                    });
+                }
+            }
+            tsconfig_paths = .{
+                .base = base,
+                .base_url = jsonBool(jsonGet(raw, "baseUrl"), false),
+                .patterns = patterns.items,
+            };
+        }
+    }
+
     return .{
         .root = jsonString(jsonGet(root, "root")) orelse "",
         .node_path = node_path.items,
@@ -588,6 +615,7 @@ fn parseConfig(root: Json) BuildError!Config {
         .plugins = plugins.items,
         .treeshake = jsonBool(jsonGet(root, "treeshake"), true),
         .es_module_interop = jsonBool(jsonGet(root, "esModuleInterop"), false),
+        .tsconfig_paths = tsconfig_paths,
         .threads = if (jsonGet(root, "threads")) |v|
             if (v == .integer and v.integer > 0) @intCast(v.integer) else 0
         else
@@ -7356,7 +7384,12 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
         const start = profile.begin();
         defer profile.end(.config, start);
         config = try parseConfig(parsed.value);
-        module_resolver = resolver_mod.Resolver.init(alloc(), config.root, config.node_path);
+        module_resolver = resolver_mod.Resolver.init(
+            alloc(),
+            config.root,
+            config.node_path,
+            config.tsconfig_paths,
+        );
     }
 
     // Entries, sequentially in bundle/insertion order (deterministic;

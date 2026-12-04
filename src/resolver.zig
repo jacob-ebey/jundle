@@ -20,8 +20,14 @@
 //!   returned root-relative with `/` separators, `../` segments
 //!   when the real path escapes the root;
 //! - `NODE_PATH` directories are searched after the node_modules
-//!   walk; tsconfig `paths` are not consulted (they were not
-//!   resolved by the previous `sync()` host call either).
+//!   walk;
+//! - tsconfig `paths`/`baseUrl` (host-read, extends chain) apply
+//!   to bare specifiers before alias and node_modules, with
+//!   TypeScript matching: exact pattern first, else the wildcard
+//!   pattern with the longest prefix; substitutions are tried in
+//!   order against baseUrl (or the tsconfig directory). A matched
+//!   pattern whose files are all missing, and a baseUrl miss,
+//!   fall through to alias/node_modules.
 //!
 //! Resolution is sequential (graph DFS), so caches need no locks.
 
@@ -36,6 +42,25 @@ pub const Alias = struct {
     from: []const u8,
     /// null externalizes the request (kept as an external import).
     to: ?[]const u8,
+};
+
+/// One tsconfig `paths` entry: a pattern with at most one `*`,
+/// and substitution templates (each at most one `*`) tried in
+/// order, relative to `TsConfigPaths.base` unless absolute.
+pub const PathMapping = struct {
+    pattern: []const u8,
+    substitutions: []const []const u8,
+};
+
+/// Effective tsconfig `paths`/`baseUrl` (host-read). `base` is
+/// the absolute directory substitutions resolve against: baseUrl
+/// when set, else the directory of the declaring tsconfig.
+/// `base_url` additionally enables resolving bare specifiers
+/// relative to `base` (TypeScript baseUrl lookup).
+pub const TsConfigPaths = struct {
+    base: []const u8,
+    base_url: bool = false,
+    patterns: []const PathMapping = &.{},
 };
 
 pub const Options = struct {
@@ -66,6 +91,7 @@ pub const Resolver = struct {
     allocator: Allocator,
     root: []const u8,
     node_path: []const []const u8,
+    tsconfig_paths: ?TsConfigPaths,
     /// Detail for the most recent ResolveFailed.
     diagnostic: []const u8 = "",
     pkg_cache: std.StringHashMap(?*PackageJson),
@@ -78,11 +104,13 @@ pub const Resolver = struct {
         allocator: Allocator,
         root: []const u8,
         node_path: []const []const u8,
+        tsconfig_paths: ?TsConfigPaths,
     ) Resolver {
         return .{
             .allocator = allocator,
             .root = root,
             .node_path = node_path,
+            .tsconfig_paths = tsconfig_paths,
             .pkg_cache = std.StringHashMap(?*PackageJson).init(allocator),
             .pkg_error_cache = std.StringHashMap([]const u8).init(allocator),
             .stat_cache = std.StringHashMap(StatKind).init(allocator),
@@ -670,6 +698,90 @@ pub const Resolver = struct {
     }
 
     // -----------------------------------------------------------------
+    // tsconfig paths / baseUrl
+    // -----------------------------------------------------------------
+
+    /// Try one mapping's substitutions in order; null when none
+    /// of them is an existing file/directory.
+    fn trySubstitutions(
+        self: *Resolver,
+        options: Options,
+        paths: TsConfigPaths,
+        mapping: PathMapping,
+        capture: []const u8,
+    ) Error!?[]const u8 {
+        for (mapping.substitutions) |substitution| {
+            var substituted = substitution;
+            if (std.mem.indexOfScalar(u8, substitution, '*')) |star| {
+                substituted = try std.fmt.allocPrint(
+                    self.alloc(),
+                    "{s}{s}{s}",
+                    .{ substitution[0..star], capture, substitution[star + 1 ..] },
+                );
+            }
+            const candidate = if (std.fs.path.isAbsolute(substituted) or
+                isWindowsPath(substituted))
+                try self.join(&.{substituted})
+            else
+                try self.join(&.{ paths.base, substituted });
+            if (try self.loadAsFileOrDir(options, candidate, 0)) |found| {
+                return found;
+            }
+        }
+        return null;
+    }
+
+    /// TypeScript `paths` matching for a bare specifier: an exact
+    /// pattern wins; otherwise the wildcard pattern with the
+    /// longest prefix (first declared on a tie). Only the matched
+    /// pattern's substitutions are tried. Then, when baseUrl is
+    /// set, the specifier itself is tried relative to baseUrl.
+    /// Null means fall through to alias/node_modules.
+    fn resolveTsConfigPaths(
+        self: *Resolver,
+        options: Options,
+        request: []const u8,
+    ) Error!?[]const u8 {
+        const paths = self.tsconfig_paths orelse return null;
+
+        var matched: ?struct { mapping: PathMapping, capture: []const u8 } = null;
+        var best_prefix_len: usize = 0;
+        for (paths.patterns) |mapping| {
+            if (std.mem.indexOfScalar(u8, mapping.pattern, '*')) |star| {
+                const prefix = mapping.pattern[0..star];
+                const suffix = mapping.pattern[star + 1 ..];
+                if (request.len >= prefix.len + suffix.len and
+                    std.mem.startsWith(u8, request, prefix) and
+                    std.mem.endsWith(u8, request, suffix) and
+                    (matched == null or prefix.len > best_prefix_len))
+                {
+                    matched = .{
+                        .mapping = mapping,
+                        .capture = request[prefix.len .. request.len - suffix.len],
+                    };
+                    best_prefix_len = prefix.len;
+                }
+            } else if (std.mem.eql(u8, mapping.pattern, request)) {
+                // Exact match beats any wildcard, wherever declared.
+                matched = .{ .mapping = mapping, .capture = "" };
+                break;
+            }
+        }
+        if (matched) |match| {
+            if (try self.trySubstitutions(options, paths, match.mapping, match.capture)) |found| {
+                return found;
+            }
+        }
+        if (paths.base_url) {
+            const candidate = try self.join(&.{ paths.base, request });
+            if (try self.loadAsFileOrDir(options, candidate, 0)) |found| {
+                return found;
+            }
+        }
+        return null;
+    }
+
+    // -----------------------------------------------------------------
     // Module type
     // -----------------------------------------------------------------
 
@@ -779,6 +891,15 @@ pub const Resolver = struct {
             suffix = spec[question..];
         }
 
+        // tsconfig paths/baseUrl: bare specifiers only, before
+        // alias and node_modules (TypeScript semantics). A miss
+        // falls through.
+        if (isBareSpecifier(request)) {
+            if (try self.resolveTsConfigPaths(options, request)) |found| {
+                return self.finish(found, suffix);
+            }
+        }
+
         // Alias: exact (`$`-suffixed key) or prefix at a `/`
         // boundary. A relative target resolves against the root;
         // a bare target re-resolves as a bare specifier.
@@ -878,6 +999,24 @@ fn slashify(allocator: Allocator, path: []const u8) Error![]const u8 {
     const copy = try allocator.dupe(u8, path);
     std.mem.replaceScalar(u8, copy, '\\', '/');
     return copy;
+}
+
+/// A specifier tsconfig paths/baseUrl apply to: not relative,
+/// absolute, `#imports`, or a URL.
+fn isBareSpecifier(request: []const u8) bool {
+    if (request.len == 0) return false;
+    if (std.mem.startsWith(u8, request, "./") or
+        std.mem.startsWith(u8, request, "../") or
+        std.mem.eql(u8, request, ".") or
+        std.mem.eql(u8, request, "..") or
+        std.mem.startsWith(u8, request, "#") or
+        std.mem.startsWith(u8, request, "/") or
+        std.mem.indexOf(u8, request, "://") != null or
+        isWindowsPath(request))
+    {
+        return false;
+    }
+    return true;
 }
 
 fn isWindowsPath(path: []const u8) bool {
