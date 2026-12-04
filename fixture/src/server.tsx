@@ -1,7 +1,7 @@
 import "server-only";
 
 import "./browser.tsx";
-// @ts-expect-error - no types
+// @ts-ignore - no types
 import { test } from "./commonjs.cjs";
 import { Page } from "./page.tsx";
 import { callAction, renderLocation } from "./rsc.tsx";

@@ -30,8 +30,6 @@ function binaryPath(): string {
   try {
     return require.resolve(`@jundle/${target}/${exe}`);
   } catch {
-    const dev = new URL(`../../zig-out/bin/${exe}`, import.meta.url).pathname;
-    if (fs.existsSync(dev)) return dev;
     throw new Error(
       `jundle: no native binary for ${target}. ` +
         `Install @jundle/${target} or build locally with zig.`,
@@ -46,13 +44,21 @@ type SerializedResolution = {
 };
 
 function serializeResolution(
-  resolution: { conditions?: string[]; externals?: (string | RegExp)[]; context?: string } | undefined,
+  resolution:
+    | {
+        conditions?: string[];
+        externals?: (string | RegExp)[];
+        context?: string;
+      }
+    | undefined,
 ): SerializedResolution | undefined {
   if (!resolution) return undefined;
   return {
     conditions: resolution.conditions,
     externals: resolution.externals?.map((external) =>
-      typeof external === "string" ? external : { regex: external.source, flags: external.flags },
+      typeof external === "string"
+        ? external
+        : { regex: external.source, flags: external.flags },
     ),
     context: resolution.context,
   };
@@ -68,16 +74,24 @@ function serializeResolution(
 async function serializeConfig(config: JundleConfig): Promise<string> {
   let resolved = config;
   const plugins = (resolved.plugins ?? []).filter(
-    (plugin): plugin is JundlePlugin => typeof plugin === "object" && plugin !== null,
+    (plugin): plugin is JundlePlugin =>
+      typeof plugin === "object" && plugin !== null,
   );
   for (const plugin of plugins) {
     resolved = (await plugin.config?.(resolved)) || resolved;
   }
   if (resolved.output?.chunkFileNames) {
-    throw new Error("output.chunkFileNames is not supported by the Zig core yet.");
+    throw new Error(
+      "output.chunkFileNames is not supported by the Zig core yet.",
+    );
   }
-  if (typeof resolved.treeshake === "object" && typeof resolved.treeshake.moduleSideEffects === "function") {
-    throw new Error("treeshake.moduleSideEffects function is not supported by the Zig core yet.");
+  if (
+    typeof resolved.treeshake === "object" &&
+    typeof resolved.treeshake.moduleSideEffects === "function"
+  ) {
+    throw new Error(
+      "treeshake.moduleSideEffects function is not supported by the Zig core yet.",
+    );
   }
   return JSON.stringify({
     clientBundle: resolved.clientBundle,
@@ -101,7 +115,10 @@ async function serializeConfig(config: JundleConfig): Promise<string> {
       graph: {
         resolution: serializeResolution(bundle.graph?.resolution),
         environments: Object.entries(bundle.graph?.environments ?? {}).map(
-          ([envName, resolution]) => ({ name: envName, ...serializeResolution(resolution) }),
+          ([envName, resolution]) => ({
+            name: envName,
+            ...serializeResolution(resolution),
+          }),
         ),
       },
       define: bundle.define,
@@ -125,7 +142,9 @@ function detectModuleType(file: string): string {
     let dir = path.dirname(file);
     for (;;) {
       try {
-        const pkg = JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8")) as {
+        const pkg = JSON.parse(
+          fs.readFileSync(path.join(dir, "package.json"), "utf8"),
+        ) as {
           type?: string;
         };
         return pkg.type === "module" ? "module" : "commonjs";
@@ -156,10 +175,13 @@ function encodeFrame(tag: string, fields: (string | Buffer)[]): Buffer {
   return Buffer.concat([header, Buffer.from(tag), ...parts]);
 }
 
-export async function build(config: JundleConfig): Promise<{ manifest: BuildManifest }> {
+export async function build(
+  config: JundleConfig,
+): Promise<{ manifest: BuildManifest }> {
   const root = config.root ?? process.cwd();
   const plugins = (config.plugins ?? []).filter(
-    (plugin): plugin is JundlePlugin => typeof plugin === "object" && plugin !== null,
+    (plugin): plugin is JundlePlugin =>
+      typeof plugin === "object" && plugin !== null,
   );
   const builtinNames = new Set(["jundle:cjs-to-esm", "jundle:react"]);
   const resolvers = new Map<string, { id: number; factory: ResolverFactory }>();
@@ -197,7 +219,8 @@ export async function build(config: JundleConfig): Promise<{ manifest: BuildMani
           try {
             respond(fs.readFileSync(path.resolve(root, field(0)), "utf8"));
           } catch {
-            if (process.env.JUNDLE_DEBUG) console.error("loadFile miss:", field(0));
+            if (process.env.JUNDLE_DEBUG)
+              console.error("loadFile miss:", field(0));
             respond(null);
           }
           break;
@@ -216,7 +239,9 @@ export async function build(config: JundleConfig): Promise<{ manifest: BuildMani
           const optionsJson = field(0);
           let entry = resolvers.get(optionsJson);
           if (!entry) {
-            const options = JSON.parse(optionsJson) as { conditionNames?: string[] };
+            const options = JSON.parse(optionsJson) as {
+              conditionNames?: string[];
+            };
             const factory = new ResolverFactory({
               conditionNames: options.conditionNames,
               moduleType: true,
@@ -235,11 +260,19 @@ export async function build(config: JundleConfig): Promise<{ manifest: BuildMani
           const id = frame.fields[0].readUInt32LE(0);
           const spec = field(1);
           const importer = field(2);
-          const dir = importer ? path.dirname(path.resolve(root, importer)) : root;
+          const dir = importer
+            ? path.dirname(path.resolve(root, importer))
+            : root;
           const resolved = resolversById.get(id)!.sync(dir, spec);
           if (!resolved.path) {
             if (process.env.JUNDLE_DEBUG) {
-              console.error("resolve miss:", spec, "from", importer, resolved.error ?? "");
+              console.error(
+                "resolve miss:",
+                spec,
+                "from",
+                importer,
+                resolved.error ?? "",
+              );
             }
             respond(null);
           } else {
@@ -268,11 +301,19 @@ export async function build(config: JundleConfig): Promise<{ manifest: BuildMani
     // Plugin hooks are synchronous from the core's perspective;
     // async plugin hooks cannot cross this boundary yet.
     const runPluginHooks = (hook: string, payload: string): string | null => {
-      const userPlugins = plugins.filter((plugin) => !builtinNames.has(plugin.name));
+      const userPlugins = plugins.filter(
+        (plugin) => !builtinNames.has(plugin.name),
+      );
       if (hook === "resolve") {
-        const args = JSON.parse(payload) as { request: string; importer?: string };
+        const args = JSON.parse(payload) as {
+          request: string;
+          importer?: string;
+        };
         for (const plugin of userPlugins) {
-          const pluginResult = plugin.resolve?.(args.request, args.importer || undefined);
+          const pluginResult = plugin.resolve?.(
+            args.request,
+            args.importer || undefined,
+          );
           if (pluginResult && !(pluginResult instanceof Promise)) {
             return JSON.stringify({
               ...pluginResult,
@@ -329,7 +370,9 @@ export async function build(config: JundleConfig): Promise<{ manifest: BuildMani
       if (hook === "moduleSideEffects") {
         const args = JSON.parse(payload) as { id: string };
         for (const plugin of userPlugins) {
-          const pluginResult = plugin.moduleSideEffects?.(path.resolve(root, args.id));
+          const pluginResult = plugin.moduleSideEffects?.(
+            path.resolve(root, args.id),
+          );
           if (
             pluginResult !== null &&
             pluginResult !== undefined &&

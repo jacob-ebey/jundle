@@ -2,9 +2,14 @@
   "name": "fixture",
   "private": true,
   "type": "module",
+  "imports": {
+    "#build": {
+      "types": "./src/server.tsx",
+      "default": "./dist/node/server.js"
+    }
+  },
   "scripts": {
-    "bundle": "node build.js",
-    "typecheck": "tsc --noEmit"
+    "build": "node build.js"
   },
   "dependencies": {
     "jundle": "workspace:*",

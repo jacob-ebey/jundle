@@ -49,6 +49,6 @@ const result = await build({
 //   }
 // }
 
-const server = await import("./dist/node/server.js");
-const response = await server.default.fetch(new Request("http://localhost:3000/"));
-console.log(await response.text());
+// const server = await import("./dist/node/server.js");
+// const response = await server.default.fetch(new Request("http://localhost:3000/"));
+// console.log(await response.text());
