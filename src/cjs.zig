@@ -37,12 +37,20 @@ const ast = parser.ast;
 const NodeIndex = ast.NodeIndex;
 const Span = ast.Span;
 
+pub const Options = struct {
+    /// tsconfig esModuleInterop: synthesize a default export equal
+    /// to `module.exports` (an object of the named exports) when
+    /// the module declares no default of its own, so default
+    /// imports of CJS work as TypeScript types them.
+    synthetic_default: bool = false,
+};
+
 /// Convert a parsed CJS module tree to ESM in place. The tree's
 /// program body is replaced; new nodes are appended to the tree's
 /// arena. Semantic analysis, if any was run, is stale afterwards —
 /// re-analyze before linking.
-pub fn convert(tree: *ast.Tree) std.mem.Allocator.Error!void {
-    var ctx = Ctx.make(tree);
+pub fn convert(tree: *ast.Tree, options: Options) std.mem.Allocator.Error!void {
+    var ctx = Ctx.make(tree, options);
     try ctx.run();
 }
 
@@ -53,6 +61,11 @@ const Ctx = struct {
     export_names: std.StringHashMap(void),
     reassigned_exports: std.StringHashMap(void),
     declared_exports: std.StringHashMap([]const u8),
+    /// Declared export names in declaration order (deterministic
+    /// synthetic-default property order).
+    export_order: std.ArrayList([]const u8),
+    has_default_export: bool = false,
+    synthetic_default: bool,
     hoisted: std.ArrayList(NodeIndex),
     namespaces: std.StringHashMap([]const u8),
     /// Require calls already converted to imports; their orphaned
@@ -61,15 +74,17 @@ const Ctx = struct {
     ns_counter: u32 = 0,
     export_counter: u32 = 0,
 
-    fn make(tree: *ast.Tree) Ctx {
+    fn make(tree: *ast.Tree, options: Options) Ctx {
         const alloc = tree.allocator();
         return .{
+            .synthetic_default = options.synthetic_default,
             .tree = tree,
             .alloc = alloc,
             .top_level_names = std.StringHashMap(void).init(alloc),
             .export_names = std.StringHashMap(void).init(alloc),
             .reassigned_exports = std.StringHashMap(void).init(alloc),
             .declared_exports = std.StringHashMap([]const u8).init(alloc),
+            .export_order = .empty,
             .hoisted = .empty,
             .namespaces = std.StringHashMap([]const u8).init(alloc),
             .converted_requires = std.AutoHashMap(u32, void).init(alloc),
@@ -89,6 +104,12 @@ const Ctx = struct {
         // Rewrite reads / inline requires in place across the whole
         // tree (flat node scan; replacement keeps the node index).
         try self.rewriteInline();
+
+        if (self.synthetic_default and !self.has_default_export and
+            !self.declared_exports.contains("default"))
+        {
+            try out.append(self.alloc, try self.syntheticDefault());
+        }
 
         var final: std.ArrayList(NodeIndex) = .empty;
         try final.appendSlice(self.alloc, self.hoisted.items);
@@ -311,6 +332,7 @@ const Ctx = struct {
                     .assignment_expression => |assign| {
                         if (assign.operator == .assign and self.isWholeExports(assign.left)) {
                             if (self.requireBase(assign.right)) |base| {
+                                self.has_default_export = true;
                                 if (self.requireSpecifier(base.call)) |spec| {
                                     try self.converted_requires.put(@backingInt(base.call), {});
                                     const ns = try self.namespaceFor(spec, base.call);
@@ -366,7 +388,7 @@ const Ctx = struct {
             const local = self.nameOf(value);
             if (self.top_level_names.contains(local)) {
                 if (!mutable) {
-                    try self.declared_exports.put(name, local);
+                    try self.declareExport(name, local);
                     try out.append(self.alloc, try self.exportSpecifierDecl(local, name, value));
                     return;
                 }
@@ -387,7 +409,7 @@ const Ctx = struct {
         switch (self.tree.data(value)) {
             .function => |f| {
                 if (f.type == .function_expression) {
-                    try self.declared_exports.put(name, name);
+                    try self.declareExport(name, name);
                     var decl = f;
                     decl.type = .function_declaration;
                     decl.id = try self.bindingIdent(name, value);
@@ -398,7 +420,7 @@ const Ctx = struct {
             },
             .class => |c| {
                 if (c.type == .class_expression) {
-                    try self.declared_exports.put(name, name);
+                    try self.declareExport(name, name);
                     var decl = c;
                     decl.type = .class_declaration;
                     decl.id = try self.bindingIdent(name, value);
@@ -409,7 +431,7 @@ const Ctx = struct {
             },
             else => {},
         }
-        try self.declared_exports.put(name, name);
+        try self.declareExport(name, name);
         const decl = try self.varDecl(name, value, mutable);
         try out.append(self.alloc, try self.exportDecl(decl, value));
     }
@@ -418,7 +440,7 @@ const Ctx = struct {
     /// `name`: `const __cjs_export_N = <value>; export { __cjs_export_N as name };`
     fn generatedExport(self: *Ctx, name: []const u8, value: NodeIndex, mutable: bool, out: *std.ArrayList(NodeIndex)) !void {
         const local = try self.generatedExportLocal();
-        try self.declared_exports.put(name, local);
+        try self.declareExport(name, local);
         try out.append(self.alloc, try self.varDecl(local, value, mutable));
         try out.append(self.alloc, try self.exportSpecifierDecl(local, name, value));
     }
@@ -439,6 +461,41 @@ const Ctx = struct {
             try self.top_level_names.put(local, {});
             return local;
         }
+    }
+
+    fn declareExport(self: *Ctx, name: []const u8, local: []const u8) !void {
+        if (!self.declared_exports.contains(name)) {
+            try self.export_order.append(self.alloc, name);
+        }
+        try self.declared_exports.put(name, local);
+    }
+
+    /// `export default { a, "foo-bar": __cjs_export_0 };` — the
+    /// esModuleInterop synthetic default (module.exports). Appended
+    /// last so reassigned exports read their final values; pure
+    /// object literal, so tree-shaking drops it when unused.
+    fn syntheticDefault(self: *Ctx) !NodeIndex {
+        const span = self.tree.span(self.tree.root);
+        var props: std.ArrayList(NodeIndex) = .empty;
+        for (self.export_order.items) |name| {
+            const local = self.declared_exports.get(name).?;
+            const key = if (isValidIdentifier(name))
+                try self.identName(name, self.tree.root)
+            else
+                try self.stringLiteral(name, self.tree.root);
+            try props.append(self.alloc, try self.tree.addNode(.{ .object_property = .{
+                .key = key,
+                .value = try self.identRef(local, self.tree.root),
+                .kind = .init,
+                .method = false,
+                .shorthand = false,
+                .computed = false,
+            } }, span));
+        }
+        const object = try self.tree.addNode(.{ .object_expression = .{
+            .properties = try self.tree.addExtra(props.items),
+        } }, span);
+        return self.exportDefault(object, self.tree.root);
     }
 
     fn assignStatement(self: *Ctx, local: []const u8, value: NodeIndex) !NodeIndex {
@@ -467,6 +524,7 @@ const Ctx = struct {
                     var decl = f;
                     decl.type = .function_declaration;
                     const fn_node = try self.tree.addNode(.{ .function = decl }, self.tree.span(value));
+                    self.has_default_export = true;
                     try out.append(self.alloc, try self.exportDefault(fn_node, stmt));
                     return;
                 }
@@ -476,12 +534,14 @@ const Ctx = struct {
                     var decl = c;
                     decl.type = .class_declaration;
                     const class_node = try self.tree.addNode(.{ .class = decl }, self.tree.span(value));
+                    self.has_default_export = true;
                     try out.append(self.alloc, try self.exportDefault(class_node, stmt));
                     return;
                 }
             },
             else => {},
         }
+        self.has_default_export = true;
         try out.append(self.alloc, try self.exportDefault(value, stmt));
     }
 
@@ -504,7 +564,7 @@ const Ctx = struct {
             std.mem.eql(u8, self.nameOf(prop.value), key);
         if (shorthand and !mutable and self.top_level_names.contains(key)) {
             // module.exports = { foo } — export the binding itself.
-            try self.declared_exports.put(key, key);
+            try self.declareExport(key, key);
             try out.append(self.alloc, try self.exportSpecifierDecl(key, key, prop.index));
             return;
         }
@@ -517,7 +577,7 @@ const Ctx = struct {
             try self.generatedExport(key, prop.value, mutable, out);
             return;
         }
-        try self.declared_exports.put(key, key);
+        try self.declareExport(key, key);
         const decl = try self.varDecl(key, prop.value, mutable);
         try out.append(self.alloc, try self.exportDecl(decl, prop.index));
     }
@@ -905,7 +965,7 @@ fn convertAndPrint(source: []const u8) ![]const u8 {
         .preserve_parens = false,
     });
     defer tree.deinit();
-    try convert(&tree);
+    try convert(&tree, .{});
     const result = try parser.codegen.generate(testing.allocator, &tree, .{});
     testing.allocator.free(result.diagnostics);
     return result.code;

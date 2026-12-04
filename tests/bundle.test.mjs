@@ -354,3 +354,137 @@ test("unresolvable imports fail with a located error", async (t) => {
     message: 'src/index.js:1:8: Failed to resolve "./nope.js" from "src/index.js".',
   });
 });
+
+test("esModuleInterop default import of CJS is module.exports", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "tsconfig.json":
+      '{ "compilerOptions": { "esModuleInterop": true } }',
+    "src/index.js": 'import lib from "./lib.cjs";\nexport const out = lib;\n',
+    "src/lib.cjs": "exports.answer = 42;\nexports.name = \"lib\";\n",
+  });
+
+  // Act
+  const result = await buildMain(root, { plugins: [cjsToEsm()] });
+  const entry = await importEntry(root, result);
+
+  // Assert
+  assert.deepEqual(entry.out, { answer: 42, name: "lib" });
+});
+
+test("esModuleInterop is inherited through tsconfig extends", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "tsconfig.json": '{ "extends": "./tsconfig.base.json" }',
+    "tsconfig.base.json":
+      '{ // comment\n  "compilerOptions": { "esModuleInterop": true, }, }',
+    "src/index.js": 'import lib from "./lib.cjs";\nexport const out = lib.answer;\n',
+    "src/lib.cjs": "module.exports = { answer: 42 };\n",
+  });
+
+  // Act
+  const result = await buildMain(root, { plugins: [cjsToEsm()] });
+  const entry = await importEntry(root, result);
+
+  // Assert
+  assert.equal(entry.out, 42);
+});
+
+test("default import of CJS without esModuleInterop fails with an explanation", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js": 'import lib from "./lib.cjs";\nexport const out = lib;\n',
+    "src/lib.cjs": "exports.answer = 42;\n",
+  });
+
+  // Act / Assert
+  await assert.rejects(buildMain(root, { plugins: [cjsToEsm()] }), {
+    message:
+      'src/index.js:1:8: Cannot resolve export "default" of main::src/lib.cjs ' +
+      'imported by main::src/index.js: "src/lib.cjs" is a CommonJS module with ' +
+      "no default export, and esModuleInterop is not enabled. " +
+      'Set "esModuleInterop": true in tsconfig.json compilerOptions to import ' +
+      "module.exports as the default, or use a named import.",
+  });
+});
+
+test("plugin virtual ids reach the load hook verbatim and key the manifest", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js": 'import { v } from "virtual:thing";\nexport const out = v;\n',
+  });
+  const loadedIds = [];
+  const plugin = {
+    name: "virtual-thing",
+    resolve(request) {
+      if (request === "virtual:thing") {
+        return { external: false, id: "virtual:thing", moduleType: "module" };
+      }
+    },
+    load(id) {
+      loadedIds.push(id);
+      if (id === "virtual:thing") {
+        return { content: 'export const v = "virtual";', moduleType: "module" };
+      }
+    },
+  };
+
+  // Act
+  const result = await buildMain(root, { plugins: [plugin] });
+  const entry = await importEntry(root, result);
+
+  // Assert
+  assert.equal(entry.out, "virtual");
+  assert.equal(loadedIds[1], "virtual:thing");
+  assert.deepEqual(entryChunk(result).modules, [
+    "main::src/index.js",
+    "main::virtual:thing",
+  ]);
+});
+
+test("null-prefixed plugin ids are virtual modules", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js": 'import { v } from "thing";\nexport const out = v;\n',
+  });
+  const plugin = {
+    name: "null-virtual",
+    resolve(request) {
+      if (request === "thing") {
+        return { external: false, id: "\0thing", moduleType: "module" };
+      }
+    },
+    load(id) {
+      if (id === "\0thing") {
+        return { content: 'export const v = "null-virtual";', moduleType: "module" };
+      }
+    },
+  };
+
+  // Act
+  const result = await buildMain(root, { plugins: [plugin] });
+  const entry = await importEntry(root, result);
+
+  // Assert
+  assert.equal(entry.out, "null-virtual");
+  assert.deepEqual(entryChunk(result).modules, [
+    "main::src/index.js",
+    "main::\0thing",
+  ]);
+});
+
+test("CommonJS without the cjs plugin fails with a hint to add it", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js": 'import { answer } from "./lib.cjs";\nexport const out = answer;\n',
+    "src/lib.cjs": "exports.answer = 42;\n",
+  });
+
+  // Act / Assert
+  await assert.rejects(buildMain(root), {
+    message:
+      '"src/lib.cjs" is a CommonJS module, but the cjsToEsm plugin is not enabled. ' +
+      'Add cjsToEsm() from "jundle/plugins/cjs-to-esm" to the plugins array ' +
+      "to bundle CommonJS modules, or mark it external.",
+  });
+});

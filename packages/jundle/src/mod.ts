@@ -68,6 +68,143 @@ function rootRelativePath(root: string, file: string): string {
     .join("/");
 }
 
+/**
+ * Plugin virtual ids (Rollup convention): a `\0`-prefixed id, a
+ * scheme id like `virtual:thing`, or any bare id that is not a
+ * filesystem path. They cross to the core verbatim and come back
+ * to load/transform hooks verbatim; only real paths are made
+ * root-relative / absolute at the boundary.
+ */
+function isVirtualId(id: string): boolean {
+  if (id.startsWith("\0")) return true;
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(id) && !/^[a-zA-Z]:[\\/]/.test(id)) {
+    return true;
+  }
+  return false;
+}
+
+/** Plugin resolve result id -> core id. */
+function pluginIdToCore(root: string, id: string): string {
+  if (isVirtualId(id)) return id;
+  if (path.isAbsolute(id)) return rootRelativePath(root, id);
+  if (id.startsWith("./") || id.startsWith("../")) {
+    return rootRelativePath(root, path.resolve(root, id));
+  }
+  // Bare id: a virtual module name, kept verbatim.
+  return id;
+}
+
+/** Core id -> id handed to plugin hooks. */
+function coreIdToHook(
+  root: string,
+  id: string,
+  virtualIds: ReadonlySet<string>,
+): string {
+  if (isVirtualId(id) || virtualIds.has(id)) return id;
+  return path.resolve(root, id);
+}
+
+/** Whether a plugin resolve result id is virtual (not a path). */
+function isVirtualPluginId(id: string): boolean {
+  return (
+    isVirtualId(id) ||
+    (!path.isAbsolute(id) && !id.startsWith("./") && !id.startsWith("../"))
+  );
+}
+
+/** Parse JSONC (tsconfig): strip comments and trailing commas. */
+function parseJsonc(text: string): unknown {
+  let out = "";
+  let inString = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (inString) {
+      out += c;
+      if (c === "\\") out += text[++i] ?? "";
+      else if (c === '"') inString = false;
+    } else if (c === '"') {
+      inString = true;
+      out += c;
+    } else if (c === "/" && text[i + 1] === "/") {
+      while (i < text.length && text[i] !== "\n") i++;
+      out += "\n";
+    } else if (c === "/" && text[i + 1] === "*") {
+      i += 2;
+      while (i < text.length && !(text[i] === "*" && text[i + 1] === "/")) i++;
+      i++;
+    } else {
+      out += c;
+    }
+  }
+  return JSON.parse(out.replace(/,\s*([}\]])/g, "$1"));
+}
+
+type TsConfig = {
+  extends?: string | string[];
+  compilerOptions?: Record<string, unknown>;
+};
+
+function readTsConfigFile(file: string): TsConfig | null {
+  try {
+    return parseJsonc(fs.readFileSync(file, "utf8")) as TsConfig;
+  } catch {
+    return null;
+  }
+}
+
+function resolveExtends(root: string, fromDir: string, spec: string): string | null {
+  const candidates = spec.startsWith(".") || path.isAbsolute(spec)
+    ? [path.resolve(fromDir, spec)]
+    : (() => {
+        const req = createRequire(path.join(root, "package.json"));
+        const found: string[] = [];
+        for (const candidate of [spec, `${spec}.json`, `${spec}/tsconfig.json`]) {
+          try {
+            found.push(req.resolve(candidate));
+          } catch {
+            // try next candidate
+          }
+        }
+        return found;
+      })();
+  for (const candidate of candidates) {
+    for (const file of [candidate, `${candidate}.json`, path.join(candidate, "tsconfig.json")]) {
+      if (fs.existsSync(file) && fs.statSync(file).isFile()) return file;
+    }
+  }
+  return null;
+}
+
+/**
+ * Effective compilerOptions.esModuleInterop from the root
+ * tsconfig.json, following `extends` (string or array; later
+ * entries and the extending config win). Absent tsconfig or
+ * option means false, matching TypeScript's default.
+ */
+function readEsModuleInterop(root: string): boolean {
+  const seen = new Set<string>();
+  const visit = (file: string): Record<string, unknown> => {
+    if (seen.has(file)) return {};
+    seen.add(file);
+    const config = readTsConfigFile(file);
+    if (!config) return {};
+    let options: Record<string, unknown> = {};
+    const extendsList =
+      config.extends == null
+        ? []
+        : Array.isArray(config.extends)
+          ? config.extends
+          : [config.extends];
+    for (const spec of extendsList) {
+      const resolved = resolveExtends(root, path.dirname(file), spec);
+      if (resolved) options = { ...options, ...visit(resolved) };
+    }
+    return { ...options, ...(config.compilerOptions ?? {}) };
+  };
+  const options = visit(path.join(root, "tsconfig.json"));
+  return options.esModuleInterop === true;
+}
+
 type SerializedResolution = {
   conditions?: string[];
   externals?: (string | { regex: string; flags: string })[];
@@ -137,7 +274,9 @@ async function serializeConfig(config: JundleConfig): Promise<{
       "treeshake.moduleSideEffects function is not supported by the Zig core yet.",
     );
   }
+  const root = canonicalPath(resolved.root ?? process.cwd());
   const json = JSON.stringify({
+    esModuleInterop: readEsModuleInterop(root),
     clientBundle: resolved.clientBundle,
     serverBundle: resolved.serverBundle,
     treeshake: resolved.treeshake !== false,
@@ -174,11 +313,7 @@ async function serializeConfig(config: JundleConfig): Promise<{
       options: (plugin as { options?: unknown }).options ?? {},
     })),
   });
-  return {
-    json,
-    plugins,
-    root: canonicalPath(resolved.root ?? process.cwd()),
-  };
+  return { json, plugins, root };
 }
 
 function detectModuleType(file: string): string {
@@ -233,6 +368,9 @@ export async function build(
   let nextResolverId = 1;
 
   const { json: configJson, plugins, root } = await serializeConfig(config);
+  // Core ids of plugin virtual modules, so load/transform hooks
+  // receive them verbatim instead of as resolved filesystem paths.
+  const virtualIds = new Set<string>();
   const child = spawn(binaryPath(), [], { stdio: ["pipe", "pipe", "inherit"] });
 
   const result = await new Promise<BuildManifest>((resolvePromise, reject) => {
@@ -396,9 +534,7 @@ export async function build(
           try {
             pluginResult = await plugin.resolve?.(
               args.request,
-              args.importer
-                ? path.resolve(root, args.importer)
-                : undefined,
+              args.importer ? coreIdToHook(root, args.importer, virtualIds) : undefined,
             );
           } catch (error) {
             throw new Error(
@@ -408,12 +544,13 @@ export async function build(
             );
           }
           if (pluginResult) {
-            return JSON.stringify({
-              ...pluginResult,
-              id: pluginResult.external
-                ? pluginResult.id
-                : rootRelativePath(root, pluginResult.id),
-            });
+            const coreId = pluginResult.external
+              ? pluginResult.id
+              : pluginIdToCore(root, pluginResult.id);
+            if (!pluginResult.external && isVirtualPluginId(pluginResult.id)) {
+              virtualIds.add(coreId);
+            }
+            return JSON.stringify({ ...pluginResult, id: coreId });
           }
         }
         return null;
@@ -424,7 +561,7 @@ export async function build(
           let pluginResult;
           try {
             pluginResult = await plugin.load?.(
-              path.resolve(root, args.id),
+              coreIdToHook(root, args.id, virtualIds),
               args.moduleType as never,
             );
           } catch (error) {
@@ -474,7 +611,7 @@ export async function build(
           const pluginResult = await plugin.transform?.(
             args.moduleType as never,
             source,
-            path.resolve(root, args.id),
+            coreIdToHook(root, args.id, virtualIds),
             args.environment ?? undefined,
             args.bundleName,
           );
@@ -504,7 +641,7 @@ export async function build(
           let pluginResult;
           try {
             pluginResult = await plugin.moduleSideEffects?.(
-              path.resolve(root, args.id),
+              coreIdToHook(root, args.id, virtualIds),
             );
           } catch (error) {
             throw new Error(

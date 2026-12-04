@@ -180,6 +180,8 @@ const Config = struct {
     plugins: []const Plugin,
     treeshake: bool,
     module_side_effects: ?bool = null,
+    /// tsconfig compilerOptions.esModuleInterop (host-read).
+    es_module_interop: bool = false,
 };
 
 var config: Config = undefined;
@@ -429,6 +431,7 @@ fn parseConfig(root: Json) BuildError!Config {
         .bundles = bundles.items,
         .plugins = plugins.items,
         .treeshake = jsonBool(jsonGet(root, "treeshake"), true),
+        .es_module_interop = jsonBool(jsonGet(root, "esModuleInterop"), false),
         .module_side_effects = if (jsonGet(root, "moduleSideEffects")) |v|
             if (v == .bool) v.bool else null
         else
@@ -489,6 +492,9 @@ const Module = struct {
     reference_target: ?usize = null,
     server_entry: bool = false,
     dropped: bool = false,
+    /// Converted from CommonJS by the cjs plugin (for interop
+    /// diagnostics on missing default exports).
+    was_commonjs: bool = false,
     /// Dynamic-import / require specifier literal node -> target node,
     /// recorded at link time so emission can rewrite the literal to
     /// the target chunk's path without re-matching records.
@@ -738,6 +744,91 @@ fn resolveExportInner(
     return null;
 }
 
+/// A default import (or re-export) from a CommonJS module with
+/// no default export is an error unless esModuleInterop
+/// synthesized one. Checked before shaking/chunking, which would
+/// otherwise drop or mislink it (cross-chunk emission emitted
+/// imports of the non-existent default). Other missing exports
+/// are not validated here: CJS exports defined via
+/// Object.defineProperty are not statically known.
+fn validateDefaultInterop() BuildError!void {
+    if (config.es_module_interop) return;
+    for (nodes.items, 0..) |_, index| {
+        const module = modulePtr(index) orelse continue;
+        if (module.tree == null) continue;
+        for (module.imports) |ref| {
+            if (ref.kind != .static) continue;
+            const target = followReference(ref.target);
+            if (!isCommonjsWithoutDefault(target)) continue;
+            for (ref.bindings) |binding| {
+                if (binding.type_only) continue;
+                if (!std.mem.eql(u8, binding.imported, "default")) continue;
+                return missingDefaultError(index, target, binding.local);
+            }
+        }
+        for (module.exports) |ref| {
+            if (ref.type_only or ref.kind != .re_export) continue;
+            if (ref.from_name == null or
+                !std.mem.eql(u8, ref.from_name.?, "default")) continue;
+            const from = ref.from orelse continue;
+            const target = followReference(from);
+            if (!isCommonjsWithoutDefault(target)) continue;
+            return missingDefaultError(index, target, null);
+        }
+    }
+}
+
+fn isCommonjsWithoutDefault(target: usize) bool {
+    if (nodes.items[target].kind == .external) return false;
+    const module = modulePtr(target) orelse return false;
+    if (!module.was_commonjs) return false;
+    const resolved = resolveExport(target, "default") catch return false;
+    return resolved == null;
+}
+
+fn missingDefaultError(importer: usize, target: usize, local: ?[]const u8) BuildError {
+    const module = modulePtr(importer).?;
+    const span = importBindingSpan(module, local) orelse ast.Span{ .start = 0, .end = 0 };
+    return failAt(
+        nodes.items[importer].file,
+        module.source,
+        span,
+        "Cannot resolve export \"default\" of {s} imported by {s}: " ++
+            "\"{s}\" is a CommonJS module with no default export, and " ++
+            "esModuleInterop is not enabled. Set \"esModuleInterop\": true in " ++
+            "tsconfig.json compilerOptions to import module.exports as the " ++
+            "default, or use a named import.",
+        .{ nodes.items[target].key, nodes.items[importer].key, nodes.items[target].file },
+    );
+}
+
+/// Span of the import specifier binding `local` (for diagnostics),
+/// or of the first re-export declaration when local is null.
+fn importBindingSpan(module: *Module, local: ?[]const u8) ?ast.Span {
+    const tree = module.tree orelse return null;
+    for (bodyOf(tree)) |stmt| {
+        switch (tree.data(stmt)) {
+            .import_declaration => |decl| {
+                if (local == null) continue;
+                for (tree.extra(decl.specifiers)) |spec_node| {
+                    const spec_local: NodeIndex = switch (tree.data(spec_node)) {
+                        inline .import_specifier, .import_default_specifier, .import_namespace_specifier => |spec| spec.local,
+                        else => continue,
+                    };
+                    if (std.mem.eql(u8, nodeName(tree, spec_local), local.?)) {
+                        return tree.span(spec_node);
+                    }
+                }
+            },
+            .export_named_declaration => |decl| {
+                if (local == null and decl.source != .null) return tree.span(stmt);
+            },
+            else => {},
+        }
+    }
+    return null;
+}
+
 // ---------------------------------------------------------------------
 // Host bindings
 // ---------------------------------------------------------------------
@@ -811,6 +902,22 @@ const Resolved = struct {
     id: []const u8,
     module_type: ModuleType,
 };
+
+/// Plugin virtual id: `\0`-prefixed or scheme (`virtual:thing`).
+/// Bare virtual names are indistinguishable from root-relative
+/// paths here; the host tracks those and load hooks see them
+/// verbatim either way.
+fn isVirtualId(id: []const u8) bool {
+    if (id.len > 0 and id[0] == 0) return true;
+    if (id.len == 0 or !std.ascii.isAlphabetic(id[0])) return false;
+    for (id[1..]) |c| {
+        if (c == ':') return true;
+        if (!std.ascii.isAlphanumeric(c) and c != '+' and c != '.' and c != '-') {
+            return false;
+        }
+    }
+    return false;
+}
 
 fn isManifestSpecifier(spec: []const u8) bool {
     return std.mem.eql(u8, spec, "jundle:ssr-manifest") or
@@ -1134,8 +1241,16 @@ fn loadAndTransform(
                 }
             }
         }
-        source = loaded orelse try hostLoad(file) orelse
+        source = loaded orelse try hostLoad(file) orelse {
+            if (isVirtualId(file)) {
+                return fail(
+                    "Failed to load virtual module \"{s}\": no plugin load hook returned content for it. " ++
+                        "The plugin that resolved this id must also provide a load hook.",
+                    .{file},
+                );
+            }
             return fail("Failed to load \"{s}\".", .{file});
+        };
     }
 
     // Non-JS module types get a synthesized ESM wrapper.
@@ -1169,8 +1284,11 @@ fn loadAndTransform(
     for (config.plugins) |plugin| {
         if (std.mem.eql(u8, plugin.name, "jundle:cjs-to-esm")) {
             if (effective_type == .commonjs) {
-                cjs.convert(tree) catch |err| return oom(err);
+                cjs.convert(tree, .{
+                    .synthetic_default = config.es_module_interop,
+                }) catch |err| return oom(err);
                 effective_type = .module;
+                if (modulePtr(index)) |module| module.was_commonjs = true;
             }
         } else if (std.mem.eql(u8, plugin.name, "jundle:react")) {
             // Asset transforms run in buildParsedModule, where
@@ -1209,6 +1327,14 @@ fn loadAndTransform(
         }
     }
 
+    if (effective_type == .commonjs) {
+        return fail(
+            "\"{s}\" is a CommonJS module, but the cjsToEsm plugin is not enabled. " ++
+                "Add cjsToEsm() from \"jundle/plugins/cjs-to-esm\" to the plugins array " ++
+                "to bundle CommonJS modules, or mark it external.",
+            .{file},
+        );
+    }
     if (effective_type != .module) {
         return fail("Module type {s} not supported for {s}", .{ @tagName(effective_type), file });
     }
@@ -3908,11 +4034,22 @@ fn shortHash(value: []const u8) []const u8 {
 }
 
 fn replaceExt(file: []const u8, ext: []const u8) BuildError![]const u8 {
-    const base = std.fs.path.basename(file);
+    var base = std.fs.path.basename(file);
     if (std.mem.lastIndexOfScalar(u8, base, '.')) |dot| {
-        return std.fmt.allocPrint(alloc(), "{s}{s}", .{ base[0..dot], ext });
+        if (dot > 0) base = base[0..dot];
     }
-    return std.fmt.allocPrint(alloc(), "{s}{s}", .{ base, ext });
+    // Virtual ids (`virtual:thing`, `\0thing`) must yield a plain
+    // filename: keep [A-Za-z0-9._-], fold the rest to '-', and
+    // drop leading separators.
+    var out: std.ArrayList(u8) = .empty;
+    for (base) |c| {
+        const ok = std.ascii.isAlphanumeric(c) or c == '.' or c == '_' or c == '-';
+        const folded: u8 = if (ok) c else '-';
+        if (out.items.len == 0 and (folded == '-' or folded == '.')) continue;
+        try out.append(alloc(), folded);
+    }
+    if (out.items.len == 0) try out.appendSlice(alloc(), "chunk");
+    return std.fmt.allocPrint(alloc(), "{s}{s}", .{ out.items, ext });
 }
 
 fn chunkAll() BuildError!void {
@@ -6337,6 +6474,7 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
         }
     }
 
+    try validateDefaultInterop();
     if (config.treeshake) try shake();
     try chunkAll();
     try generateManifestModules();
