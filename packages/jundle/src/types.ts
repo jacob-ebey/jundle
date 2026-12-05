@@ -15,9 +15,13 @@ export type ResolutionConfig = {
   extensions?: string[];
   /**
    * package.json fields consulted, in order, for a directory's
-   * entry point. Defaults to `["main"]`; set
-   * `["browser", "module", "main"]` for browser-style resolution.
-   * Non-string field values (e.g. a browser object map) are skipped.
+   * entry point. Defaults to `["browser", "module", "main"]`
+   * on the browser platform and `["main"]` elsewhere.
+   * Non-string field values are skipped as main fields; a
+   * `browser` object map instead remaps modules on the
+   * browser platform (bare keys from the importer's package
+   * scope, relative keys against the owning package, `false`
+   * for an empty module) and is ignored on other platforms.
    */
   mainFields?: string[];
   /**

@@ -1,12 +1,44 @@
 //! CSS text processing for the graph core: @import scanning,
-//! CSS-module class extraction/scoping, and url() rewriting.
+//! CSS-module class/keyframe extraction and scoping, and
+//! url() rewriting.
 //!
-//! This is a scanner, not a full CSS parser. It understands
-//! comments, strings, parentheses/brackets, and rule preludes
-//! well enough to find class selectors, top-level @import
-//! statements, and url() references without rewriting text
-//! inside strings or comments. Anything it does not recognize
-//! is passed through unchanged.
+//! This is a scanner, not a full CSS parser. It walks rule
+//! preludes and declaration blocks with a forward state
+//! machine that understands comments, strings, attribute
+//! brackets, parentheses, and escapes, so class-like text in
+//! strings/comments/attribute values never produces phantom
+//! classes and `:global`/`:local` handling never depends on
+//! scanning backwards. Anything it does not recognize is
+//! passed through unchanged.
+//!
+//! CSS-module semantics:
+//! - `:global(...)` / `:local(...)` wrappers are stripped;
+//!   classes inside are global/local respectively, inheriting
+//!   through nested pseudos (`:global(:not(.a))`,
+//!   `:not(:global(.a))`, `:global(:local(.a))`).
+//! - Bare `:global` / `:local` switch the mode for the rest
+//!   of the complex selector (reset at a top-level comma);
+//!   `:global { ... }` / `:local { ... }` blocks switch the
+//!   mode for everything nested inside. Pseudo names are
+//!   ASCII case-insensitive. A nested rule inherits the
+//!   mode its parent selector ended in (single complex
+//!   selector only), and a whole-selector wrapper
+//!   (`:global(.a) { ... }`) puts its block in that mode.
+//! - `@keyframes` names (including vendor-prefixed at-rules)
+//!   are scoped and exported like classes; `animation` /
+//!   `animation-name` references to locally defined
+//!   keyframes are rewritten. Keyframes defined in a global
+//!   context stay global and are not exported.
+//! - Every local class/keyframe name is exported, including
+//!   kebab-case and reserved words (the graph synthesizes
+//!   string-named exports for those). The one exception is
+//!   `default`: exporting it would be a default export, and
+//!   CSS modules have none, so `.default` / `@keyframes
+//!   default` are scoped in the asset but not exported.
+//! - CSS escapes in class/keyframe identifiers and in
+//!   @import/url() specifiers are decoded (hex and literal
+//!   escapes); the scoped name sanitizes characters that
+//!   cannot appear in a plain identifier.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -29,6 +61,12 @@ pub fn isModuleCss(file: []const u8) bool {
     return std.mem.endsWith(u8, file, ".module.css");
 }
 
+/// Drop a leading UTF-8 BOM, if present.
+pub fn stripBom(css: []const u8) []const u8 {
+    if (std.mem.startsWith(u8, css, "\xef\xbb\xbf")) return css[3..];
+    return css;
+}
+
 fn shortHash(value: []const u8) [6]u8 {
     var hash: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(value, &hash, .{});
@@ -37,39 +75,44 @@ fn shortHash(value: []const u8) [6]u8 {
     return hex[0..6].*;
 }
 
-/// Deterministic scoped name: same file + class always yields
+/// Deterministic scoped name: same file + name always yields
 /// the same name in every bundle/graph, so the server copy of
 /// a CSS module exports exactly what the client asset uses.
+/// Characters that cannot appear in a plain CSS identifier
+/// (from decoded escapes, e.g. `.foo\:bar`) become `-`, and a
+/// leading digit gets a `_` prefix, so the scoped name is
+/// always a valid identifier in the emitted asset.
 pub fn scopedName(alloc: Allocator, file: []const u8, class: []const u8) Allocator.Error![]const u8 {
     const key = try std.fmt.allocPrint(alloc, "{s}\x00{s}", .{ file, class });
     const short = shortHash(key);
-    return std.fmt.allocPrint(alloc, "{s}_{s}", .{ class, &short });
+    var base: std.ArrayList(u8) = .empty;
+    for (class) |c| {
+        const keep = std.ascii.isAlphanumeric(c) or c == '_' or c == '-' or c >= 0x80;
+        try base.append(alloc, if (keep) c else '-');
+    }
+    const needs_prefix = base.items.len == 0 or
+        std.ascii.isDigit(base.items[0]) or
+        (base.items.len > 1 and base.items[0] == '-' and
+            std.ascii.isDigit(base.items[1]));
+    return std.fmt.allocPrint(alloc, "{s}{s}_{s}", .{
+        if (needs_prefix) "_" else "",
+        base.items,
+        &short,
+    });
 }
 
 fn isIdentStart(c: u8) bool {
-    return std.ascii.isAlphabetic(c) or c == '_' or c == '-' or c >= 0x80;
+    return std.ascii.isAlphabetic(c) or c == '_' or c >= 0x80;
 }
 
 fn isIdentChar(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '_' or c == '-' or c >= 0x80;
 }
 
-/// A class name exportable as a JS named export.
-pub fn isJsIdentifier(name: []const u8) bool {
-    if (name.len == 0) return false;
-    const first = name[0];
-    if (!(std.ascii.isAlphabetic(first) or first == '_' or first == '$' or first >= 0x80))
-        return false;
-    for (name[1..]) |c| {
-        if (!(std.ascii.isAlphanumeric(c) or c == '_' or c == '$' or c >= 0x80))
-            return false;
-    }
-    return true;
-}
-
 /// Skip a comment or string starting at `i`; returns the index
 /// just past it, or null when neither starts there.
 fn skipCommentOrString(css: []const u8, i: usize) ?usize {
+    if (i >= css.len) return null;
     if (i + 1 < css.len and css[i] == '/' and css[i + 1] == '*') {
         const end = std.mem.indexOfPos(u8, css, i + 2, "*/") orelse return css.len;
         return end + 2;
@@ -90,101 +133,282 @@ fn skipCommentOrString(css: []const u8, i: usize) ?usize {
 }
 
 fn skipWsAndComments(css: []const u8, start: usize) usize {
+    return skipWsAndCommentsIn(css, start, css.len);
+}
+
+fn skipWsAndCommentsIn(css: []const u8, start: usize, end: usize) usize {
     var i = start;
-    while (i < css.len) {
+    while (i < end) {
         if (std.ascii.isWhitespace(css[i])) {
             i += 1;
-        } else if (i + 1 < css.len and css[i] == '/' and css[i + 1] == '*') {
-            i = skipCommentOrString(css, i).?;
+        } else if (i + 1 < end and css[i] == '/' and css[i + 1] == '*') {
+            i = @min(skipCommentOrString(css, i).?, end);
         } else break;
     }
     return i;
 }
 
-/// Read a quoted string at `i` (css[i] is the quote); returns
-/// the unquoted contents and the index past the closing quote.
-fn readString(css: []const u8, i: usize) struct { value: []const u8, end: usize } {
+fn trimRange(css: []const u8, start: usize, end: usize) struct { start: usize, end: usize } {
+    var s = skipWsAndCommentsIn(css, start, end);
+    var e = end;
+    while (e > s and std.ascii.isWhitespace(css[e - 1])) e -= 1;
+    // A trailing comment is not part of the trimmed text.
+    if (e >= s + 2 and std.mem.endsWith(u8, css[s..e], "*/")) {
+        if (std.mem.lastIndexOf(u8, css[s..e], "/*")) |at| {
+            e = s + at;
+            while (e > s and std.ascii.isWhitespace(css[e - 1])) e -= 1;
+        }
+    }
+    _ = &s;
+    return .{ .start = s, .end = e };
+}
+
+/// Decode CSS escapes in `raw`: `\XX` hex escapes (1-6 digits
+/// plus one optional whitespace terminator) become the code
+/// point, `\<char>` is the char itself, and in strings a
+/// backslash-newline is a line continuation (removed).
+/// Invalid code points become U+FFFD.
+fn decodeEscapes(alloc: Allocator, raw: []const u8, string_mode: bool) Allocator.Error![]const u8 {
+    if (std.mem.indexOfScalar(u8, raw, '\\') == null) return raw;
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < raw.len) {
+        if (raw[i] != '\\') {
+            try out.append(alloc, raw[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if (i >= raw.len) {
+            try out.appendSlice(alloc, "\u{fffd}");
+            break;
+        }
+        const c = raw[i];
+        if (c == '\n' or c == '\r' or c == 0x0c) {
+            // Line continuation in strings; an invalid escape
+            // elsewhere. Either way it contributes nothing.
+            if (c == '\r' and i + 1 < raw.len and raw[i + 1] == '\n') i += 1;
+            i += 1;
+            _ = string_mode;
+            continue;
+        }
+        if (std.ascii.isHex(c)) {
+            var value: u32 = 0;
+            var digits: usize = 0;
+            while (i < raw.len and digits < 6 and std.ascii.isHex(raw[i])) : (digits += 1) {
+                value = value * 16 + (std.fmt.charToDigit(raw[i], 16) catch unreachable);
+                i += 1;
+            }
+            // One whitespace terminator is part of the escape.
+            if (i < raw.len and std.ascii.isWhitespace(raw[i])) {
+                if (raw[i] == '\r' and i + 1 < raw.len and raw[i + 1] == '\n') i += 1;
+                i += 1;
+            }
+            const codepoint: u21 = if (value == 0 or value > 0x10ffff or
+                (value >= 0xd800 and value <= 0xdfff))
+                0xfffd
+            else
+                @intCast(value);
+            var buf: [4]u8 = undefined;
+            const len = std.unicode.utf8Encode(codepoint, &buf) catch unreachable;
+            try out.appendSlice(alloc, buf[0..len]);
+            continue;
+        }
+        try out.append(alloc, c);
+        i += 1;
+    }
+    return out.items;
+}
+
+const IdentToken = struct {
+    start: usize,
+    end: usize, // one past the token
+};
+
+/// Parse a CSS identifier token at `start` (within `end`):
+/// ident-start, `-` followed by ident-start/`-`/escape, or an
+/// escape, then ident chars and escapes. Null when no valid
+/// identifier starts there (e.g. a digit).
+fn parseIdent(css: []const u8, start: usize, end: usize) ?IdentToken {
+    if (start >= end) return null;
+    var i = start;
+    if (css[i] == '-') {
+        i += 1;
+        if (i >= end) return null;
+        if (!isIdentStart(css[i]) and css[i] != '-' and css[i] != '\\') return null;
+    } else if (!isIdentStart(css[i]) and css[i] != '\\') {
+        return null;
+    }
+    while (i < end) {
+        const c = css[i];
+        if (isIdentChar(c)) {
+            i += 1;
+        } else if (c == '\\') {
+            if (i + 1 >= end) return null;
+            const next = css[i + 1];
+            if (next == '\n' or next == '\r' or next == 0x0c) return null;
+            i += 2;
+            if (std.ascii.isHex(next)) {
+                var digits: usize = 1;
+                while (i < end and digits < 6 and std.ascii.isHex(css[i])) : (digits += 1) {
+                    i += 1;
+                }
+                if (i < end and std.ascii.isWhitespace(css[i])) {
+                    if (css[i] == '\r' and i + 1 < end and css[i + 1] == '\n') i += 1;
+                    i += 1;
+                }
+            }
+        } else break;
+    }
+    if (i == start) return null;
+    return .{ .start = start, .end = i };
+}
+
+fn decodeIdent(alloc: Allocator, css: []const u8, token: IdentToken) Allocator.Error![]const u8 {
+    return decodeEscapes(alloc, css[token.start..token.end], false);
+}
+
+fn lowerAscii(alloc: Allocator, text: []const u8) Allocator.Error![]const u8 {
+    const copy = try alloc.dupe(u8, text);
+    for (copy) |*c| c.* = std.ascii.toLower(c.*);
+    return copy;
+}
+
+/// Read a quoted string at `i` (css[i] is the quote): raw
+/// content range and the index past the closing quote.
+fn readString(css: []const u8, i: usize) struct {
+    content_start: usize,
+    content_end: usize,
+    end: usize,
+} {
     const quote = css[i];
     var j = i + 1;
     while (j < css.len) : (j += 1) {
         if (css[j] == '\\') {
             j += 1;
         } else if (css[j] == quote) {
-            return .{ .value = css[i + 1 .. j], .end = j + 1 };
+            return .{ .content_start = i + 1, .content_end = j, .end = j + 1 };
         }
     }
-    return .{ .value = css[i + 1 ..], .end = css.len };
+    return .{ .content_start = i + 1, .content_end = css.len, .end = css.len };
+}
+
+/// Parse a `url(...)` function at `i` (an identifier token
+/// decoding to `url` immediately followed by `(`). Returns
+/// the decoded specifier and the index past `)`.
+fn parseUrlFunction(
+    alloc: Allocator,
+    css: []const u8,
+    i: usize,
+) Allocator.Error!?struct { spec: []const u8, end: usize } {
+    const token = parseIdent(css, i, css.len) orelse return null;
+    const name = try decodeIdent(alloc, css, token);
+    if (!std.ascii.eqlIgnoreCase(name, "url")) return null;
+    if (token.end >= css.len or css[token.end] != '(') return null;
+    var j = skipWsAndComments(css, token.end + 1);
+    var spec: []const u8 = "";
+    if (j < css.len and (css[j] == '"' or css[j] == '\'')) {
+        const read = readString(css, j);
+        spec = try decodeEscapes(alloc, css[read.content_start..read.content_end], true);
+        j = skipWsAndComments(css, read.end);
+    } else {
+        const start = j;
+        while (j < css.len and css[j] != ')') {
+            if (css[j] == '\\' and j + 1 < css.len) {
+                j += 2;
+            } else {
+                j += 1;
+            }
+        }
+        const raw = std.mem.trim(u8, css[start..j], " \t\r\n\x0c");
+        spec = try decodeEscapes(alloc, raw, false);
+    }
+    if (j >= css.len or css[j] != ')') return null;
+    return .{ .spec = spec, .end = j + 1 };
+}
+
+/// One segment of a rule list / declaration block: text up to
+/// the next top-level `{`, `;`, or `}` (paren/bracket depth
+/// zero, strings/comments/escapes skipped).
+const Segment = struct {
+    end: usize,
+    terminator: ?u8,
+};
+
+fn readSegment(css: []const u8, start: usize) Segment {
+    var i = start;
+    var paren: usize = 0;
+    var bracket: usize = 0;
+    while (i < css.len) {
+        if (skipCommentOrString(css, i)) |past| {
+            i = past;
+            continue;
+        }
+        const c = css[i];
+        if (c == '\\') {
+            i = @min(i + 2, css.len);
+            continue;
+        }
+        switch (c) {
+            '(' => paren += 1,
+            ')' => paren -|= 1,
+            '[' => bracket += 1,
+            ']' => bracket -|= 1,
+            '{', ';', '}' => if (paren == 0 and bracket == 0) {
+                return .{ .end = i, .terminator = c };
+            },
+            else => {},
+        }
+        i += 1;
+    }
+    return .{ .end = css.len, .terminator = null };
 }
 
 /// Top-level @import statements. Per CSS, @import must precede
 /// all other rules except @charset and @layer statements; the
 /// scan stops at the first other construct, so a late @import
 /// is left in the output untouched (browsers ignore it there).
+/// A leading BOM is skipped.
 pub fn scanImports(alloc: Allocator, css: []const u8) Allocator.Error![]const Import {
     var imports: std.ArrayList(Import) = .empty;
-    var i = skipWsAndComments(css, 0);
+    var i = skipWsAndComments(css, css.len - stripBom(css).len);
     while (i < css.len) {
-        if (!std.mem.startsWith(u8, css[i..], "@")) break;
-        // At-rule name.
-        var name_end = i + 1;
-        while (name_end < css.len and isIdentChar(css[name_end])) name_end += 1;
-        const name = css[i + 1 .. name_end];
-        if (std.ascii.eqlIgnoreCase(name, "charset") or
-            std.ascii.eqlIgnoreCase(name, "layer"))
-        {
-            // Statement forms end at ';'; a @layer block ends
-            // the import region.
-            const semi = std.mem.indexOfScalarPos(u8, css, name_end, ';');
-            const brace = std.mem.indexOfScalarPos(u8, css, name_end, '{');
-            if (semi == null or (brace != null and brace.? < semi.?)) break;
-            i = skipWsAndComments(css, semi.? + 1);
+        if (css[i] == ';') {
+            i = skipWsAndComments(css, i + 1);
             continue;
         }
-        if (!std.ascii.eqlIgnoreCase(name, "import")) break;
-        var j = skipWsAndComments(css, name_end);
+        if (css[i] != '@') break;
+        const token = parseIdent(css, i + 1, css.len) orelse break;
+        const name = try lowerAscii(alloc, try decodeIdent(alloc, css, token));
+        if (std.mem.eql(u8, name, "charset") or std.mem.eql(u8, name, "layer")) {
+            // Statement forms end at ';'; a @layer block ends
+            // the import region.
+            const segment = readSegment(css, token.end);
+            if (segment.terminator == null or segment.terminator.? != ';') break;
+            i = skipWsAndComments(css, segment.end + 1);
+            continue;
+        }
+        if (!std.mem.eql(u8, name, "import")) break;
+        var j = skipWsAndComments(css, token.end);
         var spec: []const u8 = "";
         if (j < css.len and (css[j] == '"' or css[j] == '\'')) {
             const read = readString(css, j);
-            spec = read.value;
+            spec = try decodeEscapes(alloc, css[read.content_start..read.content_end], true);
             j = read.end;
-        } else if (std.ascii.startsWithIgnoreCase(css[j..], "url(")) {
-            j = skipWsAndComments(css, j + 4);
-            if (j < css.len and (css[j] == '"' or css[j] == '\'')) {
-                const read = readString(css, j);
-                spec = read.value;
-                j = skipWsAndComments(css, read.end);
-            } else {
-                const close = std.mem.indexOfScalarPos(u8, css, j, ')') orelse css.len;
-                spec = std.mem.trim(u8, css[j..close], " \t\r\n");
-                j = close;
-            }
-            if (j < css.len and css[j] == ')') j += 1;
+        } else if (try parseUrlFunction(alloc, css, j)) |url| {
+            spec = url.spec;
+            j = url.end;
         } else break;
-        // Condition runs to the terminating ';' at paren depth 0.
-        const cond_start = j;
-        var depth: usize = 0;
-        while (j < css.len) : (j += 1) {
-            if (skipCommentOrString(css, j)) |past| {
-                j = past - 1;
-                continue;
-            }
-            switch (css[j]) {
-                '(' => depth += 1,
-                ')' => depth -|= 1,
-                ';' => if (depth == 0) break,
-                '{' => if (depth == 0) break,
-                else => {},
-            }
-        }
-        if (j >= css.len or css[j] != ';') break;
-        const condition = std.mem.trim(u8, css[cond_start..j], " \t\r\n");
+        const segment = readSegment(css, j);
+        if (segment.terminator == null or segment.terminator.? != ';') break;
+        const condition = std.mem.trim(u8, css[j..segment.end], " \t\r\n\x0c");
         try imports.append(alloc, .{
             .spec = spec,
             .condition = condition,
             .start = i,
-            .end = j + 1,
+            .end = segment.end + 1,
         });
-        i = skipWsAndComments(css, j + 1);
+        i = skipWsAndComments(css, segment.end + 1);
     }
     return imports.items;
 }
@@ -207,162 +431,878 @@ pub fn stripImports(
     return out.items;
 }
 
-const PreludeAction = enum { collect, rewrite };
+/// Parsed @import condition: an optional cascade layer, an
+/// optional supports condition (the text inside
+/// `supports(...)`), and the remaining media query list.
+/// Accepts `layer`, `layer(<name>)`, legacy `layer <name>`,
+/// and `supports(...)` in either order, case-insensitively.
+pub const ImportCondition = struct {
+    layer_present: bool = false,
+    layer_name: ?[]const u8 = null,
+    supports: ?[]const u8 = null,
+    media: []const u8 = "",
+};
 
-/// Walk rule preludes -- the segment before each '{' -- and
-/// invoke `visit` on each class selector found. Segments
-/// ending at ';' or '}' are declarations and are never
-/// scanned, so url(foo.png) or margin:.5em cannot produce
-/// phantom classes. At-rule preludes (@media, @keyframes,
-/// ...) contain no class selectors of their own; nested
-/// rules inside them have their own preludes.
-fn walkClasses(
-    alloc: Allocator,
-    css: []const u8,
-    comptime action: PreludeAction,
-    ctx: anytype,
-    comptime visit: fn (@TypeOf(ctx), []const u8) Allocator.Error!?[]const u8,
-) Allocator.Error![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
-    var copied: usize = 0;
-    var segment_start: usize = 0;
-    var i: usize = 0;
+fn captureParens(css: []const u8, open: usize) ?struct { start: usize, end: usize, past: usize } {
+    var depth: usize = 0;
+    var i = open;
     while (i < css.len) {
         if (skipCommentOrString(css, i)) |past| {
             i = past;
             continue;
         }
         switch (css[i]) {
-            '{' => {
-                const segment = css[segment_start..i];
-                const trimmed = std.mem.trimStart(u8, segment, " \t\r\n");
-                if (trimmed.len == 0 or trimmed[0] != '@') {
-                    var j: usize = 0;
-                    while (j < segment.len) {
-                        if (skipCommentOrString(segment, j)) |past| {
-                            j = past;
-                            continue;
-                        }
-                        if (segment[j] != '.' or j + 1 >= segment.len or
-                            !isIdentStart(segment[j + 1]) or
-                            (segment[j + 1] == '-' and
-                                (j + 2 >= segment.len or !isIdentStart(segment[j + 2]))))
-                        {
-                            j += 1;
-                            continue;
-                        }
-                        if (enclosingPseudo(segment, 0, j)) |pseudo| {
-                            if (std.mem.eql(u8, pseudo, "global")) {
-                                j += 1;
-                                continue;
-                            }
-                        }
-                        var end = j + 1;
-                        while (end < segment.len and isIdentChar(segment[end])) end += 1;
-                        const class = segment[j + 1 .. end];
-                        if (try visit(ctx, class)) |replacement| {
-                            if (action == .rewrite) {
-                                try out.appendSlice(alloc, css[copied .. segment_start + j + 1]);
-                                try out.appendSlice(alloc, replacement);
-                                copied = segment_start + end;
-                            }
-                        }
-                        j = end;
-                    }
-                }
-                segment_start = i + 1;
-                i += 1;
-            },
-            '}', ';' => {
-                segment_start = i + 1;
-                i += 1;
-            },
-            else => i += 1,
-        }
-    }
-    if (action == .collect) return css;
-    try out.appendSlice(alloc, css[copied..]);
-    return out.items;
-}
-
-/// The pseudo-class name whose '(' encloses position `at`
-/// within [start, at), e.g. "global" for :global(.a). Null
-/// when not inside parens or the parens are not a pseudo's.
-fn enclosingPseudo(css: []const u8, start: usize, at: usize) ?[]const u8 {
-    var depth: usize = 0;
-    var i = at;
-    while (i > start) {
-        i -= 1;
-        switch (css[i]) {
-            ')' => depth += 1,
-            '(' => {
-                if (depth == 0) {
-                    // Name immediately before '('.
-                    var name_start = i;
-                    while (name_start > start and isIdentChar(css[name_start - 1]))
-                        name_start -= 1;
-                    if (name_start == i) return null;
-                    return css[name_start..i];
-                }
+            '(' => depth += 1,
+            ')' => {
                 depth -= 1;
+                if (depth == 0) {
+                    return .{ .start = open + 1, .end = i, .past = i + 1 };
+                }
             },
-            '{', '}', ';' => return null,
+            '\\' => i += 1,
             else => {},
         }
+        i += 1;
     }
     return null;
 }
 
-/// Classes defined by a CSS module, in first-appearance order,
-/// restricted to names exportable as JS identifiers.
+pub fn parseImportCondition(
+    alloc: Allocator,
+    condition: []const u8,
+) Allocator.Error!ImportCondition {
+    var result: ImportCondition = .{};
+    var i: usize = 0;
+    while (true) {
+        i = skipWsAndComments(condition, i);
+        const token = parseIdent(condition, i, condition.len) orelse break;
+        const name = try lowerAscii(alloc, try decodeIdent(alloc, condition, token));
+        if (std.mem.eql(u8, name, "layer")) {
+            const present = result.layer_present;
+            result.layer_present = true;
+            const j = skipWsAndComments(condition, token.end);
+            if (j < condition.len and condition[j] == '(') {
+                const captured = captureParens(condition, j) orelse break;
+                if (!present) {
+                    const inner = trimRange(condition, captured.start, captured.end);
+                    result.layer_name = condition[inner.start..inner.end];
+                }
+                i = captured.past;
+                continue;
+            }
+            // Legacy `layer <name>`: the next identifier is
+            // the name unless it starts the supports/media
+            // part (`layer supports(...)`, `layer screen`).
+            if (parseIdent(condition, j, condition.len)) |name_token| {
+                const candidate = try lowerAscii(
+                    alloc,
+                    try decodeIdent(alloc, condition, name_token),
+                );
+                const media_starts = [_][]const u8{
+                    "supports", "layer",  "all", "screen",
+                    "print",    "speech", "not", "only",
+                    "and",      "or",
+                };
+                var is_media = false;
+                for (media_starts) |word| {
+                    if (std.mem.eql(u8, candidate, word)) is_media = true;
+                }
+                if (!is_media) {
+                    var name_end = name_token.end;
+                    // Dotted layer names: foo.bar.baz.
+                    while (name_end < condition.len and condition[name_end] == '.') {
+                        const part = parseIdent(condition, name_end + 1, condition.len) orelse break;
+                        name_end = part.end;
+                    }
+                    if (!present) result.layer_name = condition[j..name_end];
+                    i = name_end;
+                    continue;
+                }
+            }
+            i = j;
+            continue;
+        }
+        if (std.mem.eql(u8, name, "supports")) {
+            const j = skipWsAndComments(condition, token.end);
+            if (j >= condition.len or condition[j] != '(') break;
+            const captured = captureParens(condition, j) orelse break;
+            const inner = trimRange(condition, captured.start, captured.end);
+            const text = condition[inner.start..inner.end];
+            if (result.supports) |existing| {
+                result.supports = try std.fmt.allocPrint(
+                    alloc,
+                    "({s}) and ({s})",
+                    .{ existing, text },
+                );
+            } else {
+                result.supports = text;
+            }
+            i = captured.past;
+            continue;
+        }
+        break;
+    }
+    const rest = trimRange(condition, i, condition.len);
+    result.media = condition[rest.start..rest.end];
+    return result;
+}
+
+/// Canonical form of an @import condition for duplicate
+/// detection: layer/supports/media parsed (so `layer(base)`
+/// and `layer base` agree), whitespace collapsed and spaces
+/// around punctuation dropped outside strings.
+pub fn canonicalImportCondition(
+    alloc: Allocator,
+    condition: []const u8,
+) Allocator.Error![]const u8 {
+    const parsed = try parseImportCondition(alloc, condition);
+    const layer = if (!parsed.layer_present)
+        "-"
+    else
+        parsed.layer_name orelse "";
+    return std.fmt.allocPrint(alloc, "{s}\x00{s}\x00{s}", .{
+        layer,
+        try canonicalConditionText(alloc, parsed.supports orelse ""),
+        try canonicalConditionText(alloc, parsed.media),
+    });
+}
+
+fn canonicalConditionText(alloc: Allocator, text: []const u8) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    var pending_space = false;
+    while (i < text.len) {
+        if (text[i] == '"' or text[i] == '\'') {
+            if (pending_space and out.items.len > 0) try out.append(alloc, ' ');
+            pending_space = false;
+            const past = skipCommentOrString(text, i).?;
+            try out.appendSlice(alloc, text[i..past]);
+            i = past;
+            continue;
+        }
+        if (i + 1 < text.len and text[i] == '/' and text[i + 1] == '*') {
+            pending_space = true;
+            i = skipCommentOrString(text, i).?;
+            continue;
+        }
+        const c = text[i];
+        if (std.ascii.isWhitespace(c)) {
+            pending_space = true;
+            i += 1;
+            continue;
+        }
+        const tight = c == '(' or c == ')' or c == ':' or c == ',';
+        if (pending_space and out.items.len > 0 and !tight and
+            out.items[out.items.len - 1] != '(' and
+            out.items[out.items.len - 1] != ':' and
+            out.items[out.items.len - 1] != ',')
+        {
+            try out.append(alloc, ' ');
+        }
+        pending_space = false;
+        try out.append(alloc, c);
+        i += 1;
+    }
+    return out.items;
+}
+
+const Mode = enum { local, global };
+
+const Edit = struct {
+    start: usize,
+    end: usize,
+    replacement: []const u8,
+};
+
+const Keyframe = struct {
+    name: []const u8,
+    scoped: []const u8,
+};
+
+const Scanner = struct {
+    alloc: Allocator,
+    css: []const u8,
+    file: []const u8,
+    /// False for plain CSS: wrappers/switches are stripped
+    /// but nothing is scoped or collected.
+    scope_locals: bool,
+    exports: std.ArrayList(Class) = .empty,
+    keyframes: std.ArrayList(Keyframe) = .empty,
+    /// Keyframes known before this pass (rewrite pass), for
+    /// animation references preceding their definition.
+    known_keyframes: []const Keyframe = &.{},
+    edits: std.ArrayList(Edit) = .empty,
+
+    fn effectiveLocal(self: *Scanner, mode: Mode) bool {
+        return self.scope_locals and mode == .local;
+    }
+
+    fn addEdit(self: *Scanner, start: usize, end: usize, replacement: []const u8) Allocator.Error!void {
+        try self.edits.append(self.alloc, .{
+            .start = start,
+            .end = end,
+            .replacement = replacement,
+        });
+    }
+
+    /// Scoped name for a local class/keyframe, recording the
+    /// export (first-appearance order, deduped by name).
+    /// `default` is scoped but never exported.
+    fn addExport(self: *Scanner, name: []const u8) Allocator.Error![]const u8 {
+        for (self.exports.items) |existing| {
+            if (std.mem.eql(u8, existing.name, name)) return existing.scoped;
+        }
+        const scoped = try scopedName(self.alloc, self.file, name);
+        if (!std.mem.eql(u8, name, "default")) {
+            try self.exports.append(self.alloc, .{ .name = name, .scoped = scoped });
+        }
+        return scoped;
+    }
+
+    fn addKeyframe(self: *Scanner, name: []const u8) Allocator.Error![]const u8 {
+        for (self.keyframes.items) |existing| {
+            if (std.mem.eql(u8, existing.name, name)) return existing.scoped;
+        }
+        const scoped = try self.addExport(name);
+        try self.keyframes.append(self.alloc, .{ .name = name, .scoped = scoped });
+        return scoped;
+    }
+
+    fn keyframeScoped(self: *Scanner, name: []const u8) ?[]const u8 {
+        for (self.known_keyframes) |existing| {
+            if (std.mem.eql(u8, existing.name, name)) return existing.scoped;
+        }
+        for (self.keyframes.items) |existing| {
+            if (std.mem.eql(u8, existing.name, name)) return existing.scoped;
+        }
+        return null;
+    }
+
+    const BlockKind = enum { stylesheet, block, keyframes };
+
+    /// Parse a rule/declaration list starting at `start`;
+    /// returns the index just past the matching `}` (or the
+    /// end of input).
+    fn parseBlock(
+        self: *Scanner,
+        start: usize,
+        mode: Mode,
+        kind: BlockKind,
+    ) Allocator.Error!usize {
+        var i = start;
+        while (i < self.css.len) {
+            const segment = readSegment(self.css, i);
+            const terminator = segment.terminator orelse {
+                if (kind == .block) {
+                    try self.processDeclaration(i, segment.end, mode);
+                }
+                return self.css.len;
+            };
+            switch (terminator) {
+                '{' => {
+                    i = try self.parseRuleBlock(i, segment.end, mode, kind);
+                },
+                ';' => {
+                    if (kind == .block) {
+                        try self.processDeclaration(i, segment.end, mode);
+                    }
+                    i = segment.end + 1;
+                },
+                '}' => {
+                    if (kind == .block) {
+                        try self.processDeclaration(i, segment.end, mode);
+                    }
+                    return segment.end + 1;
+                },
+                else => unreachable,
+            }
+        }
+        return self.css.len;
+    }
+
+    /// Handle one `prelude { ... }` construct; `brace` is the
+    /// index of `{`. Returns the index past the block.
+    fn parseRuleBlock(
+        self: *Scanner,
+        start: usize,
+        brace: usize,
+        mode: Mode,
+        kind: BlockKind,
+    ) Allocator.Error!usize {
+        const css = self.css;
+        // `:global { ... }` / `:local { ... }` block switch.
+        if (try self.blockSwitch(start, brace)) |switch_mode| {
+            try self.addEdit(switch_mode.token_start, brace + 1, "");
+            const past = try self.parseBlock(brace + 1, switch_mode.mode, .block);
+            if (past > brace + 1 and past <= css.len and css[past - 1] == '}') {
+                try self.addEdit(past - 1, past, "");
+            }
+            return past;
+        }
+        const trimmed = trimRange(css, start, brace);
+        if (trimmed.start < brace and css[trimmed.start] == '@') {
+            const block_kind = try self.processAtRulePrelude(trimmed.start, brace, mode);
+            return self.parseBlock(brace + 1, mode, block_kind);
+        }
+        if (kind == .keyframes) {
+            // Keyframe selector (from/to/percentages): no
+            // class selectors; declarations inside.
+            return self.parseBlock(brace + 1, mode, .block);
+        }
+        if (self.isCustomPropertyDeclaration(start, brace)) {
+            return self.skipBalancedBlock(brace);
+        }
+        const selector = try self.processSelector(start, brace, mode);
+        // The block inherits the mode the selector ended in,
+        // or the wrapper mode when the whole selector is one
+        // `:global(...)` / `:local(...)` (its declarations
+        // and nested rules are in that context).
+        const block_mode = if (selector.top_comma)
+            mode
+        else if (try self.wholeWrapperMode(start, brace)) |wrapper_mode|
+            wrapper_mode
+        else
+            selector.final_mode;
+        return self.parseBlock(brace + 1, block_mode, .block);
+    }
+
+    /// A prelude that is exactly `:global` / `:local` (or the
+    /// empty functional form): a block switch.
+    fn blockSwitch(
+        self: *Scanner,
+        start: usize,
+        end: usize,
+    ) Allocator.Error!?struct { mode: Mode, token_start: usize } {
+        const css = self.css;
+        const trimmed = trimRange(css, start, end);
+        var i = trimmed.start;
+        if (i >= trimmed.end or css[i] != ':') return null;
+        if (i + 1 < trimmed.end and css[i + 1] == ':') return null;
+        const token = parseIdent(css, i + 1, trimmed.end) orelse return null;
+        const name = try lowerAscii(self.alloc, try decodeIdent(self.alloc, css, token));
+        const mode: Mode = if (std.mem.eql(u8, name, "global"))
+            .global
+        else if (std.mem.eql(u8, name, "local"))
+            .local
+        else
+            return null;
+        i = skipWsAndCommentsIn(css, token.end, trimmed.end);
+        if (i < trimmed.end and css[i] == '(') {
+            i = skipWsAndCommentsIn(css, i + 1, trimmed.end);
+            if (i >= trimmed.end or css[i] != ')') return null;
+            i = skipWsAndCommentsIn(css, i + 1, trimmed.end);
+        }
+        if (i != trimmed.end) return null;
+        return .{ .mode = mode, .token_start = trimmed.start };
+    }
+
+    /// At-rule prelude: scope/collect a @keyframes name, scan
+    /// @scope preludes and @supports selector() arguments for
+    /// classes, and report the block kind. Other at-rule
+    /// preludes (@media, @layer, ...) contain no class
+    /// selectors and are left alone.
+    fn processAtRulePrelude(
+        self: *Scanner,
+        start: usize,
+        end: usize,
+        mode: Mode,
+    ) Allocator.Error!BlockKind {
+        const css = self.css;
+        const token = parseIdent(css, start + 1, end) orelse return .block;
+        const name = try lowerAscii(self.alloc, try decodeIdent(self.alloc, css, token));
+        if (isKeyframesName(name)) {
+            const name_start = skipWsAndCommentsIn(css, token.end, end);
+            if (name_start < end and (css[name_start] == '"' or css[name_start] == '\'')) {
+                const read = readString(css, name_start);
+                const decoded = try decodeEscapes(
+                    self.alloc,
+                    css[read.content_start..@min(read.content_end, end)],
+                    true,
+                );
+                if (self.effectiveLocal(mode) and !isReservedKeyframeName(decoded)) {
+                    const scoped = try self.addKeyframe(decoded);
+                    try self.addEdit(name_start, @min(read.end, end), scoped);
+                }
+            } else if (parseIdent(css, name_start, end)) |name_token| {
+                const decoded = try decodeIdent(self.alloc, css, name_token);
+                if (self.effectiveLocal(mode) and !isReservedKeyframeName(decoded)) {
+                    const scoped = try self.addKeyframe(decoded);
+                    try self.addEdit(name_token.start, name_token.end, scoped);
+                }
+            }
+            return .keyframes;
+        }
+        if (std.mem.eql(u8, name, "scope")) {
+            _ = try self.processSelector(token.end, end, mode);
+        } else if (std.mem.eql(u8, name, "supports")) {
+            try self.processSupportsSelectorArgs(token.end, end, mode);
+        }
+        return .block;
+    }
+
+    fn isKeyframesName(name: []const u8) bool {
+        if (std.mem.eql(u8, name, "keyframes")) return true;
+        const prefixes = [_][]const u8{ "-webkit-", "-moz-", "-o-", "-ms-" };
+        for (prefixes) |prefix| {
+            if (std.mem.startsWith(u8, name, prefix) and
+                std.mem.eql(u8, name[prefix.len..], "keyframes"))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn isReservedKeyframeName(name: []const u8) bool {
+        const reserved = [_][]const u8{
+            "none",   "initial",      "inherit", "unset",
+            "revert", "revert-layer",
+        };
+        for (reserved) |word| {
+            if (std.ascii.eqlIgnoreCase(name, word)) return true;
+        }
+        return false;
+    }
+
+    /// Classes inside `@supports selector(...)` arguments.
+    fn processSupportsSelectorArgs(
+        self: *Scanner,
+        start: usize,
+        end: usize,
+        mode: Mode,
+    ) Allocator.Error!void {
+        const css = self.css;
+        var i = start;
+        while (i < end) {
+            if (skipCommentOrString(css, i)) |past| {
+                i = @min(past, end);
+                continue;
+            }
+            if (parseIdent(css, i, end)) |token| {
+                const name = try decodeIdent(self.alloc, css, token);
+                if (std.ascii.eqlIgnoreCase(name, "selector") and
+                    token.end < end and css[token.end] == '(')
+                {
+                    if (captureParens(css, token.end)) |captured| {
+                        _ = try self.processSelector(
+                            captured.start,
+                            @min(captured.end, end),
+                            mode,
+                        );
+                        i = @min(captured.past, end);
+                        continue;
+                    }
+                }
+                i = token.end;
+                continue;
+            }
+            i += 1;
+        }
+    }
+
+    /// The wrapper mode when the trimmed selector is
+    /// exactly one `:global(...)` / `:local(...)`.
+    fn wholeWrapperMode(
+        self: *Scanner,
+        start: usize,
+        end: usize,
+    ) Allocator.Error!?Mode {
+        const css = self.css;
+        const trimmed = trimRange(css, start, end);
+        if (trimmed.start >= trimmed.end or css[trimmed.start] != ':') {
+            return null;
+        }
+        if (trimmed.start + 1 < trimmed.end and css[trimmed.start + 1] == ':') {
+            return null;
+        }
+        const token = parseIdent(css, trimmed.start + 1, trimmed.end) orelse
+            return null;
+        const name = try decodeIdent(self.alloc, css, token);
+        const wrapper_mode: Mode = if (std.ascii.eqlIgnoreCase(name, "global"))
+            .global
+        else if (std.ascii.eqlIgnoreCase(name, "local"))
+            .local
+        else
+            return null;
+        if (token.end >= trimmed.end or css[token.end] != '(') return null;
+        const captured = captureParens(css, token.end) orelse return null;
+        if (captured.past != trimmed.end) return null;
+        return wrapper_mode;
+    }
+
+    fn isCustomPropertyDeclaration(self: *Scanner, start: usize, end: usize) bool {
+        const css = self.css;
+        const i = skipWsAndCommentsIn(css, start, end);
+        if (!std.mem.startsWith(u8, css[i..end], "--")) return false;
+        const token = parseIdent(css, i, end) orelse return false;
+        const j = skipWsAndCommentsIn(css, token.end, end);
+        return j < end and css[j] == ':';
+    }
+
+    fn skipBalancedBlock(self: *Scanner, brace: usize) usize {
+        const css = self.css;
+        var depth: usize = 0;
+        var i = brace;
+        while (i < css.len) {
+            if (skipCommentOrString(css, i)) |past| {
+                i = past;
+                continue;
+            }
+            switch (css[i]) {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if (depth == 0) return i + 1;
+                },
+                '\\' => i += 1,
+                else => {},
+            }
+            i += 1;
+        }
+        return css.len;
+    }
+
+    const SelectorResult = struct {
+        final_mode: Mode,
+        top_comma: bool,
+    };
+
+    /// Scan a selector list: strip :global/:local wrappers
+    /// and bare switches, scope/collect local classes.
+    /// Strings, comments, and attribute brackets are skipped
+    /// wholesale; functional pseudos push a mode frame, so
+    /// global/local inherits through nesting and a bare
+    /// switch resets at the comma ending its complex
+    /// selector.
+    fn processSelector(
+        self: *Scanner,
+        start: usize,
+        end: usize,
+        base_mode: Mode,
+    ) Allocator.Error!SelectorResult {
+        const css = self.css;
+        const Frame = struct {
+            base: Mode,
+            current: Mode,
+            wrapper: bool,
+        };
+        var frames: std.ArrayList(Frame) = .empty;
+        try frames.append(self.alloc, .{
+            .base = base_mode,
+            .current = base_mode,
+            .wrapper = false,
+        });
+        var top_comma = false;
+        var i = start;
+        while (i < end) {
+            if (skipCommentOrString(css, i)) |past| {
+                i = @min(past, end);
+                continue;
+            }
+            const c = css[i];
+            switch (c) {
+                '[' => {
+                    i = self.skipBracket(i, end);
+                },
+                '(' => {
+                    const current = frames.items[frames.items.len - 1].current;
+                    try frames.append(self.alloc, .{
+                        .base = current,
+                        .current = current,
+                        .wrapper = false,
+                    });
+                    i += 1;
+                },
+                ')' => {
+                    if (frames.items.len > 1) {
+                        const frame = frames.pop().?;
+                        if (frame.wrapper) try self.addEdit(i, i + 1, "");
+                    }
+                    i += 1;
+                },
+                ',' => {
+                    const frame = &frames.items[frames.items.len - 1];
+                    frame.current = frame.base;
+                    if (frames.items.len == 1) top_comma = true;
+                    i += 1;
+                },
+                ':' => {
+                    i = try self.processPseudo(&frames, i, end);
+                },
+                '.' => {
+                    if (parseIdent(css, i + 1, end)) |token| {
+                        const current = frames.items[frames.items.len - 1].current;
+                        if (self.effectiveLocal(current)) {
+                            const decoded = try decodeIdent(self.alloc, css, token);
+                            const scoped = try self.addExport(decoded);
+                            try self.addEdit(token.start, token.end, scoped);
+                        }
+                        i = token.end;
+                    } else {
+                        i += 1;
+                    }
+                },
+                else => {
+                    if (parseIdent(css, i, end)) |token| {
+                        i = token.end;
+                    } else {
+                        i += 1;
+                    }
+                },
+            }
+        }
+        return .{
+            .final_mode = frames.items[0].current,
+            .top_comma = top_comma,
+        };
+    }
+
+    fn skipBracket(self: *Scanner, start: usize, end: usize) usize {
+        const css = self.css;
+        var i = start + 1;
+        while (i < end) {
+            if (skipCommentOrString(css, i)) |past| {
+                i = @min(past, end);
+                continue;
+            }
+            if (css[i] == ']') return i + 1;
+            if (css[i] == '\\') i += 1;
+            i += 1;
+        }
+        return end;
+    }
+
+    /// Handle a pseudo at `i` (css[i] == ':') inside a
+    /// selector; returns the next scan index. Frames is the
+    /// selector mode stack (see processSelector).
+    fn processPseudo(
+        self: *Scanner,
+        frames: anytype,
+        i: usize,
+        end: usize,
+    ) Allocator.Error!usize {
+        const css = self.css;
+        var j = i + 1;
+        var double_colon = false;
+        if (j < end and css[j] == ':') {
+            double_colon = true;
+            j += 1;
+        }
+        const token = parseIdent(css, j, end) orelse return i + 1;
+        if (!double_colon) {
+            const name = try lowerAscii(
+                self.alloc,
+                try decodeIdent(self.alloc, css, token),
+            );
+            const switch_mode: ?Mode = if (std.mem.eql(u8, name, "global"))
+                .global
+            else if (std.mem.eql(u8, name, "local"))
+                .local
+            else
+                null;
+            if (switch_mode) |mode| {
+                const k = skipWsAndCommentsIn(css, token.end, end);
+                if (k < end and css[k] == '(') {
+                    // Functional wrapper: strip `:global(` and
+                    // the matching `)` (on frame pop).
+                    try self.addEdit(i, k + 1, "");
+                    try frames.append(self.alloc, .{
+                        .base = mode,
+                        .current = mode,
+                        .wrapper = true,
+                    });
+                    return k + 1;
+                }
+                // Bare switch: strip the pseudo, switch the
+                // current frame until its complex selector
+                // ends (comma reset in processSelector).
+                try self.addEdit(i, token.end, "");
+                frames.items[frames.items.len - 1].current = mode;
+                return token.end;
+            }
+        }
+        return token.end;
+    }
+
+    /// Rewrite animation/animation-name references to
+    /// locally defined keyframes in one declaration segment.
+    fn processDeclaration(
+        self: *Scanner,
+        start: usize,
+        end: usize,
+        mode: Mode,
+    ) Allocator.Error!void {
+        if (!self.effectiveLocal(mode)) return;
+        const css = self.css;
+        const i = skipWsAndCommentsIn(css, start, end);
+        const token = parseIdent(css, i, end) orelse return;
+        const property = try lowerAscii(
+            self.alloc,
+            try decodeIdent(self.alloc, css, token),
+        );
+        const base_property = stripVendorPrefix(property);
+        const is_animation = std.mem.eql(u8, base_property, "animation");
+        const is_animation_name = std.mem.eql(u8, base_property, "animation-name");
+        if (!is_animation and !is_animation_name) return;
+        const colon = skipWsAndCommentsIn(css, token.end, end);
+        if (colon >= end or css[colon] != ':') return;
+
+        var j = colon + 1;
+        var prev_significant: u8 = ':';
+        while (j < end) {
+            if (j + 1 < end and css[j] == '/' and css[j + 1] == '*') {
+                j = @min(skipCommentOrString(css, j).?, end);
+                continue;
+            }
+            const c = css[j];
+            if (c == '"' or c == '\'') {
+                const read = readString(css, j);
+                const content_end = @min(read.content_end, end);
+                const decoded = try decodeEscapes(
+                    self.alloc,
+                    css[read.content_start..content_end],
+                    true,
+                );
+                if (self.keyframeScoped(decoded)) |scoped| {
+                    if (!isReservedKeyframeName(decoded)) {
+                        try self.addEdit(read.content_start, content_end, scoped);
+                    }
+                }
+                prev_significant = c;
+                j = @min(read.end, end);
+                continue;
+            }
+            if (c == '(') {
+                // Function contents (var(), cubic-bezier(),
+                // steps(), ...) never name a keyframe here.
+                if (captureParens(css, j)) |captured| {
+                    j = @min(captured.past, end);
+                } else {
+                    j = end;
+                }
+                prev_significant = ')';
+                continue;
+            }
+            if (parseIdent(css, j, end)) |ident| {
+                const decoded = try decodeIdent(self.alloc, css, ident);
+                if (prev_significant != '!') {
+                    if (self.keyframeScoped(decoded)) |scoped| {
+                        const keyword = if (is_animation_name)
+                            isReservedKeyframeName(decoded)
+                        else
+                            isAnimationShorthandKeyword(decoded);
+                        if (!keyword) {
+                            try self.addEdit(ident.start, ident.end, scoped);
+                        }
+                    }
+                }
+                prev_significant = 'a';
+                j = ident.end;
+                continue;
+            }
+            if (!std.ascii.isWhitespace(c)) prev_significant = c;
+            j += 1;
+        }
+    }
+
+    fn stripVendorPrefix(property: []const u8) []const u8 {
+        const prefixes = [_][]const u8{ "-webkit-", "-moz-", "-o-", "-ms-" };
+        for (prefixes) |prefix| {
+            if (std.mem.startsWith(u8, property, prefix)) {
+                return property[prefix.len..];
+            }
+        }
+        return property;
+    }
+
+    fn isAnimationShorthandKeyword(name: []const u8) bool {
+        const keywords = [_][]const u8{
+            "ease",       "linear",            "ease-in",      "ease-out", "ease-in-out",
+            "step-start", "step-end",          "infinite",     "normal",   "reverse",
+            "alternate",  "alternate-reverse", "none",         "forwards", "backwards",
+            "both",       "running",           "paused",       "initial",  "inherit",
+            "unset",      "revert",            "revert-layer",
+        };
+        for (keywords) |word| {
+            if (std.ascii.eqlIgnoreCase(name, word)) return true;
+        }
+        return false;
+    }
+
+    fn applyEdits(self: *Scanner) Allocator.Error![]const u8 {
+        if (self.edits.items.len == 0) return self.css;
+        var out: std.ArrayList(u8) = .empty;
+        var at: usize = 0;
+        for (self.edits.items) |edit| {
+            if (edit.start < at) continue; // defensive; edits are ordered
+            try out.appendSlice(self.alloc, self.css[at..edit.start]);
+            try out.appendSlice(self.alloc, edit.replacement);
+            at = edit.end;
+        }
+        try out.appendSlice(self.alloc, self.css[at..]);
+        return out.items;
+    }
+};
+
+fn scanCss(
+    alloc: Allocator,
+    css: []const u8,
+    file: []const u8,
+    scope_locals: bool,
+    known_keyframes: []const Keyframe,
+) Allocator.Error!Scanner {
+    var scanner = Scanner{
+        .alloc = alloc,
+        .css = css,
+        .file = file,
+        .scope_locals = scope_locals,
+        .known_keyframes = known_keyframes,
+    };
+    _ = try scanner.parseBlock(0, .local, .stylesheet);
+    return scanner;
+}
+
+/// Local class and keyframe names defined by a CSS module,
+/// in first-appearance order. Kebab-case and reserved names
+/// are included (string-named exports); `default` is not.
 pub fn extractClasses(
     alloc: Allocator,
     css: []const u8,
     file: []const u8,
 ) Allocator.Error![]const Class {
-    const Ctx = struct {
-        alloc: Allocator,
-        file: []const u8,
-        classes: std.ArrayList(Class) = .empty,
-        fn visit(self: *@This(), class: []const u8) Allocator.Error!?[]const u8 {
-            if (!isJsIdentifier(class)) return null;
-            for (self.classes.items) |existing| {
-                if (std.mem.eql(u8, existing.name, class)) return null;
-            }
-            try self.classes.append(self.alloc, .{
-                .name = class,
-                .scoped = try scopedName(self.alloc, self.file, class),
-            });
-            return null;
-        }
-    };
-    var ctx = Ctx{ .alloc = alloc, .file = file };
-    _ = try walkClasses(alloc, css, .collect, &ctx, Ctx.visit);
-    return ctx.classes.items;
+    const scanner = try scanCss(alloc, css, file, true, &.{});
+    return scanner.exports.items;
 }
 
-/// Rewrite class selectors to their scoped names. Classes
-/// that are not JS identifiers are still scoped (they just
-/// have no export), matching CSS-module behavior.
+/// Rewrite a CSS module: strip :global/:local wrappers and
+/// switches, scope local class selectors and @keyframes
+/// names, and rewrite animation references to them.
 pub fn scopeClasses(
     alloc: Allocator,
     css: []const u8,
     file: []const u8,
 ) Allocator.Error![]const u8 {
-    const Ctx = struct {
-        alloc: Allocator,
-        file: []const u8,
-        fn visit(self: *@This(), class: []const u8) Allocator.Error!?[]const u8 {
-            return try scopedName(self.alloc, self.file, class);
-        }
-    };
-    var ctx = Ctx{ .alloc = alloc, .file = file };
-    return walkClasses(alloc, css, .rewrite, &ctx, Ctx.visit);
+    // First pass collects keyframes so animation references
+    // preceding their definition still rewrite.
+    const collected = try scanCss(alloc, css, file, true, &.{});
+    var scanner = try scanCss(alloc, css, file, true, collected.keyframes.items);
+    return scanner.applyEdits();
+}
+
+/// Plain CSS: strip :global/:local wrappers and switches
+/// without scoping anything.
+pub fn stripGlobalLocal(
+    alloc: Allocator,
+    css: []const u8,
+) Allocator.Error![]const u8 {
+    var scanner = try scanCss(alloc, css, "", false, &.{});
+    return scanner.applyEdits();
 }
 
 /// Rewrite url(...) references. `resolve` returns the
 /// replacement URL text for a specifier, or null to leave the
 /// reference untouched (external URLs, data:, fragments).
+/// Specifiers are escape-decoded before resolving.
 pub fn rewriteUrls(
     alloc: Allocator,
     css: []const u8,
@@ -377,34 +1317,23 @@ pub fn rewriteUrls(
             i = past;
             continue;
         }
-        if ((css[i] == 'u' or css[i] == 'U') and
-            std.ascii.startsWithIgnoreCase(css[i..], "url(") and
-            (i == 0 or !isIdentChar(css[i - 1])))
-        {
-            var j = skipWsAndComments(css, i + 4);
-            var spec: []const u8 = "";
-            var quoted = false;
-            if (j < css.len and (css[j] == '"' or css[j] == '\'')) {
-                const read = readString(css, j);
-                spec = read.value;
-                quoted = true;
-                j = skipWsAndComments(css, read.end);
-            } else {
-                const close = std.mem.indexOfScalarPos(u8, css, j, ')') orelse css.len;
-                spec = std.mem.trim(u8, css[j..close], " \t\r\n");
-                j = close;
-            }
-            if (j < css.len and css[j] == ')') {
-                if (try resolve(ctx, spec)) |replacement| {
-                    try out.appendSlice(alloc, css[copied..i]);
-                    try out.appendSlice(alloc, "url(\"");
-                    try out.appendSlice(alloc, replacement);
-                    try out.appendSlice(alloc, "\")");
-                    copied = j + 1;
+        if (parseIdent(css, i, css.len)) |token| {
+            const prev_ok = i == 0 or (!isIdentChar(css[i - 1]) and css[i - 1] != '\\');
+            if (prev_ok) {
+                if (try parseUrlFunction(alloc, css, i)) |url| {
+                    if (try resolve(ctx, url.spec)) |replacement| {
+                        try out.appendSlice(alloc, css[copied..i]);
+                        try out.appendSlice(alloc, "url(\"");
+                        try out.appendSlice(alloc, replacement);
+                        try out.appendSlice(alloc, "\")");
+                        copied = url.end;
+                    }
+                    i = url.end;
+                    continue;
                 }
-                i = j + 1;
-                continue;
             }
+            i = token.end;
+            continue;
         }
         i += 1;
     }

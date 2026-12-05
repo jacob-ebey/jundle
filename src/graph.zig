@@ -259,6 +259,9 @@ const Resolution = struct {
     extensions: []const []const u8 = &.{ ".js", ".json", ".node", ".css" },
     main_fields: []const []const u8 = &.{"main"},
     alias: []const resolver_mod.Alias = &.{},
+    /// Package.json `browser` object maps apply; set from
+    /// `platform == .browser` only (see parseResolution).
+    browser_map: bool = false,
 };
 
 const Environment = struct {
@@ -408,6 +411,17 @@ fn defaultConditions(platform: Platform) []const []const u8 {
     };
 }
 
+/// Default mainFields per platform: browser bundles consult
+/// the string `browser` field (and `module`) by default, as
+/// webpack/esbuild do for web targets; other platforms keep
+/// `["main"]`. An explicit `mainFields` config replaces this.
+fn defaultMainFields(platform: Platform) []const []const u8 {
+    return switch (platform) {
+        .browser => &.{ "browser", "module", "main" },
+        else => &.{"main"},
+    };
+}
+
 fn defaultExternals(platform: Platform) BuildError![]const External {
     var list: std.ArrayList(External) = .empty;
     if (platform == .cloudflare) {
@@ -500,8 +514,9 @@ fn parseResolution(value: ?Json, platform: Platform) BuildError!Resolution {
         .externals = externals.items,
         .context = jsonString(jsonGet(value orelse .null, "context")),
         .extensions = if (extensions.items.len > 0) extensions.items else &.{ ".js", ".json", ".node", ".css" },
-        .main_fields = if (main_fields.items.len > 0) main_fields.items else &.{"main"},
+        .main_fields = if (main_fields.items.len > 0) main_fields.items else defaultMainFields(platform),
         .alias = alias.items,
+        .browser_map = platform == .browser,
     };
 }
 
@@ -1024,7 +1039,9 @@ fn parseKey(specifier: []const u8) ?ParsedKey {
     var variant: ?[]const u8 = null;
     if (std.mem.indexOf(u8, file, "?type=")) |q| {
         const value = file[q + "?type=".len ..];
-        if (std.mem.eql(u8, value, "json") or std.mem.eql(u8, value, "text")) {
+        if (std.mem.eql(u8, value, "json") or std.mem.eql(u8, value, "text") or
+            std.mem.eql(u8, value, "empty"))
+        {
             variant = value;
             file = file[0..q];
         }
@@ -1323,6 +1340,24 @@ fn resolveExportInner(
         }
         if (external_fallback) |fallback| return fallback;
     }
+    // Browser-map `false` empty module: every named export
+    // resolves to its undefined binding, like reading a
+    // property of webpack's `module.exports = {}`. The
+    // namespace still lists only `default` (exportNamesOf
+    // reads the real exports).
+    if (module.synthetic_type == .empty and
+        !std.mem.eql(u8, name, "default"))
+    {
+        return .{
+            .node = index,
+            .ref = .{
+                .kind = .named,
+                .name = name,
+                .local = "__jundle_empty_undefined",
+            },
+            .chain = hops.items,
+        };
+    }
     return null;
 }
 
@@ -1409,6 +1444,8 @@ fn validateSyntheticExports() BuildError!void {
                 }
             }
             const synthetic = syntheticTypeOf(target) orelse continue;
+            // Empty modules accept any named import (undefined).
+            if (synthetic == .empty) continue;
             for (ref.bindings) |binding| {
                 if (binding.type_only) continue;
                 if (std.mem.eql(u8, binding.imported, "default") or
@@ -1439,6 +1476,7 @@ fn validateSyntheticExports() BuildError!void {
             const from = ref.from orelse continue;
             const target = followReference(from);
             const synthetic = syntheticTypeOf(target) orelse continue;
+            if (synthetic == .empty) continue;
             const span = importBindingSpan(module, null) orelse
                 ast.Span{ .start = 0, .end = 0 };
             return failAt(
@@ -1620,7 +1658,7 @@ fn jsonStringLiteral(s: []const u8) BuildError![]const u8 {
     return out.items;
 }
 
-const ModuleType = enum { module, commonjs, json, wasm, addon, text, css, external };
+const ModuleType = enum { module, commonjs, json, wasm, addon, text, css, external, empty };
 
 const Resolved = struct {
     external: bool,
@@ -1630,6 +1668,20 @@ const Resolved = struct {
     /// module type is explicit typing, unlike a bare .json file.
     from_plugin: bool = false,
 };
+
+/// Synthetic-module variant for a resolved module: a
+/// plugin-declared json/text type and an import attribute
+/// type are the same variant; a browser-map `false` empty
+/// module is its own variant (distinct from the real file,
+/// and it wins over a type attribute: there is no content).
+fn variantFor(module_type: ModuleType, type_attr: ?[]const u8) ?[]const u8 {
+    if (module_type == .empty) return "empty";
+    return type_attr orelse switch (module_type) {
+        .json => "json",
+        .text => "text",
+        else => null,
+    };
+}
 
 /// Import attributes jundle understands: `env` (per-import
 /// environment) and `type` ("json" / "text", per the TC39 JSON
@@ -1869,9 +1921,13 @@ fn resolveSpecifierUncached(
         .extensions = resolution.extensions,
         .main_fields = resolution.main_fields,
         .alias = resolution.alias,
+        .browser_map = resolution.browser_map,
     }, spec, importer) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.ResolveFailed => return fail(
+        // IoFailed (non-absence filesystem failure) is
+        // reported exactly like ResolveFailed, with its
+        // errno+path diagnostic.
+        error.ResolveFailed, error.IoFailed => return fail(
             "Failed to resolve \"{s}\" from \"{s}\": {s}.",
             .{ spec, importer, resolver_mod.diagnosticText() },
         ),
@@ -1989,7 +2045,7 @@ fn isIdentifier(name: []const u8) bool {
         "yield",     "let",       "static",       "enum",      "await",    "implements", "package",
         "protected", "interface", "private",      "public",    "abstract", "boolean",    "byte",
         "char",      "double",    "final",        "float",     "goto",     "int",        "long",
-        "native",    "short",     "synchronized", "transient", "volatile",
+        "native",    "short",     "synchronized", "transient", "volatile", "eval",       "arguments",
     };
     for (reserved) |word| {
         if (std.mem.eql(u8, name, word)) return false;
@@ -2261,17 +2317,21 @@ const reserved_words = [_][]const u8{
     "yield",     "let",       "static",       "enum",      "await",    "implements", "package",
     "protected", "interface", "private",      "public",    "abstract", "boolean",    "byte",
     "char",      "double",    "final",        "float",     "goto",     "int",        "long",
-    "native",    "short",     "synchronized", "transient", "volatile",
+    "native",    "short",     "synchronized", "transient", "volatile", "eval",       "arguments",
 };
 
 /// Build the CssModule + synthesized JS source for final CSS
 /// (after plugin transforms): plain CSS is an empty module,
-/// .module.css exports each class's scoped name. No default
-/// export, ever.
+/// .module.css exports each local class/keyframe's scoped
+/// name. Kebab-case and reserved names are string-named
+/// exports, reachable via the namespace or a string-named
+/// import. No default export, ever: a `.default` class is
+/// scoped in the asset but not exported (see css.zig).
 fn makeCssModule(
     file: []const u8,
-    css_source: []const u8,
+    css_source_in: []const u8,
 ) BuildError!struct { css: *CssModule, js_source: []const u8 } {
+    const css_source = css_mod.stripBom(css_source_in);
     const is_module = css_mod.isModuleCss(file);
     const classes = if (is_module)
         css_mod.extractClasses(alloc(), css_source, file) catch |err| return oom(err)
@@ -2281,16 +2341,27 @@ fn makeCssModule(
     css.* = .{ .source = css_source, .is_module = is_module, .classes = classes };
     var js: std.ArrayList(u8) = .empty;
     const writer = bufWriter(&js);
-    for (classes) |class| {
+    for (classes, 0..) |class, i| {
         var reserved = false;
         for (reserved_words) |word| {
             if (std.mem.eql(u8, word, class.name)) reserved = true;
         }
-        if (reserved) continue;
-        try writer.print(
-            "export const {s} = {s};\n",
-            .{ class.name, try jsonStringLiteral(class.scoped) },
-        );
+        if (!reserved and isIdentifier(class.name)) {
+            try writer.print(
+                "export const {s} = {s};\n",
+                .{ class.name, try jsonStringLiteral(class.scoped) },
+            );
+        } else {
+            try writer.print(
+                "const __css_{d} = {s};\nexport {{ __css_{d} as {s} }};\n",
+                .{
+                    i,
+                    try jsonStringLiteral(class.scoped),
+                    i,
+                    try jsonStringLiteral(class.name),
+                },
+            );
+        }
     }
     return .{ .css = css, .js_source = js.items };
 }
@@ -2322,13 +2393,25 @@ fn prepareModule(
     // prototype mutation, as an object literal would do).
     const synthetic: ?ModuleType = if (variant) |v|
         std.meta.stringToEnum(ModuleType, v)
-    else if (effective_type == .json or effective_type == .text)
+    else if (effective_type == .json or effective_type == .text or
+        effective_type == .empty)
         effective_type
     else
         null;
     if (synthetic) |synthetic_type| {
         synthetic_type_out = synthetic_type;
-        if (synthetic_type == .json) {
+        if (synthetic_type == .empty) {
+            // Browser-map `false`: webpack's empty module,
+            // `module.exports = {}`. The default is that
+            // object; any named import resolves to the
+            // undefined binding (see resolveExportInner), and
+            // the namespace is exactly `{ default }`. Plugin
+            // transforms do not run on it.
+            source = "const __jundle_empty = {};\n" ++
+                "const __jundle_empty_undefined = undefined;\n" ++
+                "export default __jundle_empty;\n";
+            plugin_start = config.plugins.len;
+        } else if (synthetic_type == .json) {
             try validateJsonModule(file, source);
             source = try std.fmt.allocPrint(
                 alloc(),
@@ -2385,9 +2468,20 @@ fn prepareModule(
                 {
                     const start = profile.begin();
                     defer profile.end(.cjs, start);
+                    var diagnostic: cjs.Diagnostic = undefined;
                     cjs.convert(tree, .{
                         .synthetic_default = config.es_module_interop,
-                    }) catch |err| return oom(err);
+                        .diagnostic = &diagnostic,
+                    }) catch |err| switch (err) {
+                        error.UnsupportedCommonJs => return failAt(
+                            file,
+                            source,
+                            diagnostic.span,
+                            "{s}",
+                            .{diagnostic.message},
+                        ),
+                        error.OutOfMemory => return oom(err),
+                    };
                 }
                 effective_type = .module;
                 was_commonjs = true;
@@ -2511,11 +2605,7 @@ fn loadAndTransform(
 ) BuildError!usize {
     // A plugin-declared json/text type (module_type) and an import
     // attribute type are the same synthetic-module variant.
-    const variant: ?[]const u8 = type_attr orelse switch (module_type) {
-        .json => "json",
-        .text => "text",
-        else => null,
-    };
+    const variant = variantFor(module_type, type_attr);
     diag_context = null;
     const index = try getOrCreateNodeVariant(bundle, env, file, variant);
     for (chain) |ancestor| {
@@ -2588,7 +2678,12 @@ fn loadAndTransform(
     // Load source.
     var source: []const u8 = undefined;
     var effective_type = module_type;
-    if (isManifestSpecifier(file)) {
+    if (variant != null and std.mem.eql(u8, variant.?, "empty")) {
+        // Browser-map `false`: no file is loaded (it may not
+        // exist); prepareModule synthesizes the empty module.
+        source = "";
+        effective_type = .empty;
+    } else if (isManifestSpecifier(file)) {
         source = "export default {};\nexport const referenceExports = {};\n";
         effective_type = .module;
     } else {
@@ -4190,11 +4285,7 @@ fn discoveryAwait(key: []const u8) BuildError!?Prepared {
 
 fn processDiscoveryJob(job: DiscoveryJob) void {
     diag_context = null;
-    const variant: ?[]const u8 = job.type_attr orelse switch (job.module_type) {
-        .json => "json",
-        .text => "text",
-        else => null,
-    };
+    const variant = variantFor(job.module_type, job.type_attr);
     var prepared: Prepared = blk: {
         const source = hostLoad(job.file) catch |err| break :blk .{
             .tree = undefined,
@@ -4379,12 +4470,11 @@ fn enqueueResolvedDiscovery(
 ) void {
     if (resolved.external or isManifestSpecifier(resolved.id) or
         isVirtualId(resolved.id)) return;
+    // Empty (browser-map false) modules have no file to load;
+    // the DFS synthesizes them.
+    if (resolved.module_type == .empty) return;
     if (attrs.type_ == null and resolved.module_type == .json) return;
-    const variant: ?[]const u8 = attrs.type_ orelse switch (resolved.module_type) {
-        .json => "json",
-        .text => "text",
-        else => null,
-    };
+    const variant = variantFor(resolved.module_type, attrs.type_);
     const key = keyOfVariant(bundle, effective_env, resolved.id, variant) catch return;
     jobs.append(alloc(), .{
         .key = key,
@@ -4418,14 +4508,11 @@ fn enqueueDiscoverySpecifier(
     diag_context = null;
     if (resolved.external or isManifestSpecifier(resolved.id) or
         isVirtualId(resolved.id)) return;
+    if (resolved.module_type == .empty) return;
     // Bare .json (no type attribute) errors in the DFS; do not
     // prepare it as a synthetic module behind its back.
     if (attrs.type_ == null and resolved.module_type == .json) return;
-    const variant: ?[]const u8 = attrs.type_ orelse switch (resolved.module_type) {
-        .json => "json",
-        .text => "text",
-        else => null,
-    };
+    const variant = variantFor(resolved.module_type, attrs.type_);
     const key = keyOfVariant(bundle, effective_env, resolved.id, variant) catch return;
     jobs.append(alloc(), .{
         .key = key,
@@ -4561,11 +4648,7 @@ fn planTargetKey(
 ) ?ast.String {
     const target = resolved orelse return null;
     if (target.external) return null;
-    const variant: ?[]const u8 = attrs.type_ orelse switch (target.module_type) {
-        .json => "json",
-        .text => "text",
-        else => null,
-    };
+    const variant = variantFor(target.module_type, attrs.type_);
     const key = keyOfVariant(bundle, attrs.env orelse env, target.id, variant) catch return null;
     return tree.addString(key) catch null;
 }
@@ -8034,6 +8117,19 @@ fn assignChunkNames(chunk_index: usize) BuildError!void {
                     const original = module.tree.?.string(semantic.symbols[@backingInt(symbol)].name);
                     try requests.append(alloc(), .{ .symbol = symbol, .original = original });
                 }
+                // Empty modules: the undefined binding backs
+                // every named import (resolveExportInner
+                // synthesizes those exports), so claim it with
+                // the export bindings, before import bindings
+                // alias it.
+                if (module.synthetic_type == .empty) {
+                    if (semantic.binding(root_scope, "__jundle_empty_undefined")) |symbol| {
+                        try requests.append(alloc(), .{
+                            .symbol = symbol,
+                            .original = "__jundle_empty_undefined",
+                        });
+                    }
+                }
                 for (module.exports) |ref| {
                     if (ref.type_only) continue;
                     if (ref.name == null or !std.mem.eql(u8, ref.name.?, "default")) continue;
@@ -9487,6 +9583,33 @@ fn rewriteDeclarations(chunk_index: usize, index: usize) BuildError!void {
                             else => try specifiers.append(alloc(), spec_node),
                         }
                     }
+                    // A namespace specifier cannot share a
+                    // declaration with named specifiers, and the
+                    // default specifier above becomes a named
+                    // one (wide name): split `import def, * as
+                    // ns` into two declarations.
+                    var namespace_spec: ?NodeIndex = null;
+                    for (specifiers.items) |spec_node| {
+                        if (tree.data(spec_node) == .import_namespace_specifier) {
+                            namespace_spec = spec_node;
+                        }
+                    }
+                    if (namespace_spec != null and specifiers.items.len > 1) {
+                        var named: std.ArrayList(NodeIndex) = .empty;
+                        for (specifiers.items) |spec_node| {
+                            if (spec_node != namespace_spec.?) {
+                                try named.append(alloc(), spec_node);
+                            }
+                        }
+                        var namespace_decl = updated;
+                        namespace_decl.specifiers =
+                            try tree.addExtra(&.{namespace_spec.?});
+                        try new_body.append(alloc(), try tree.addNode(
+                            .{ .import_declaration = namespace_decl },
+                            tree.span(stmt),
+                        ));
+                        specifiers = named;
+                    }
                     updated.specifiers = try tree.addExtra(specifiers.items);
                     tree.setData(stmt, .{ .import_declaration = updated });
                 } else if (nodes.items[target].kind != .external) {
@@ -10228,8 +10351,10 @@ fn emitChunk(chunk_index: usize) BuildError!EmitResult {
 //
 // Each client-bundle CSS module becomes one fingerprinted
 // .css asset. @import deps are inlined ahead of the importer
-// (DFS order, deduped per asset, conditions wrapped in
-// @media/@supports/@layer); external @imports are hoisted
+// (DFS order; a module under different @import conditions
+// is inlined under each, exact duplicates deduped keeping
+// the last occurrence for cascade order, conditions wrapped
+// in @layer/@supports/@media); external @imports are hoisted
 // verbatim. url() local/module specifiers are emitted as
 // fingerprinted asset files and rewritten relative to the
 // CSS asset; external URLs are left untouched. Class
@@ -10286,63 +10411,89 @@ const UrlResolveCtx = struct {
     }
 };
 
+/// Wrap an inlined @import body in its condition: cascade
+/// layer outermost (so layer order is established at the
+/// import position), then @supports, then @media.
 fn wrapCssCondition(condition: []const u8, body: []const u8) BuildError![]const u8 {
-    const cond = std.mem.trim(u8, condition, " \t\r\n");
-    if (cond.len == 0) return body;
-    if (std.ascii.startsWithIgnoreCase(cond, "supports(") or
-        std.ascii.startsWithIgnoreCase(cond, "supports ("))
-    {
-        // supports(...) may be followed by media conditions.
-        var depth: usize = 0;
-        var end: usize = cond.len;
-        for (cond, 0..) |c, i| {
-            if (c == '(') depth += 1;
-            if (c == ')') {
-                depth -= 1;
-                if (depth == 0) {
-                    end = i + 1;
-                    break;
-                }
-            }
-        }
-        const supports = cond[0..end];
-        const rest = std.mem.trim(u8, cond[end..], " \t\r\n");
-        const inner = if (rest.len > 0)
-            try std.fmt.allocPrint(alloc(), "@media {s} {{\n{s}\n}}\n", .{ rest, body })
-        else
-            body;
-        return std.fmt.allocPrint(alloc(), "@{s} {{\n{s}\n}}\n", .{ supports, inner });
+    const parsed = css_mod.parseImportCondition(alloc(), condition) catch |err|
+        return oom(err);
+    var result = body;
+    if (parsed.media.len > 0) {
+        result = try std.fmt.allocPrint(
+            alloc(),
+            "@media {s} {{\n{s}\n}}\n",
+            .{ parsed.media, result },
+        );
     }
-    if (std.ascii.startsWithIgnoreCase(cond, "layer")) {
-        const rest = std.mem.trim(u8, cond["layer".len..], " \t\r\n");
-        if (rest.len == 0) {
-            return std.fmt.allocPrint(alloc(), "@layer {{\n{s}\n}}\n", .{body});
-        }
-        // layer <name> [media...]: media after the name wraps inside.
-        const split = std.mem.indexOfAny(u8, rest, " \t\r\n") orelse rest.len;
-        const name = rest[0..split];
-        const media = std.mem.trim(u8, rest[split..], " \t\r\n");
-        const inner = if (media.len > 0)
-            try std.fmt.allocPrint(alloc(), "@media {s} {{\n{s}\n}}\n", .{ media, body })
-        else
-            body;
-        return std.fmt.allocPrint(alloc(), "@layer {s} {{\n{s}\n}}\n", .{ name, inner });
+    if (parsed.supports) |supports| {
+        result = try std.fmt.allocPrint(
+            alloc(),
+            "@supports ({s}) {{\n{s}\n}}\n",
+            .{ supports, result },
+        );
     }
-    return std.fmt.allocPrint(alloc(), "@media {s} {{\n{s}\n}}\n", .{ cond, body });
+    if (parsed.layer_present) {
+        result = if (parsed.layer_name) |name|
+            try std.fmt.allocPrint(
+                alloc(),
+                "@layer {s} {{\n{s}\n}}\n",
+                .{ name, result },
+            )
+        else
+            try std.fmt.allocPrint(alloc(), "@layer {{\n{s}\n}}\n", .{result});
+    }
+    return result;
 }
 
-fn renderCss(
+fn wrapCssConditions(
+    conditions: []const []const u8,
+    body: []const u8,
+) BuildError![]const u8 {
+    var result = body;
+    var i = conditions.len;
+    while (i > 0) {
+        i -= 1;
+        result = try wrapCssCondition(conditions[i], result);
+    }
+    return result;
+}
+
+/// One CSS module's own rules in an asset, wrapped in the
+/// @import conditions accumulated from the asset root.
+/// `key` identifies (module, condition context) for
+/// duplicate detection.
+const CssSegment = struct {
+    key: []const u8,
+    text: []const u8,
+};
+
+/// Collect @import segments depth-first (deps before the
+/// importer's own rules). A module reached again under a
+/// different condition context is collected again under that
+/// context; exact duplicates are deduped by renderCss,
+/// keeping the last occurrence so cascade order matches the
+/// source. Import cycles are cut at the ancestor stack.
+fn collectCssSegments(
     index: usize,
-    visited: *std.AutoHashMap(usize, void),
+    conditions: []const []const u8,
+    stack: *std.ArrayList(usize),
+    segments: *std.ArrayList(CssSegment),
     external_imports: *std.ArrayList([]const u8),
     asset_modules: *std.ArrayList([]const u8),
-) BuildError![]const u8 {
-    if (visited.contains(index)) return "";
-    try visited.put(index, {});
+) BuildError!void {
+    for (stack.items) |ancestor| {
+        if (ancestor == index) return;
+    }
+    try stack.append(alloc(), index);
+    defer _ = stack.pop();
     const node = nodes.items[index];
     const module = modulePtr(index).?;
     const css = module.css.?;
-    try asset_modules.append(alloc(), node.key);
+    var known_module = false;
+    for (asset_modules.items) |existing| {
+        if (std.mem.eql(u8, existing, node.key)) known_module = true;
+    }
+    if (!known_module) try asset_modules.append(alloc(), node.key);
     const imports = css_mod.scanImports(alloc(), css.source) catch |err| return oom(err);
     for (imports) |import| {
         if (!css_mod.isExternalUrl(import.spec)) continue;
@@ -10353,25 +10504,89 @@ fn renderCss(
         }
         if (!exists) try external_imports.append(alloc(), statement);
     }
-    var out: std.ArrayList(u8) = .empty;
-    const writer = bufWriter(&out);
     for (css.deps) |dep| {
-        const dep_css = try renderCss(dep.target, visited, external_imports, asset_modules);
-        if (dep_css.len == 0) continue;
-        try writer.writeAll(try wrapCssCondition(dep.condition, dep_css));
-        if (!std.mem.endsWith(u8, out.items, "\n")) try writer.writeByte('\n');
+        const child_conditions = try alloc().alloc(
+            []const u8,
+            conditions.len + 1,
+        );
+        @memcpy(child_conditions[0..conditions.len], conditions);
+        child_conditions[conditions.len] = dep.condition;
+        try collectCssSegments(
+            dep.target,
+            child_conditions,
+            stack,
+            segments,
+            external_imports,
+            asset_modules,
+        );
     }
-    const body = css_mod.stripImports(alloc(), css.source, imports) catch |err| return oom(err);
+    const stripped = css_mod.stripImports(alloc(), css.source, imports) catch |err|
+        return oom(err);
+    const body = css_mod.stripBom(stripped);
     var url_ctx = UrlResolveCtx{ .bundle = node.bundle.?, .importer = node.file };
     var processed = css_mod.rewriteUrls(alloc(), body, &url_ctx, UrlResolveCtx.resolve) catch |err| switch (err) {
         error.OutOfMemory => return oom(error.OutOfMemory),
         error.BuildFailed => return error.BuildFailed,
         else => return fail("Failed to rewrite url() references in {s}.", .{node.file}),
     };
-    if (css.is_module) {
-        processed = css_mod.scopeClasses(alloc(), processed, node.file) catch |err| return oom(err);
+    processed = if (css.is_module)
+        css_mod.scopeClasses(alloc(), processed, node.file) catch |err| return oom(err)
+    else
+        css_mod.stripGlobalLocal(alloc(), processed) catch |err| return oom(err);
+    var key: std.ArrayList(u8) = .empty;
+    const key_writer = bufWriter(&key);
+    try key_writer.print("{d}", .{index});
+    for (conditions) |condition| {
+        try key_writer.writeByte(0);
+        const canonical = css_mod.canonicalImportCondition(
+            alloc(),
+            condition,
+        ) catch |err| return oom(err);
+        try key_writer.writeAll(canonical);
     }
-    try writer.writeAll(processed);
+    try segments.append(alloc(), .{
+        .key = key.items,
+        .text = try wrapCssConditions(conditions, processed),
+    });
+}
+
+fn renderCss(
+    index: usize,
+    external_imports: *std.ArrayList([]const u8),
+    asset_modules: *std.ArrayList([]const u8),
+) BuildError![]const u8 {
+    var segments: std.ArrayList(CssSegment) = .empty;
+    var stack: std.ArrayList(usize) = .empty;
+    try collectCssSegments(
+        index,
+        &.{},
+        &stack,
+        &segments,
+        external_imports,
+        asset_modules,
+    );
+    // Dedupe exact (module, condition) duplicates keeping
+    // the last occurrence: in `a; b; a` the second `a` wins
+    // over `b` in the cascade, so keeping the first would
+    // change which rules apply.
+    var seen = std.StringHashMap(void).init(alloc());
+    var kept: std.ArrayList(CssSegment) = .empty;
+    var i = segments.items.len;
+    while (i > 0) {
+        i -= 1;
+        const segment = segments.items[i];
+        if (seen.contains(segment.key)) continue;
+        try seen.put(segment.key, {});
+        try kept.append(alloc(), segment);
+    }
+    var out: std.ArrayList(u8) = .empty;
+    const writer = bufWriter(&out);
+    var j = kept.items.len;
+    while (j > 0) {
+        j -= 1;
+        try writer.writeAll(kept.items[j].text);
+        if (!std.mem.endsWith(u8, out.items, "\n")) try writer.writeByte('\n');
+    }
     return out.items;
 }
 
@@ -10382,10 +10597,9 @@ fn generateCssAssets() BuildError!void {
         const css = module.css orelse continue;
         if (module.dropped) continue;
         if (client_bundle != null and node.bundle != client_bundle) continue;
-        var visited = std.AutoHashMap(usize, void).init(alloc());
         var external_imports: std.ArrayList([]const u8) = .empty;
         var asset_modules: std.ArrayList([]const u8) = .empty;
-        const rendered = try renderCss(index, &visited, &external_imports, &asset_modules);
+        const rendered = try renderCss(index, &external_imports, &asset_modules);
         var contents: std.ArrayList(u8) = .empty;
         const writer = bufWriter(&contents);
         for (external_imports.items) |statement| {

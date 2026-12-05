@@ -146,22 +146,60 @@ pub fn closeDir(dir: std.Io.Dir) void {
     }
 }
 
-pub fn openDirAbsolute(path: []const u8) ?std.Io.Dir {
+/// The one errno -> error mapper for the raw POSIX calls
+/// below (stat, directory reads, realpath), so callers can
+/// distinguish absence (FileNotFound/NotDir) from transient
+/// or permission failures instead of treating every failure
+/// as missing. `openat`/`read` already map errno in std.
+fn errnoError(err: std.posix.E) anyerror {
+    if (!is_posix) return error.Unexpected;
+    return switch (err) {
+        .ACCES => error.AccessDenied,
+        .PERM => error.PermissionDenied,
+        .NOENT, .SRCH => error.FileNotFound,
+        .NOTDIR => error.NotDir,
+        .ISDIR => error.IsDir,
+        .LOOP => error.SymLinkLoop,
+        .NAMETOOLONG => error.NameTooLong,
+        .INVAL, .ILSEQ => error.BadPathName,
+        .MFILE => error.ProcessFdQuotaExceeded,
+        .NFILE => error.SystemFdQuotaExceeded,
+        .NOMEM => error.SystemResources,
+        .FBIG, .OVERFLOW => error.FileTooBig,
+        .NOSPC => error.NoSpaceLeft,
+        .ROFS => error.ReadOnlyFileSystem,
+        .BUSY => error.DeviceBusy,
+        .TXTBSY => error.FileBusy,
+        .AGAIN => error.WouldBlock,
+        .EXIST => error.PathAlreadyExists,
+        .NODEV, .NXIO => error.NoDevice,
+        .MLINK => error.LinkQuotaExceeded,
+        .IO => error.InputOutput,
+        else => error.Unexpected,
+    };
+}
+
+/// Open a directory, preserving the failure: authoritative
+/// callers (directory listings) classify absence vs other
+/// errors, fallback callers catch-all and use path-based
+/// operations instead (and cache no negative result).
+pub fn openDirAbsolute(path: []const u8) !std.Io.Dir {
     acquireOpen(false);
     defer releaseOpen();
     if (is_posix) {
-        const fd = std.posix.openat(std.posix.AT.FDCWD, path, posix_flags, 0) catch return null;
+        const fd = try std.posix.openat(std.posix.AT.FDCWD, path, posix_flags, 0);
         return .{ .handle = fd };
     }
-    return std.Io.Dir.openDirAbsolute(io(), path, .{ .iterate = true }) catch null;
+    return std.Io.Dir.openDirAbsolute(io(), path, .{ .iterate = true });
 }
 
-/// Kind of `sub_path` under `dir` (following symlinks), or
-/// null on any failure. Direct fstatat on POSIX.
-pub fn statKindAt(dir: std.Io.Dir, sub_path: []const u8) ?std.Io.File.Kind {
+/// Kind of `sub_path` under `dir` (following symlinks),
+/// preserving the failure. Direct fstatat on POSIX; an
+/// over-long path is NameTooLong, not missing.
+pub fn statKindAt(dir: std.Io.Dir, sub_path: []const u8) !std.Io.File.Kind {
     if (is_posix and @import("builtin").os.tag == .linux) {
         var path_buf: [std.posix.PATH_MAX]u8 = undefined;
-        if (sub_path.len >= path_buf.len) return null;
+        if (sub_path.len >= path_buf.len) return error.NameTooLong;
         @memcpy(path_buf[0..sub_path.len], sub_path);
         path_buf[sub_path.len] = 0;
         var stat: std.os.linux.Statx = undefined;
@@ -172,7 +210,8 @@ pub fn statKindAt(dir: std.Io.Dir, sub_path: []const u8) ?std.Io.File.Kind {
             .{ .TYPE = true },
             &stat,
         );
-        if (std.posix.errno(rc) != .SUCCESS) return null;
+        const err = std.posix.errno(rc);
+        if (err != .SUCCESS) return errnoError(err);
         return switch (stat.mode & std.posix.S.IFMT) {
             std.posix.S.IFREG => .file,
             std.posix.S.IFDIR => .directory,
@@ -182,7 +221,7 @@ pub fn statKindAt(dir: std.Io.Dir, sub_path: []const u8) ?std.Io.File.Kind {
     }
     if (is_posix) {
         var path_buf: [std.posix.PATH_MAX]u8 = undefined;
-        if (sub_path.len >= path_buf.len) return null;
+        if (sub_path.len >= path_buf.len) return error.NameTooLong;
         @memcpy(path_buf[0..sub_path.len], sub_path);
         path_buf[sub_path.len] = 0;
         var stat: std.posix.Stat = undefined;
@@ -192,7 +231,8 @@ pub fn statKindAt(dir: std.Io.Dir, sub_path: []const u8) ?std.Io.File.Kind {
             &stat,
             0,
         );
-        if (std.posix.errno(rc) != .SUCCESS) return null;
+        const err = std.posix.errno(rc);
+        if (err != .SUCCESS) return errnoError(err);
         return switch (stat.mode & std.posix.S.IFMT) {
             std.posix.S.IFREG => .file,
             std.posix.S.IFDIR => .directory,
@@ -200,7 +240,7 @@ pub fn statKindAt(dir: std.Io.Dir, sub_path: []const u8) ?std.Io.File.Kind {
             else => .unknown,
         };
     }
-    const stat = dir.statFile(io(), sub_path, .{}) catch return null;
+    const stat = try dir.statFile(io(), sub_path, .{});
     return stat.kind;
 }
 
@@ -215,7 +255,11 @@ pub fn realPathAlloc(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
         const resolved = std.posix.system.realpath(
             path_buf[0..path.len :0],
             &out_buf,
-        ) orelse return error.FileNotFound;
+        ) orelse {
+            // Capture errno before any other libc call:
+            // ELOOP/EACCES/EMFILE are not FileNotFound.
+            return errnoError(std.posix.errno(-1));
+        };
         return allocator.dupe(u8, std.mem.sliceTo(resolved, 0));
     }
     return std.Io.Dir.realPathFileAbsoluteAlloc(io(), path, allocator);
@@ -224,6 +268,9 @@ pub fn realPathAlloc(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
 /// Fill `entries` (name -> kind) by reading `dir` directly:
 /// getdents64 on Linux, getdirentries64 on Darwin, std.Io
 /// Reader elsewhere. Names are duped from `allocator`.
+/// Errno is preserved (EACCES for an execute-only directory,
+/// ENOTDIR for a file); Unexpected is only for a malformed
+/// directory record.
 pub fn readDirEntries(
     allocator: std.mem.Allocator,
     dir: std.Io.Dir,
@@ -237,7 +284,7 @@ pub fn readDirEntries(
             switch (std.posix.errno(rc)) {
                 .SUCCESS => {},
                 .INTR => continue,
-                else => return error.Unexpected,
+                else => |err| return errnoError(err),
             }
             if (rc == 0) break;
             var index: usize = 0;
@@ -271,7 +318,7 @@ pub fn readDirEntries(
             switch (std.posix.errno(rc)) {
                 .SUCCESS => {},
                 .INTR => continue,
-                else => return error.Unexpected,
+                else => |err| return errnoError(err),
             }
             if (rc == 0) break;
             var index: usize = 0;
@@ -306,14 +353,16 @@ pub fn readDirEntries(
     }
 }
 
-pub fn openDirAt(dir: std.Io.Dir, sub_path: []const u8) ?std.Io.Dir {
+/// `openDirAbsolute` relative to an open directory handle,
+/// preserving the failure (see there).
+pub fn openDirAt(dir: std.Io.Dir, sub_path: []const u8) !std.Io.Dir {
     acquireOpen(false);
     defer releaseOpen();
     if (is_posix) {
-        const fd = std.posix.openat(dir.handle, sub_path, posix_flags, 0) catch return null;
+        const fd = try std.posix.openat(dir.handle, sub_path, posix_flags, 0);
         return .{ .handle = fd };
     }
-    return dir.openDir(io(), sub_path, .{ .iterate = true }) catch null;
+    return dir.openDir(io(), sub_path, .{ .iterate = true });
 }
 
 var stdin_file: ?std.Io.File = null;
@@ -423,8 +472,9 @@ pub fn runPluginHooks(allocator: std.mem.Allocator, hook: []const u8, payload: [
 
 /// Node-style errno text, so load/write failures keep the message
 /// shape the JS host produced (`EACCES: permission denied, open
-/// '<abs path>'`).
-fn errnoText(err: anyerror) struct { code: []const u8, message: []const u8 } {
+/// '<abs path>'`). The resolver's IoFailed diagnostics use the
+/// same text.
+pub fn errnoText(err: anyerror) struct { code: []const u8, message: []const u8 } {
     return switch (err) {
         error.AccessDenied => .{ .code = "EACCES", .message = "permission denied" },
         error.PermissionDenied => .{ .code = "EPERM", .message = "operation not permitted" },
@@ -446,6 +496,9 @@ fn errnoText(err: anyerror) struct { code: []const u8, message: []const u8 } {
         error.PathAlreadyExists => .{ .code = "EEXIST", .message = "file already exists" },
         error.NoDevice => .{ .code = "ENODEV", .message = "no such device" },
         error.LinkQuotaExceeded => .{ .code = "EMLINK", .message = "too many links" },
+        error.InputOutput => .{ .code = "EIO", .message = "input/output error" },
+        error.DirNotEmpty => .{ .code = "ENOTEMPTY", .message = "directory not empty" },
+        error.CrossDevice => .{ .code = "EXDEV", .message = "cross-device link not permitted" },
         else => .{ .code = @errorName(err), .message = "operation failed" },
     };
 }
@@ -744,7 +797,9 @@ fn rootDir(root: []const u8) ?std.Io.Dir {
     if (root.len > root_dir_root_buf.len) return null;
     profile.count(.dir_open);
     profile.count(.dir_open_root);
-    const dir = openDirAbsolute(root) orelse return null;
+    // Fallback caller: catch-all and load by path instead;
+    // a failed open is not negative-cached.
+    const dir = openDirAbsolute(root) catch return null;
     @memcpy(root_dir_root_buf[0..root.len], root);
     root_dir_root_len = root.len;
     root_dir_cached = dir;
@@ -1027,6 +1082,9 @@ fn sharedDirPut(
 /// keeps the first and closes the duplicate outside its
 /// lock. Opens by absolute path; callers then
 /// openat(handle, basename) -- one component, no traversal.
+/// A failed open is not negative-cached: callers fall back
+/// to path-based operations, which surface any real error
+/// (an execute-only directory still stats/opens by path).
 fn sharedDirOpen(
     allocator: std.mem.Allocator,
     abs_dir: []const u8,
@@ -1048,7 +1106,7 @@ fn sharedDirOpen(
         .shared => .dir_open_shared,
         .load => .dir_open_load,
     });
-    const opened = openDirAbsolute(abs_dir) orelse return null;
+    const opened = openDirAbsolute(abs_dir) catch return null;
     return sharedDirPut(allocator, abs_dir, opened, origin);
 }
 

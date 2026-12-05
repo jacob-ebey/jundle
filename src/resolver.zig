@@ -5,9 +5,24 @@
 //! tsconfig: "auto" })` with oxc defaults) unless noted:
 //! - extensions default `[".js", ".json", ".node", ".css"]`, probed in
 //!   order for extensionless (and extensioned) file requests;
-//! - mainFields default `["main"]` (`module`/`browser` are only
-//!   consulted when configured; a non-string field value such as a
-//!   browser object map is skipped);
+//! - mainFields default `["main"]`, except browser-platform
+//!   bundles default to `["browser", "module", "main"]` (the
+//!   graph sets this per platform), so a string `browser` field
+//!   is consulted by default there; a non-string field value
+//!   such as a browser object map is skipped as a main field;
+//! - the package.json `browser` object map applies only when
+//!   `Options.browser_map` is set (browser platform only; the
+//!   node platform ignores it): a bare specifier exactly
+//!   matching a key in the importer's package-scope map is
+//!   remapped before the node_modules walk (after tsconfig
+//!   paths and alias), and a resolved file matching a relative
+//!   (`./`/`../`) key in its owning package's map is remapped
+//!   after resolution, the key probed with extensions/index
+//!   like a request. `false` yields an empty module
+//!   (`module_type = .empty`: default `{}`, named imports
+//!   `undefined`); a string value resolves relative to the
+//!   package directory, or as a bare specifier from there.
+//!   Remap chains are depth-capped;
 //! - directory requests resolve package.json mainFields, then
 //!   `index` + extensions; a directory's `exports` field is not
 //!   consulted for relative directory requests;
@@ -56,9 +71,16 @@
 //! kind and canonical path without per-file stat/realpath
 //! syscalls; a listing miss proves nothing and falls back to
 //! stat, preserving case-insensitive-filesystem semantics.
-//! Known limitation: absence caches do not distinguish
-//! ENOENT from transient failures (EMFILE, EACCES), so a
-//! transient error is cached as missing for the build.
+//! Absence caches distinguish ENOENT/ENOTDIR (and EISDIR for
+//! package.json/load) from other I/O failures: a non-absence
+//! failure on an authoritative probe is a detailed IoFailed
+//! and is not cached as missing, and an opportunistic
+//! directory listing that fails that way is retryable, so a
+//! transient error (EMFILE, EACCES) cannot poison the build
+//! as a missing file/package. Node_modules walk candidates
+//! defer stat/package.json I/O errors until the walk reaches
+//! them, so a nearer success does not surface a farther
+//! candidate's error.
 //! package.json files are extracted by a validating scanner
 //! that indexes `exports`/`imports` entries as raw text
 //! (parsed on use), falling back to a full std.json parse on
@@ -72,7 +94,7 @@ const profile = @import("profile.zig");
 const Allocator = std.mem.Allocator;
 const Json = std.json.Value;
 
-pub const ModuleType = enum { module, commonjs, json, wasm, addon, text, css, external };
+pub const ModuleType = enum { module, commonjs, json, wasm, addon, text, css, external, empty };
 
 pub const Alias = struct {
     from: []const u8,
@@ -104,6 +126,9 @@ pub const Options = struct {
     extensions: []const []const u8 = &.{ ".js", ".json", ".node", ".css" },
     main_fields: []const []const u8 = &.{"main"},
     alias: []const Alias = &.{},
+    /// Apply package.json `browser` object maps. Set by the
+    /// graph from `platform == .browser` only.
+    browser_map: bool = false,
 };
 
 pub const Result = struct {
@@ -113,11 +138,20 @@ pub const Result = struct {
     module_type: ModuleType,
 };
 
-pub const Error = error{ ResolveFailed, OutOfMemory };
+/// ResolveFailed is a resolution outcome (not found, not
+/// exported, invalid package.json); IoFailed is a
+/// non-absence filesystem failure on an authoritative probe
+/// (EACCES, ELOOP, EMFILE, an oversize package.json, ...),
+/// with an errno+path diagnostic. The distinction matters
+/// where invalid JSON is skipped/deferred but I/O is not
+/// (jsModuleType, walk candidates); the graph reports both
+/// the same way.
+pub const Error = error{ ResolveFailed, IoFailed, OutOfMemory };
 
 const file_scope = @This();
 
-/// Detail for the most recent ResolveFailed on this thread.
+/// Detail for the most recent ResolveFailed/IoFailed on
+/// this thread.
 pub threadlocal var diagnostic_tls: []const u8 = "";
 
 pub fn diagnosticText() []const u8 {
@@ -198,6 +232,15 @@ const StringField = struct {
     value: []const u8,
 };
 
+/// One `browser` object-map entry: a bare specifier or a
+/// relative (`./`/`../`) file key mapped to a replacement
+/// specifier/path, or null for `false` (empty module).
+/// Non-string, non-false values are not extracted.
+const BrowserEntry = struct {
+    key: []const u8,
+    value: ?[]const u8,
+};
+
 /// The parts of a package.json resolution consults, extracted
 /// by a validating scanner (see `scanPackageJson`) instead of
 /// building a full Json value tree: a 2.9MB icon package.json
@@ -211,6 +254,10 @@ const PackageJson = struct {
     /// `jsonString(jsonGet(value, field))` call sites
     /// (mainFields, `type`, `name`).
     string_fields: []const StringField,
+    /// `browser` object-map entries (empty when `browser` is a
+    /// string main field or absent). Duplicate keys keep the
+    /// last value, in both extraction paths.
+    browser_map: []const BrowserEntry = &.{},
     exports: ?ExportsField,
     imports: ?ImportsField,
     /// Classification of the `exports` object keys, computed
@@ -228,6 +275,13 @@ const PackageJson = struct {
         }
         return null;
     }
+
+    fn browserEntry(self: *PackageJson, key: []const u8) ?BrowserEntry {
+        for (self.browser_map) |entry| {
+            if (std.mem.eql(u8, entry.key, key)) return entry;
+        }
+        return null;
+    }
 };
 
 const StatKind = enum { file, directory, other, missing };
@@ -242,11 +296,15 @@ const DirListing = struct {
 /// the first worker to claim a canonical directory reads it,
 /// concurrent workers futex-wait on `state` instead of
 /// duplicating the open/iterate, and later workers reuse the
-/// published listing (including a negative/null result) for
-/// the rest of the build run.
+/// published listing (including an absence-proven null) for
+/// the rest of the build run. A non-absence failure (an
+/// execute-only directory, EMFILE) is retryable instead of
+/// cached: this wave falls back to stat/open, a later call
+/// reclaims the slot and retries the listing.
 const DirListingSlot = struct {
-    /// 0 = loading, 1 = ready; `listing` is written before
-    /// the release store that flips this to 1.
+    /// 0 = loading, 1 = ready, 2 = retryable failure;
+    /// `listing` is written before the release store that
+    /// flips this to 1.
     state: std.atomic.Value(u32) = .init(0),
     listing: ?*DirListing = null,
 };
@@ -262,6 +320,13 @@ const DirListingSlot = struct {
 const PackageCandidate = struct {
     path: []const u8,
     kind: StatKind,
+    /// Deferred stat I/O error diagnostic: the candidate
+    /// list is built for the whole walk before any candidate
+    /// resolves, so a farther candidate's stat failure must
+    /// not surface when a nearer candidate succeeds. It
+    /// surfaces as IoFailed only when the walk reaches this
+    /// candidate (`kind` is then a placeholder).
+    stat_error: ?[]const u8 = null,
     /// Lazily read package.json: `pkg` is stored before the
     /// release store flipping `pkg_known`; readers acquire
     /// `pkg_known` first. Duplicate publishers store the same
@@ -370,6 +435,15 @@ fn StringCache(comptime V: type) type {
     return ShardedCache([]const u8, V, stringKeyHash, stringKeyEql);
 }
 
+/// Cached deterministic package.json error: invalid JSON
+/// (ResolveFailed) or oversize (IoFailed). Other I/O errors
+/// are not cached. The kind tag keeps a cache hit returning
+/// the same error the first read produced.
+const PkgError = struct {
+    message: []const u8,
+    io: bool,
+};
+
 pub const Resolver = struct {
     pub threadlocal var diagnostic_tls: []const u8 = "";
 
@@ -385,14 +459,16 @@ pub const Resolver = struct {
     /// the uncached mode reserved for future dev/watch modes.
     cache_dir_listings: bool = true,
     pkg_cache: StringCache(?*PackageJson),
-    pkg_error_cache: StringCache([]const u8),
+    pkg_error_cache: StringCache(PkgError),
     stat_cache: StringCache(StatKind),
     realpath_cache: StringCache([]const u8),
     /// Directories proven (by a parent listing) not to be a
-    /// directory under that exact name, or whose realpath
-    /// failed: `canonicalDirFast` returns null for them without
-    /// another syscall, and callers fall back to stat/realpath
-    /// of the full path, so exactness is preserved.
+    /// directory under that exact name, or proven absent by
+    /// realpath: `canonicalDirFast` returns null for them
+    /// without another syscall, and callers fall back to
+    /// stat/realpath of the full path, so exactness is
+    /// preserved. A non-absence realpath failure is not
+    /// inserted here.
     missing_dir_cache: StringCache(void),
     /// Node_modules walk candidates by (importer directory,
     /// package name).
@@ -424,7 +500,7 @@ pub const Resolver = struct {
             .tsconfig_paths = tsconfig_paths,
             .cache_dir_listings = cache_dir_listings,
             .pkg_cache = StringCache(?*PackageJson).init(allocator),
-            .pkg_error_cache = StringCache([]const u8).init(allocator),
+            .pkg_error_cache = StringCache(PkgError).init(allocator),
             .stat_cache = StringCache(StatKind).init(allocator),
             .realpath_cache = StringCache([]const u8).init(allocator),
             .missing_dir_cache = StringCache(void).init(allocator),
@@ -452,6 +528,30 @@ pub const Resolver = struct {
     fn fail(self: *Resolver, comptime fmt: []const u8, args: anytype) Error {
         setDiagnostic(std.fmt.allocPrint(self.alloc(), fmt, args) catch "out of memory");
         return error.ResolveFailed;
+    }
+
+    /// Absence: the only failures an authoritative probe may
+    /// cache/treat as missing. IsDir counts as absence only
+    /// where the caller says so (package.json, module load),
+    /// never for stat/realpath/listing.
+    fn isAbsence(err: anyerror) bool {
+        return err == error.FileNotFound or err == error.NotDir;
+    }
+
+    /// Detailed IoFailed for a non-absence filesystem
+    /// failure: `EACCES: permission denied, stat '<path>'`
+    /// with the root-relative path, via the host's errno
+    /// text. Nothing is cached by the caller on this path.
+    fn ioFail(self: *Resolver, err: anyerror, op: []const u8, path: []const u8) Error {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        const errno = host_mod.errnoText(err);
+        const display = self.relative(path) catch path;
+        setDiagnostic(std.fmt.allocPrint(
+            self.alloc(),
+            "{s}: {s}, {s} '{s}'",
+            .{ errno.code, errno.message, op, display },
+        ) catch "out of memory");
+        return error.IoFailed;
     }
 
     /// Exact-size concatenation, replacing `allocPrint` format
@@ -752,6 +852,14 @@ pub const Resolver = struct {
             }
         }
         profile.count(.stat);
+        // Authoritative stat: missing is cached only on
+        // absence (above: listing proof / proven parent).
+        // Any other failure (EACCES under a no-permission
+        // directory, ELOOP, EMFILE, NameTooLong) is a
+        // detailed IoFailed and caches nothing, so it is
+        // never mistaken for a missing candidate. A failed
+        // shared-dir open falls back to the full path, which
+        // is what makes an execute-only parent stat-able.
         const stat_kind = blk: {
             if (std.fs.path.dirname(path)) |parent| {
                 if (host_mod.sharedDirHandle(self.alloc(), parent)) |dir| {
@@ -759,8 +867,11 @@ pub const Resolver = struct {
                 }
             }
             break :blk host_mod.statKindAt(std.Io.Dir.cwd(), path);
-        } orelse {
-            return self.stat_cache.putFirst(path, @as(StatKind, .missing));
+        } catch |err| {
+            if (isAbsence(err)) {
+                return self.stat_cache.putFirst(path, @as(StatKind, .missing));
+            }
+            return self.ioFail(err, "stat", path);
         };
         const kind: StatKind = switch (stat_kind) {
             .file => .file,
@@ -790,7 +901,7 @@ pub const Resolver = struct {
         // is not otherwise listed (bare-specifier-only
         // importers).
         const listing = if (build_listing)
-            self.dirListing(real_dir) orelse return null
+            (try self.dirListing(real_dir)) orelse return null
         else
             self.cachedDirListing(real_dir) orelse return null;
         var actual = base;
@@ -870,8 +981,16 @@ pub const Resolver = struct {
             return self.realpath_cache.putFirst(path, real);
         }
         profile.count(.realpath);
-        const real = host_mod.realPathAlloc(self.alloc(), path) catch
-            return path;
+        // Authoritative realpath for a stat-confirmed file:
+        // absence returns the path uncached (no identity is
+        // recorded for it), any other failure is a detailed
+        // IoFailed with no identity insert -- silently using
+        // the uncanonicalized path could split one module
+        // into two identities.
+        const real = host_mod.realPathAlloc(self.alloc(), path) catch |err| {
+            if (isAbsence(err)) return path;
+            return self.ioFail(err, "realpath", path);
+        };
         return self.realpath_cache.putFirst(path, @as([]const u8, real));
     }
 
@@ -884,7 +1003,7 @@ pub const Resolver = struct {
             return null;
         }
         const real_dir = (try self.canonicalDirFast(dir, true)) orelse return null;
-        const listing = self.dirListing(real_dir) orelse return null;
+        const listing = (try self.dirListing(real_dir)) orelse return null;
         var actual = base;
         var kind = listing.entries.get(base);
         if (kind == null) {
@@ -952,7 +1071,7 @@ pub const Resolver = struct {
         else
             return if (allow_realpath) self.canonicalDir(dir) else null;
         const listing = if (allow_realpath)
-            self.dirListing(parent_canonical) orelse
+            (try self.dirListing(parent_canonical)) orelse
                 return self.canonicalDir(dir)
         else
             self.cachedDirListing(parent_canonical) orelse return null;
@@ -990,12 +1109,21 @@ pub const Resolver = struct {
             isPathSep(dir[root.len]);
     }
 
+    /// Canonical directory by realpath, or null when it
+    /// cannot be composed/proven. Only absence is
+    /// negative-cached in missing_dir_cache; a non-absence
+    /// failure (ELOOP, EACCES, EMFILE) returns null with no
+    /// insert, so callers fall back to the authoritative
+    /// stat/realpath of the full path, which surfaces it.
     fn canonicalDir(self: *Resolver, dir: []const u8) Error!?[]const u8 {
         if (self.realpath_cache.get(dir)) |cached| return cached;
         if (self.missing_dir_cache.contains(dir)) return null;
         profile.count(.realpath);
-        const real = host_mod.realPathAlloc(self.alloc(), dir) catch {
-            self.missing_dir_cache.putFirst(dir, {});
+        const real = host_mod.realPathAlloc(self.alloc(), dir) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            if (isAbsence(err)) {
+                self.missing_dir_cache.putFirst(dir, {});
+            }
             return null;
         };
         return self.realpath_cache.putFirst(dir, @as([]const u8, real));
@@ -1014,12 +1142,16 @@ pub const Resolver = struct {
         return slot.listing;
     }
 
-    fn waitDirListing(slot: *DirListingSlot) ?*DirListing {
-        while (slot.state.load(.acquire) == 0) {
-            io().futexWaitUncancelable(u32, &slot.state.raw, 0);
-        }
-        return slot.listing;
-    }
+    /// Outcome of one listing read. Listings are
+    /// opportunistic (stat/open fallbacks stay exact), so a
+    /// failure is null to the caller either way; the
+    /// distinction is only whether that null may be cached:
+    /// absence may, anything else is retryable.
+    const ListingResult = union(enum) {
+        listing: *DirListing,
+        absent,
+        retryable,
+    };
 
     /// Directory listing for `real_dir`, cached for this
     /// build run unless uncached mode is configured. The
@@ -1027,65 +1159,129 @@ pub const Resolver = struct {
     /// directory wait for the claiming worker instead of
     /// duplicating the open/iterate. Fully built before
     /// publication; entries are never mutated afterwards,
-    /// so reads need no lock once ready.
-    fn dirListing(self: *Resolver, real_dir: []const u8) ?*DirListing {
+    /// so reads need no lock once ready. An absence-proven
+    /// null is cached; a non-absence failure publishes the
+    /// slot retryable (this wave falls back to stat/open --
+    /// an execute-only directory still builds that way -- a
+    /// later call reclaims and retries). OOM propagates.
+    fn dirListing(self: *Resolver, real_dir: []const u8) Error!?*DirListing {
         if (!self.cache_dir_listings) {
             profile.count(.dir_listing_uncached);
-            return self.readDirListing(real_dir);
+            return switch (try self.readDirListing(real_dir)) {
+                .listing => |listing| listing,
+                .absent, .retryable => null,
+            };
         }
         if (self.listing_cache.get(real_dir)) |slot| {
-            if (slot.state.load(.acquire) == 1) {
-                profile.count(.dir_listing_cache_hit);
-                return slot.listing;
-            }
-            profile.count(.dir_listing_cache_wait);
-            return waitDirListing(slot);
+            return self.dirListingSlot(slot, real_dir);
         }
-        const candidate = self.alloc().create(DirListingSlot) catch {
-            // No slot, no cache: still answer the listing.
-            profile.count(.dir_listing_cache_miss);
-            return self.readDirListing(real_dir);
-        };
+        const candidate = try self.alloc().create(DirListingSlot);
         candidate.* = .{};
         const slot = self.listing_cache.putFirst(real_dir, candidate);
         if (slot != candidate) {
-            if (slot.state.load(.acquire) == 1) {
-                profile.count(.dir_listing_cache_hit);
-                return slot.listing;
-            }
-            profile.count(.dir_listing_cache_wait);
-            return waitDirListing(slot);
+            return self.dirListingSlot(slot, real_dir);
         }
         profile.count(.dir_listing_cache_miss);
-        const listing = self.readDirListing(real_dir);
-        slot.listing = listing;
-        slot.state.store(1, .release);
-        io().futexWake(u32, &slot.state.raw, std.math.maxInt(u32));
-        return listing;
+        return self.loadDirListing(slot, real_dir);
     }
 
-    fn readDirListing(self: *Resolver, real_dir: []const u8) ?*DirListing {
-        if (!std.fs.path.isAbsolute(real_dir)) return null;
+    /// Existing slot: ready returns the listing, retryable
+    /// is reclaimed by one caller (CAS) and re-read, loading
+    /// waits for publication (a retryable publication
+    /// returns null for this wave; a later call retries).
+    fn dirListingSlot(
+        self: *Resolver,
+        slot: *DirListingSlot,
+        real_dir: []const u8,
+    ) Error!?*DirListing {
+        while (true) {
+            switch (slot.state.load(.acquire)) {
+                1 => {
+                    profile.count(.dir_listing_cache_hit);
+                    return slot.listing;
+                },
+                2 => {
+                    if (slot.state.cmpxchgStrong(2, 0, .acq_rel, .acquire) == null) {
+                        profile.count(.dir_listing_cache_miss);
+                        return self.loadDirListing(slot, real_dir);
+                    }
+                },
+                else => {
+                    profile.count(.dir_listing_cache_wait);
+                    while (slot.state.load(.acquire) == 0) {
+                        io().futexWaitUncancelable(u32, &slot.state.raw, 0);
+                    }
+                    if (slot.state.load(.acquire) == 1) return slot.listing;
+                    return null;
+                },
+            }
+        }
+    }
+
+    /// Read and publish one claimed slot (state 0). Every
+    /// exit publishes (ready or retryable) and wakes
+    /// waiters, including OOM, so no waiter can hang.
+    fn loadDirListing(
+        self: *Resolver,
+        slot: *DirListingSlot,
+        real_dir: []const u8,
+    ) Error!?*DirListing {
+        const result = self.readDirListing(real_dir) catch |err| {
+            slot.listing = null;
+            slot.state.store(2, .release);
+            io().futexWake(u32, &slot.state.raw, std.math.maxInt(u32));
+            return err;
+        };
+        switch (result) {
+            .listing => |listing| {
+                slot.listing = listing;
+                slot.state.store(1, .release);
+                io().futexWake(u32, &slot.state.raw, std.math.maxInt(u32));
+                return listing;
+            },
+            .absent => {
+                slot.listing = null;
+                slot.state.store(1, .release);
+                io().futexWake(u32, &slot.state.raw, std.math.maxInt(u32));
+                return null;
+            },
+            .retryable => {
+                slot.listing = null;
+                slot.state.store(2, .release);
+                io().futexWake(u32, &slot.state.raw, std.math.maxInt(u32));
+                return null;
+            },
+        }
+    }
+
+    fn readDirListing(self: *Resolver, real_dir: []const u8) Error!ListingResult {
+        if (!std.fs.path.isAbsolute(real_dir)) return .absent;
         profile.count(.dir_listing);
         profile.count(.dir_open);
         profile.count(.dir_open_listing);
         const dir = blk: {
             if (std.fs.path.dirname(real_dir)) |parent| {
                 if (host_mod.sharedDirHandle(self.alloc(), parent)) |parent_dir| {
-                    break :blk host_mod.openDirAt(parent_dir, std.fs.path.basename(real_dir)) orelse
-                        return null;
+                    break :blk host_mod.openDirAt(
+                        parent_dir,
+                        std.fs.path.basename(real_dir),
+                    ) catch |err| return if (isAbsence(err)) .absent else .retryable;
                 }
             }
-            break :blk host_mod.openDirAbsolute(real_dir) orelse return null;
+            break :blk host_mod.openDirAbsolute(real_dir) catch |err|
+                return if (isAbsence(err)) .absent else .retryable;
         };
         defer {
             profile.count(.dir_close);
             host_mod.closeDir(dir);
         }
-        const listing = self.alloc().create(DirListing) catch return null;
+        const listing = try self.alloc().create(DirListing);
         listing.* = .{ .entries = std.StringHashMap(std.Io.File.Kind).init(self.alloc()) };
-        host_mod.readDirEntries(self.alloc(), dir, &listing.entries) catch return null;
-        return listing;
+        host_mod.readDirEntries(self.alloc(), dir, &listing.entries) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            return if (isAbsence(err)) .absent else .retryable;
+        };
+        return .{ .listing = listing };
     }
 
     // -----------------------------------------------------------------
@@ -1114,13 +1310,20 @@ pub const Resolver = struct {
         return true;
     }
 
-    /// Parsed package.json for `dir`, null when absent. Invalid JSON
-    /// is a detailed ResolveFailed (matching oxc-resolver).
+    /// Parsed package.json for `dir`, null when absent
+    /// (ENOENT/ENOTDIR, or a directory in its place).
+    /// Invalid JSON is a detailed ResolveFailed (matching
+    /// oxc-resolver); an oversize file is a detailed
+    /// IoFailed naming the 16 MiB limit; both deterministic
+    /// errors are cached with their kind. Any other I/O
+    /// failure (unreadable package.json, ELOOP, EMFILE) is
+    /// a detailed IoFailed and is not cached, so it never
+    /// falls through to index/a farther package as absent.
     fn packageJson(self: *Resolver, dir: []const u8) Error!?*PackageJson {
         if (self.pkg_cache.get(dir)) |cached| return cached;
-        if (self.pkg_error_cache.get(dir)) |message| {
-            setDiagnostic(message);
-            return error.ResolveFailed;
+        if (self.pkg_error_cache.get(dir)) |cached| {
+            setDiagnostic(cached.message);
+            return if (cached.io) error.IoFailed else error.ResolveFailed;
         }
         // A cached listing of this directory (built to
         // canonicalize a module file in it) proves package.json
@@ -1130,32 +1333,57 @@ pub const Resolver = struct {
             return self.pkg_cache.putFirst(dir, @as(?*PackageJson, null));
         }
         const path = try self.join(&.{ dir, "package.json" });
+        // A failed shared-dir open falls back to the full
+        // path (execute-only directory), which then surfaces
+        // the authoritative result.
         const text = (if (host_mod.sharedDirHandle(self.alloc(), dir)) |dir_handle|
             host_mod.readFileAlloc(self.alloc(), dir_handle, "package.json", 16 * 1024 * 1024, false)
         else
             host_mod.readFileAlloc(self.alloc(), std.Io.Dir.cwd(), path, 16 * 1024 * 1024, false)) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return self.pkg_cache.putFirst(dir, @as(?*PackageJson, null)),
+            error.FileNotFound, error.NotDir, error.IsDir => return self.pkg_cache.putFirst(dir, @as(?*PackageJson, null)),
+            error.StreamTooLong => {
+                const message = try std.fmt.allocPrint(
+                    self.alloc(),
+                    "package.json at {s} exceeds the 16 MiB size limit",
+                    .{try self.relative(path)},
+                );
+                const cached = self.pkg_error_cache.putFirst(dir, PkgError{
+                    .message = message,
+                    .io = true,
+                });
+                setDiagnostic(cached.message);
+                return error.IoFailed;
+            },
+            else => return self.ioFail(err, "open", path),
         };
         // Fast path: validating scanner extracting only the
         // consulted fields. Anything it does not handle exactly
-        // (invalid JSON, duplicate keys, deep nesting) bails to
-        // the full std.json parse below, which reproduces the
-        // original result and error diagnostics.
+        // (invalid JSON, duplicate keys outside the browser
+        // map, deep nesting) bails to the full std.json parse
+        // below. Duplicate keys keep the last value there
+        // (JSON.parse semantics), matching the scanner's
+        // browser-map extraction.
         if (self.scanPackageJson(dir, text)) |pkg| {
             return self.pkg_cache.putFirst(dir, @as(?*PackageJson, pkg));
         } else |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Bail => {},
         }
-        const parsed = std.json.parseFromSlice(Json, self.alloc(), text, .{}) catch {
+        const parsed = std.json.parseFromSlice(Json, self.alloc(), text, .{
+            .duplicate_field_behavior = .use_last,
+        }) catch {
             const location = jsonErrorLocation(self.alloc(), text);
             const message = try std.fmt.allocPrint(
                 self.alloc(),
                 "invalid package.json at {s}{s}",
                 .{ try self.relative(path), location },
             );
-            setDiagnostic(self.pkg_error_cache.putFirst(dir, @as([]const u8, message)));
+            const cached = self.pkg_error_cache.putFirst(dir, PkgError{
+                .message = message,
+                .io = false,
+            });
+            setDiagnostic(cached.message);
             return error.ResolveFailed;
         };
         const pkg = try self.packageJsonFromValue(dir, parsed.value);
@@ -1170,6 +1398,7 @@ pub const Resolver = struct {
         value: Json,
     ) Error!*PackageJson {
         var fields: std.ArrayList(StringField) = .empty;
+        var browser_map: std.ArrayList(BrowserEntry) = .empty;
         var exports: ?ExportsField = null;
         var imports: ?ImportsField = null;
         var exports_kind: @FieldType(PackageJson, "exports_kind") = .unknown;
@@ -1197,6 +1426,24 @@ pub const Resolver = struct {
                         .{ .object = try self.indexFromObject(field_value.object) }
                     else
                         .non_object;
+                } else if (std.mem.eql(u8, key, "browser") and
+                    field_value == .object)
+                {
+                    var map_it = field_value.object.iterator();
+                    while (map_it.next()) |map_entry| {
+                        const map_value = map_entry.value_ptr.*;
+                        if (map_value == .string) {
+                            try browser_map.append(self.alloc(), .{
+                                .key = map_entry.key_ptr.*,
+                                .value = map_value.string,
+                            });
+                        } else if (map_value == .bool and !map_value.bool) {
+                            try browser_map.append(self.alloc(), .{
+                                .key = map_entry.key_ptr.*,
+                                .value = null,
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -1205,6 +1452,7 @@ pub const Resolver = struct {
             .dir = dir,
             .name = null,
             .string_fields = fields.items,
+            .browser_map = browser_map.items,
             .exports = exports,
             .imports = imports,
             .exports_kind = exports_kind,
@@ -1361,8 +1609,10 @@ pub const Resolver = struct {
     // the full parse would: on any doubt it returns error.Bail
     // and the caller falls back to std.json. Bail cases include
     // invalid syntax, duplicate top-level or subpath keys
-    // (std.json keeps the last value at the first position),
-    // and nesting deeper than the cap.
+    // (the fallback keeps the last value), and nesting deeper
+    // than the cap. Duplicate keys inside the `browser` object
+    // are extracted directly, last value winning, agreeing
+    // with the fallback.
     // -----------------------------------------------------------------
 
     const ScanError = error{ Bail, OutOfMemory };
@@ -1391,6 +1641,7 @@ pub const Resolver = struct {
         }
         scanner.pos += 1;
         var fields: std.ArrayList(StringField) = .empty;
+        var browser_map: []const BrowserEntry = &.{};
         var seen = std.StringHashMap(void).init(self.alloc());
         var exports: ?ExportsField = null;
         var imports: ?ImportsField = null;
@@ -1425,6 +1676,10 @@ pub const Resolver = struct {
                     try scanner.skipValue(0);
                     imports = .non_object;
                 }
+            } else if (std.mem.eql(u8, key, "browser") and
+                scanner.peek() == '{')
+            {
+                browser_map = try self.scanBrowserMap(&scanner);
             } else if (scanner.peek() == '"') {
                 const value = try self.decodeString(try scanner.scanString());
                 try fields.append(self.alloc(), .{ .key = key, .value = value });
@@ -1449,12 +1704,84 @@ pub const Resolver = struct {
             .dir = dir,
             .name = null,
             .string_fields = fields.items,
+            .browser_map = browser_map,
             .exports = exports,
             .imports = imports,
             .exports_kind = exports_kind,
         };
         pkg.name = pkg.stringField("name");
         return pkg;
+    }
+
+    /// Extract a `browser` object map. Duplicate keys keep
+    /// the last value (at the first position), matching the
+    /// std.json fallback's `use_last`; string and `false`
+    /// values are kept, anything else is validated and
+    /// skipped, as the fallback extraction does.
+    fn scanBrowserMap(
+        self: *Resolver,
+        scanner: *JsonScanner,
+    ) ScanError![]const BrowserEntry {
+        // Caller checked the opening brace.
+        scanner.pos += 1;
+        var entries: std.ArrayList(BrowserEntry) = .empty;
+        scanner.skipWs();
+        if (scanner.peek() == '}') {
+            scanner.pos += 1;
+        } else while (true) {
+            scanner.skipWs();
+            if (scanner.peek() != '"') return error.Bail;
+            const key = try self.decodeString(try scanner.scanString());
+            try scanner.expect(':');
+            scanner.skipWs();
+            var value: ?[]const u8 = null;
+            var keep = false;
+            if (scanner.peek() == '"') {
+                value = try self.decodeString(try scanner.scanString());
+                keep = true;
+            } else if (scanner.peek() == 'f') {
+                try scanner.scanLiteral("false");
+                keep = true;
+            } else {
+                try scanner.skipValue(0);
+            }
+            if (keep) {
+                var replaced = false;
+                for (entries.items) |*entry| {
+                    if (std.mem.eql(u8, entry.key, key)) {
+                        entry.value = value;
+                        replaced = true;
+                        break;
+                    }
+                }
+                if (!replaced) {
+                    try entries.append(self.alloc(), .{
+                        .key = key,
+                        .value = value,
+                    });
+                }
+            } else {
+                // A later non-string/non-false duplicate also
+                // wins in the fallback (the entry disappears).
+                for (entries.items, 0..) |entry, i| {
+                    if (std.mem.eql(u8, entry.key, key)) {
+                        _ = entries.orderedRemove(i);
+                        break;
+                    }
+                }
+            }
+            scanner.skipWs();
+            if (scanner.peek() == ',') {
+                scanner.pos += 1;
+                continue;
+            }
+            if (scanner.peek() == '}') {
+                scanner.pos += 1;
+                break;
+            }
+            return error.Bail;
+        }
+        return entries.items;
     }
 
     fn scanSubpathIndex(
@@ -2080,13 +2407,19 @@ pub const Resolver = struct {
 
     /// Resolve inside a candidate package directory (or file).
     /// Returns null when the candidate does not exist at all, so
-    /// the node_modules walk can continue.
+    /// the node_modules walk can continue. A deferred stat
+    /// I/O error surfaces here, when the walk reaches the
+    /// candidate, not during candidate-list construction.
     fn resolvePackageCandidate(
         self: *Resolver,
         options: Options,
         candidate: *PackageCandidate,
         subpath: []const u8, // "" or "/sub/..."
     ) Error!?[]const u8 {
+        if (candidate.stat_error) |message| {
+            setDiagnostic(message);
+            return error.IoFailed;
+        }
         if (candidate.kind != .directory) {
             // A file package (node_modules/filepkg.js) or absent.
             if (subpath.len == 0) {
@@ -2121,8 +2454,10 @@ pub const Resolver = struct {
     /// walk can never pass it (exports resolution returns or
     /// errors), so farther candidates are unreachable. Reading
     /// that package.json during construction only populates
-    /// the package caches; an invalid one still errors only
-    /// when the walk actually reaches the candidate.
+    /// the package caches; an invalid/unreadable one, like a
+    /// candidate stat I/O error, still errors only when the
+    /// walk actually reaches the candidate, so a nearer
+    /// success never surfaces a farther candidate's error.
     fn packageCandidates(
         self: *Resolver,
         importer_dir: []const u8,
@@ -2162,16 +2497,35 @@ pub const Resolver = struct {
     }
 
     /// Append one candidate; returns true when the walk cannot
-    /// pass it (a directory declaring `exports`).
+    /// pass it (a directory declaring `exports`). Stat and
+    /// package.json I/O errors are deferred on the candidate
+    /// (pkg_known stays false), like invalid package.json:
+    /// the whole list is built before any candidate resolves,
+    /// so surfacing them here would fail a nearer success
+    /// for a farther candidate's error.
     fn appendCandidate(
         self: *Resolver,
         list: *std.ArrayList(PackageCandidate),
         path: []const u8,
     ) Error!bool {
-        const kind = try self.statKind(path);
-        var candidate: PackageCandidate = .{ .path = path, .kind = kind };
+        var candidate: PackageCandidate = .{
+            .path = path,
+            .kind = self.statKind(path) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                error.IoFailed => {
+                    const deferred: PackageCandidate = .{
+                        .path = path,
+                        .kind = .missing,
+                        .stat_error = Resolver.diagnosticText(),
+                    };
+                    try list.append(self.alloc(), deferred);
+                    return false;
+                },
+                error.ResolveFailed => return err,
+            },
+        };
         var stop = false;
-        if (kind == .directory) {
+        if (candidate.kind == .directory) {
             if (self.packageJson(path)) |pkg| {
                 candidate.pkg.store(pkg, .release);
                 candidate.pkg_known.store(true, .release);
@@ -2180,9 +2534,10 @@ pub const Resolver = struct {
                 }
             } else |err| switch (err) {
                 error.OutOfMemory => return err,
-                // Invalid package.json: leave pkg unknown so the
-                // error surfaces when the walk reaches here.
-                error.ResolveFailed => {},
+                // Invalid/unreadable package.json: leave pkg
+                // unknown so the error surfaces when the
+                // walk reaches here.
+                error.ResolveFailed, error.IoFailed => {},
             }
         }
         try list.append(self.alloc(), candidate);
@@ -2341,13 +2696,15 @@ pub const Resolver = struct {
     }
 
     /// Nearest package.json "type" for a `.js`/`.jsx` file in
-    /// `dir`; an unparseable package.json is skipped (host
-    /// detectModuleType did the same), absent means commonjs.
-    /// Cached per directory.
+    /// `dir`; only an unparseable package.json is skipped
+    /// (host detectModuleType did the same) -- an unreadable
+    /// or oversize one is IoFailed, not a silent fallthrough
+    /// to an ancestor's type. Absent means commonjs. Cached
+    /// per directory (an IoFailed caches nothing).
     fn jsModuleType(self: *Resolver, dir: []const u8) Error!ModuleType {
         if (self.type_cache.get(dir)) |cached| return cached;
         const pkg = self.packageJson(dir) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
+            error.OutOfMemory, error.IoFailed => return err,
             error.ResolveFailed => null,
         };
         const result: ModuleType = if (pkg) |package| blk: {
@@ -2479,7 +2836,7 @@ pub const Resolver = struct {
         // falls through.
         if (isBareSpecifier(request)) {
             if (try self.resolveTsConfigPaths(options, request)) |found| {
-                return self.finish(found, suffix);
+                return self.finishResolved(options, found, suffix, depth);
             }
         }
 
@@ -2505,7 +2862,7 @@ pub const Resolver = struct {
             {
                 const candidate = try self.join(&.{ self.root, rewritten });
                 if (try self.loadAsFileOrDir(options, candidate, 0)) |found| {
-                    return self.finish(found, suffix);
+                    return self.finishResolved(options, found, suffix, depth);
                 }
                 return self.fail(
                     "alias \"{s}\" maps to \"{s}\", but that file does not exist",
@@ -2518,6 +2875,24 @@ pub const Resolver = struct {
                 importer_dir,
                 depth + 1,
             );
+        }
+
+        // Browser object map, bare keys: exact match against
+        // the importer's package scope, after tsconfig paths
+        // and alias, before the node_modules walk.
+        if (options.browser_map and isBareSpecifier(request)) {
+            if (try self.packageScope(importer_dir)) |scope| {
+                if (scope.browserEntry(request)) |entry| {
+                    return self.applyBrowserEntry(
+                        options,
+                        scope,
+                        entry,
+                        request,
+                        suffix,
+                        depth,
+                    );
+                }
+            }
         }
 
         const absolute: []const u8 = blk: {
@@ -2557,7 +2932,196 @@ pub const Resolver = struct {
             }
             break :blk try self.resolveBare(options, request, importer_dir, depth);
         };
+        return self.finishResolved(options, absolute, suffix, depth);
+    }
+
+    /// `finish`, after applying the owning package's browser
+    /// object map relative keys to the resolved file.
+    fn finishResolved(
+        self: *Resolver,
+        options: Options,
+        absolute: []const u8,
+        suffix: []const u8,
+        depth: usize,
+    ) Error!Result {
+        if (options.browser_map) {
+            if (try self.browserFileEntry(options, absolute)) |match| {
+                return self.applyBrowserEntry(
+                    options,
+                    match.pkg,
+                    match.entry,
+                    try self.relative(absolute),
+                    suffix,
+                    depth,
+                );
+            }
+        }
         return self.finish(absolute, suffix);
+    }
+
+    /// The relative-key browser entry of the package owning
+    /// `absolute` (nearest package.json above it) that names
+    /// this file, if any. The key is probed like a request
+    /// (extensions, directory main/index) and compared by
+    /// canonical path, so `./lib/server`, `./lib/server.js`,
+    /// and `./lib` (for `lib/index.js`) all name the file
+    /// their probing resolves to; a key that does not itself
+    /// resolve additionally matches extension/index variants
+    /// (e.g. `./foo` for a `foo.mjs` outside the probing
+    /// extensions).
+    fn browserFileEntry(
+        self: *Resolver,
+        options: Options,
+        absolute: []const u8,
+    ) Error!?struct { pkg: *PackageJson, entry: BrowserEntry } {
+        const dir = std.fs.path.dirname(absolute) orelse return null;
+        const pkg = (try self.packageScope(dir)) orelse return null;
+        var has_relative = false;
+        for (pkg.browser_map) |entry| {
+            if (isRelativeBrowserKey(entry.key)) has_relative = true;
+        }
+        if (!has_relative) return null;
+        const pkg_dir = (try self.canonicalDir(pkg.dir)) orelse pkg.dir;
+        for (pkg.browser_map) |entry| {
+            if (!isRelativeBrowserKey(entry.key)) continue;
+            const key_abs = try self.join(&.{ pkg_dir, entry.key });
+            if (try self.browserKeyMatchesFile(options, key_abs, absolute)) {
+                return .{ .pkg = pkg, .entry = entry };
+            }
+        }
+        return null;
+    }
+
+    fn isRelativeBrowserKey(key: []const u8) bool {
+        return std.mem.startsWith(u8, key, "./") or
+            std.mem.startsWith(u8, key, "../");
+    }
+
+    fn browserKeyMatchesFile(
+        self: *Resolver,
+        options: Options,
+        key_abs: []const u8,
+        absolute: []const u8,
+    ) Error!bool {
+        if (std.mem.eql(u8, key_abs, absolute)) return true;
+        const probed = self.loadAsFileOrDir(options, key_abs, 0) catch |err|
+            switch (err) {
+                error.OutOfMemory, error.IoFailed => return err,
+                // An invalid nested package.json while
+                // probing the key must not fail resolution of
+                // an unrelated file; fall through to the
+                // lexical variants. An I/O failure probing
+                // the key is not absence and propagates,
+                // rather than silently skipping a remap.
+                error.ResolveFailed => null,
+            };
+        if (probed) |found| return std.mem.eql(u8, found, absolute);
+        const extra_extensions = [_][]const u8{
+            ".mjs",  ".cjs", ".mts",  ".cts", ".ts",
+            ".tsx",  ".jsx", ".json", ".css", ".wasm",
+            ".node",
+        };
+        for (options.extensions) |extension| {
+            if (pathHasSuffix(absolute, key_abs, extension)) return true;
+            if (pathHasIndexSuffix(absolute, key_abs, extension)) return true;
+        }
+        for (extra_extensions) |extension| {
+            if (pathHasSuffix(absolute, key_abs, extension)) return true;
+            if (pathHasIndexSuffix(absolute, key_abs, extension)) return true;
+        }
+        return pathHasSuffix(absolute, key_abs, "/index");
+    }
+
+    fn pathHasSuffix(
+        path: []const u8,
+        prefix: []const u8,
+        suffix: []const u8,
+    ) bool {
+        return path.len == prefix.len + suffix.len and
+            std.mem.startsWith(u8, path, prefix) and
+            std.mem.eql(u8, path[prefix.len..], suffix);
+    }
+
+    fn pathHasIndexSuffix(
+        path: []const u8,
+        prefix: []const u8,
+        extension: []const u8,
+    ) bool {
+        if (!std.mem.startsWith(u8, path, prefix)) return false;
+        const rest = path[prefix.len..];
+        return pathHasSuffix(rest, "/index", extension);
+    }
+
+    /// Apply one browser-map entry from package `pkg`:
+    /// `false` is an empty module named `empty_id`; a relative
+    /// string resolves against the package directory (with
+    /// probing, then its own owning-package map); a bare
+    /// string re-resolves from the package directory, first
+    /// re-checking this package's map so chains (and loops,
+    /// depth-capped) work. Alias/tsconfig do not re-apply to
+    /// remap values.
+    fn applyBrowserEntry(
+        self: *Resolver,
+        options: Options,
+        pkg: *PackageJson,
+        entry: BrowserEntry,
+        empty_id: []const u8,
+        suffix: []const u8,
+        depth: usize,
+    ) Error!Result {
+        if (depth > 16) {
+            return self.fail(
+                "too many browser field redirects for \"{s}\" (see \"browser\" in {s})",
+                .{
+                    entry.key,
+                    try self.relative(try self.join(&.{ pkg.dir, "package.json" })),
+                },
+            );
+        }
+        const value = entry.value orelse return .{
+            .id = if (suffix.len == 0)
+                empty_id
+            else
+                try self.concat(&.{ empty_id, suffix }),
+            .module_type = .empty,
+        };
+        if (value.len == 0) {
+            return self.fail(
+                "\"browser\" field maps \"{s}\" to an empty string in {s}",
+                .{
+                    entry.key,
+                    try self.relative(try self.join(&.{ pkg.dir, "package.json" })),
+                },
+            );
+        }
+        if (isRelativeBrowserKey(value) or
+            std.fs.path.isAbsolute(value) or isWindowsPath(value))
+        {
+            const candidate = try self.join(&.{ pkg.dir, value });
+            if (try self.loadAsFileOrDir(options, candidate, 0)) |found| {
+                return self.finishResolved(options, found, suffix, depth + 1);
+            }
+            return self.fail(
+                "\"browser\" field maps \"{s}\" to \"{s}\" in {s}, but that file does not exist",
+                .{
+                    entry.key,
+                    value,
+                    try self.relative(try self.join(&.{ pkg.dir, "package.json" })),
+                },
+            );
+        }
+        if (pkg.browserEntry(value)) |next| {
+            return self.applyBrowserEntry(
+                options,
+                pkg,
+                next,
+                value,
+                suffix,
+                depth + 1,
+            );
+        }
+        const found = try self.resolveBare(options, value, pkg.dir, depth + 1);
+        return self.finishResolved(options, found, suffix, depth + 1);
     }
 
     fn finish(self: *Resolver, absolute: []const u8, suffix: []const u8) Error!Result {
