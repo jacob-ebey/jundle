@@ -3,6 +3,7 @@
 // compared against the same program built unminified, plus
 // CSS asset contents. Run with `pnpm test` from the repo root.
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -472,4 +473,63 @@ test("generated names never collide with short original names", async (t) => {
     `,
   });
   assert.equal(minified.mod.out, 42);
+});
+
+test("mangling candidate probes stay near-linear in module count", async (t) => {
+  // Scaling guard for the candidate allocator: rescanning
+  // candidates from index 0 per binding is quadratic and
+  // made a 19k-module build take ~14.5s. The probe counter
+  // (not wall clock) must stay a small multiple of the
+  // module count.
+  const modules = 1200;
+  const files = {};
+  for (let i = 0; i < modules; i++) {
+    const kids = [2 * i + 1, 2 * i + 2].filter((k) => k < modules);
+    const imports = kids
+      .map(
+        (k, j) =>
+          `import { value${k} as childValue${j}For${i} } from "./m${k}.js";`,
+      )
+      .join("\n");
+    const kidSum = kids.length
+      ? kids.map((k, j) => `childValue${j}For${i}`).join(" + ")
+      : "0";
+    files[`src/m${i}.js`] = `${imports}
+      const firstConstant${i} = ${i % 97};
+      const secondConstant${i} = firstConstant${i} + 3;
+      const multiplierValue${i} = secondConstant${i} * 2;
+      function helperFunction${i}(inputValue${i}, scaleFactor${i}) {
+        const intermediateResult${i} = inputValue${i} * scaleFactor${i};
+        const adjustedResult${i} = intermediateResult${i} + secondConstant${i};
+        return adjustedResult${i};
+      }
+      export const value${i} = helperFunction${i}(${kidSum}, 2) + multiplierValue${i};
+    `;
+  }
+  files["src/index.js"] =
+    'import { value0 } from "./m0.js";\nexport const out = value0;\n';
+  const root = makeProject(t, files);
+  const buildUrl = new URL(
+    "../packages/jundle/dist/node/mod.js",
+    import.meta.url,
+  ).href;
+  fs.writeFileSync(
+    path.join(root, "build.mjs"),
+    `import { build } from ${JSON.stringify(buildUrl)};
+     await build({
+       root: ${JSON.stringify(root)},
+       bundles: { main: { entries: ["./src/index.js"], platform: "node" } },
+     });\n`,
+  );
+  const run = spawnSync(process.execPath, [path.join(root, "build.mjs")], {
+    encoding: "utf8",
+    env: { ...process.env, JUNDLE_PROFILE: "1" },
+  });
+  assert.equal(run.status, 0, run.stderr);
+  const probes = /minify_candidate_probes_count=(\d+)/.exec(run.stderr);
+  assert.ok(probes, `profile line missing probe count: ${run.stderr}`);
+  assert.ok(
+    Number(probes[1]) < 40 * modules,
+    `candidate probes ${probes[1]} not near-linear for ${modules} modules`,
+  );
 });

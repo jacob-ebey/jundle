@@ -8395,88 +8395,155 @@ fn assignChunkNames(chunk_index: usize) BuildError!void {
 // expression name bindings. JSX component bindings never get a
 // lowercase-first name (that would read as an intrinsic tag).
 
-fn moduleBailsMangling(index: usize) bool {
-    const module = modulePtr(index) orelse return true;
-    const tree = module.tree orelse return true;
+/// One node scan collecting everything mangling needs from
+/// a module: whether it bails (unresolved `eval` or `with`:
+/// eval can name locals, `with` can capture renamed
+/// references), symbols observed through `.name` /
+/// `["name"]` (sorted by symbol id for binary search,
+/// usually empty), and optionally label names. Bailing
+/// exits early; observed/labels are only read when not
+/// bailing, so they may be incomplete then.
+const MangleScan = struct {
+    bail: bool,
+    observed: []const SymbolId = &.{},
+    labels: []const []const u8 = &.{},
+};
+
+fn scanModuleForMangling(
+    index: usize,
+    collect_labels: bool,
+) BuildError!MangleScan {
+    const module = modulePtr(index) orelse return .{ .bail = true };
+    const tree = module.tree orelse return .{ .bail = true };
     const semantic = moduleSemantic(index);
+    var observed: std.ArrayList(SymbolId) = .empty;
+    var labels: std.ArrayList([]const u8) = .empty;
     var i: usize = 0;
     while (i < tree.nodes.len) : (i += 1) {
         const node: NodeIndex = @fromBackingInt(@intCast(i));
         switch (tree.data(node)) {
-            .with_statement => return true,
+            .with_statement => return .{ .bail = true },
             .identifier_reference => |id| {
-                if (!std.mem.eql(u8, tree.string(id.name), "eval")) continue;
+                const name = tree.string(id.name);
+                if (name.len != 4 or !std.mem.eql(u8, name, "eval")) continue;
                 if (semantic) |sem| {
                     if (i < sem.node_links.len and sem.symbolOf(node) != null) continue;
                 }
-                return true;
+                return .{ .bail = true };
+            },
+            .member_expression => |member| {
+                const sem = semantic orelse continue;
+                const prop_name: ?[]const u8 = switch (tree.data(member.property)) {
+                    .identifier_name => |id| tree.string(id.name),
+                    .string_literal => |lit| tree.string(lit.value),
+                    else => null,
+                };
+                if (prop_name == null or prop_name.?.len != 4 or
+                    !std.mem.eql(u8, prop_name.?, "name")) continue;
+                if (tree.data(member.object) != .identifier_reference) continue;
+                if (@backingInt(member.object) >= sem.node_links.len) continue;
+                if (sem.symbolOf(member.object)) |symbol| {
+                    try observed.append(alloc(), symbol);
+                }
+            },
+            .label_identifier => {
+                if (collect_labels) {
+                    try labels.append(alloc(), nodeName(tree, node));
+                }
             },
             else => {},
         }
     }
+    std.mem.sort(SymbolId, observed.items, {}, struct {
+        fn lessThan(_: void, a: SymbolId, b: SymbolId) bool {
+            return @backingInt(a) < @backingInt(b);
+        }
+    }.lessThan);
+    // Dedupe in place.
+    var write: usize = 0;
+    for (observed.items) |symbol| {
+        if (write == 0 or observed.items[write - 1] != symbol) {
+            observed.items[write] = symbol;
+            write += 1;
+        }
+    }
+    return .{
+        .bail = false,
+        .observed = observed.items[0..write],
+        .labels = labels.items,
+    };
+}
+
+fn symbolInSorted(list: []const SymbolId, symbol: SymbolId) bool {
+    var low: usize = 0;
+    var high: usize = list.len;
+    while (low < high) {
+        const mid = low + (high - low) / 2;
+        if (@backingInt(list[mid]) < @backingInt(symbol)) {
+            low = mid + 1;
+        } else if (@backingInt(list[mid]) > @backingInt(symbol)) {
+            high = mid;
+        } else return true;
+    }
     return false;
 }
 
-/// Symbols observed through `.name` / `["name"]` in a module.
-fn nameObservedSymbols(
-    index: usize,
-) BuildError!std.AutoHashMap(SymbolId, void) {
-    var observed = std.AutoHashMap(SymbolId, void).init(alloc());
-    const module = modulePtr(index) orelse return observed;
-    const tree = module.tree orelse return observed;
-    const semantic = moduleSemantic(index) orelse return observed;
-    var i: usize = 0;
-    while (i < tree.nodes.len) : (i += 1) {
-        const node: NodeIndex = @fromBackingInt(@intCast(i));
-        const member = switch (tree.data(node)) {
-            .member_expression => |m| m,
-            else => continue,
+/// Root symbols whose `.name` is observable through the
+/// module's exports: an exported function/class declaration,
+/// or an exported binding initialized with a
+/// function/arrow/class (name inference from the binding).
+/// Sorted by symbol id (symbols are visited in id order).
+fn exportedObservableSymbols(index: usize) BuildError![]const SymbolId {
+    var result: std.ArrayList(SymbolId) = .empty;
+    const module = modulePtr(index) orelse return result.items;
+    const tree = module.tree orelse return result.items;
+    const semantic = moduleSemantic(index) orelse return result.items;
+    // Most modules export a handful of names: scanning them
+    // per symbol beats building a hash map per module. Only
+    // barrel-sized export lists get the map.
+    var exported_map: ?std.StringHashMap(void) = null;
+    if (module.exports.len > 16) {
+        var map = std.StringHashMap(void).init(alloc());
+        for (module.exports) |ref| {
+            if (ref.type_only) continue;
+            if (ref.local) |local| try map.put(local, {});
+        }
+        if (map.count() == 0) return result.items;
+        exported_map = map;
+    }
+    for (semantic.symbols, 0..) |symbol, symbol_index| {
+        const original = tree.string(symbol.name);
+        const is_exported = if (exported_map) |map|
+            map.contains(original)
+        else blk: {
+            for (module.exports) |ref| {
+                if (ref.type_only) continue;
+                if (ref.local != null and
+                    std.mem.eql(u8, ref.local.?, original)) break :blk true;
+            }
+            break :blk false;
         };
-        const prop_name: ?[]const u8 = switch (tree.data(member.property)) {
-            .identifier_name => |id| tree.string(id.name),
-            .string_literal => |lit| tree.string(lit.value),
-            else => null,
-        };
-        if (prop_name == null or !std.mem.eql(u8, prop_name.?, "name")) continue;
-        if (tree.data(member.object) != .identifier_reference) continue;
-        if (@backingInt(member.object) >= semantic.node_links.len) continue;
-        if (semantic.symbolOf(member.object)) |symbol| {
-            try observed.put(symbol, {});
+        if (!is_exported) continue;
+        const symbol_id: SymbolId = @fromBackingInt(@intCast(symbol_index));
+        if (symbol.flags.function or symbol.flags.class) {
+            try result.append(alloc(), symbol_id);
+            continue;
+        }
+        for (semantic.decls(symbol_id)) |decl| {
+            const parent = semantic.parentOf(decl) orelse continue;
+            if (tree.data(parent) != .variable_declarator) continue;
+            const init = tree.data(parent).variable_declarator.init;
+            if (init == .null) continue;
+            switch (tree.data(init)) {
+                .function, .arrow_function_expression, .class => {
+                    try result.append(alloc(), symbol_id);
+                    break;
+                },
+                else => {},
+            }
         }
     }
-    return observed;
-}
-
-/// Whether a root symbol's `.name` is observable through the
-/// module's exports: an exported function/class declaration, or
-/// an exported binding initialized with a function/arrow/class
-/// (name inference from the binding).
-fn exportedNameObservable(index: usize, symbol: SymbolId) bool {
-    const module = modulePtr(index) orelse return false;
-    const tree = module.tree orelse return false;
-    const semantic = moduleSemantic(index) orelse return false;
-    const original = tree.string(semantic.symbols[@backingInt(symbol)].name);
-    var exported = false;
-    for (module.exports) |ref| {
-        if (ref.type_only) continue;
-        if (ref.local != null and std.mem.eql(u8, ref.local.?, original)) {
-            exported = true;
-        }
-    }
-    if (!exported) return false;
-    const flags = semantic.symbols[@backingInt(symbol)].flags;
-    if (flags.function or flags.class) return true;
-    for (semantic.decls(symbol)) |decl| {
-        const parent = semantic.parentOf(decl) orelse continue;
-        if (tree.data(parent) != .variable_declarator) continue;
-        const init = tree.data(parent).variable_declarator.init;
-        if (init == .null) continue;
-        switch (tree.data(init)) {
-            .function, .arrow_function_expression, .class => return true,
-            else => {},
-        }
-    }
-    return false;
+    return result.items;
 }
 
 fn symbolHasJsxUse(index: usize, symbol: SymbolId) bool {
@@ -8490,159 +8557,535 @@ fn symbolHasJsxUse(index: usize, symbol: SymbolId) bool {
     return false;
 }
 
-fn jsxSafeName(name: []const u8) bool {
-    return name.len > 0 and !(name[0] >= 'a' and name[0] <= 'z');
+/// Per-module mangling inputs, computed once per chunk
+/// (in parallel for a single-chunk build) instead of
+/// rescanning the module for every binding.
+const ManglePrep = struct {
+    bail: bool = true,
+    observed: []const SymbolId = &.{},
+    exported_observable: []const SymbolId = &.{},
+    /// Short-name indices this module forbids (nested binding
+    /// and unresolved names that are generatable short
+    /// names); a root candidate in this list would capture
+    /// or collide inside the module.
+    forbidden_indices: []const usize = &.{},
+};
+
+fn manglePrep(names: *ChunkNames, index: usize) BuildError!ManglePrep {
+    var forbidden: std.ArrayList(usize) = .empty;
+    if (names.forbidden.getPtr(index)) |set| {
+        var it = set.keyIterator();
+        while (it.next()) |name| {
+            if (minify_mod.shortNameIndex(name.*)) |candidate| {
+                try forbidden.append(alloc(), candidate);
+            }
+        }
+    }
+    const scan = try scanModuleForMangling(index, false);
+    return .{
+        .bail = scan.bail,
+        .observed = scan.observed,
+        .exported_observable = try exportedObservableSymbols(index),
+        .forbidden_indices = forbidden.items,
+    };
 }
+
+/// Free short-name indices as two disjoint-set "next free"
+/// structures (all names, and the JSX-safe subsequence).
+/// `find` returns the smallest free index at or after the
+/// start; `remove` unions an index into its successor.
+/// This replaces rescanning candidates from index 0 for
+/// every binding, which was quadratic in chunk bindings
+/// (and allocated a string per probe).
+const FreeShortNames = struct {
+    general: std.ArrayList(usize) = .empty,
+    jsx: std.ArrayList(usize) = .empty,
+    /// Indices handed out as chosen names (vs removed as
+    /// reserved/kept), for the keep-wide collision check.
+    taken: std.ArrayList(bool) = .empty,
+
+    fn reserve(self: *FreeShortNames, capacity: usize) BuildError!void {
+        try self.general.ensureTotalCapacity(alloc(), capacity);
+        try self.jsx.ensureTotalCapacity(alloc(), capacity);
+        try self.taken.ensureTotalCapacity(alloc(), capacity);
+    }
+
+    fn ensure(self: *FreeShortNames, index: usize) BuildError!void {
+        while (self.general.items.len <= index) {
+            const i = self.general.items.len;
+            try self.general.append(alloc(), i);
+            try self.jsx.append(
+                alloc(),
+                if (minify_mod.shortNameJsxSafe(i)) i else i + 1,
+            );
+            try self.taken.append(alloc(), false);
+        }
+    }
+
+    fn markTaken(self: *FreeShortNames, index: usize) BuildError!void {
+        try self.ensure(index);
+        self.taken.items[index] = true;
+    }
+
+    fn isTaken(self: *FreeShortNames, index: usize) bool {
+        return index < self.taken.items.len and self.taken.items[index];
+    }
+
+    fn findIn(
+        self: *FreeShortNames,
+        parents: *std.ArrayList(usize),
+        start: usize,
+    ) BuildError!usize {
+        var root = start;
+        while (true) {
+            try self.ensure(root);
+            const parent = parents.items[root];
+            if (parent == root) break;
+            root = parent;
+        }
+        var current = start;
+        while (current != root) {
+            try self.ensure(current);
+            const next = parents.items[current];
+            parents.items[current] = root;
+            current = next;
+        }
+        return root;
+    }
+
+    fn find(self: *FreeShortNames, jsx: bool, start: usize) BuildError!usize {
+        return self.findIn(
+            if (jsx) &self.jsx else &self.general,
+            start,
+        );
+    }
+
+    fn remove(self: *FreeShortNames, index: usize) BuildError!void {
+        // Compute successors before assigning: find may grow
+        // (and reallocate) the parent lists, so an assignment
+        // whose left side is evaluated first would write
+        // into the stale buffer and lose the removal.
+        const next_general = try self.find(false, index + 1);
+        const next_jsx = try self.find(true, index + 1);
+        try self.ensure(index);
+        self.general.items[index] = next_general;
+        self.jsx.items[index] = next_jsx;
+    }
+};
 
 /// Remap a chunk's wide names to short names. Runs after
 /// assignChunkNames, before facades (facade bindings read the
-/// remapped tables) and before applyRenames.
+/// remapped tables) and before applyRenames. Allocation
+/// picks exactly the name a scan from candidate 0 would
+/// (smallest free, non-reserved, not kept, JSX-safe when
+/// needed, not forbidden in any module using the binding),
+/// in near-linear time via FreeShortNames.
 fn mangleChunkNames(chunk_index: usize) BuildError!void {
     const chunk = chunks.items[chunk_index];
     if (!config.bundles[chunk.bundle].minify) return;
+    const start = profile.begin();
+    defer profile.end(.minify_root, start);
     const names = chunk_names[chunk_index];
+
+    const prep_start = profile.begin();
+    const prep = try alloc().alloc(ManglePrep, chunk.modules.len);
+    const PrepCtx = struct {
+        names: *ChunkNames,
+        modules: []const usize,
+        prep: []ManglePrep,
+        fn run(ctx: @This(), slot: usize) BuildError!void {
+            ctx.prep[slot] = try manglePrep(ctx.names, ctx.modules[slot]);
+        }
+    };
+    const prep_ctx = PrepCtx{
+        .names = names,
+        .modules = chunk.modules,
+        .prep = prep,
+    };
+    // Multi-chunk builds already parallelize across chunks.
+    if (chunks.items.len == 1 and chunk.modules.len > 64) {
+        try parallelFor(chunk.modules.len, prep_ctx, PrepCtx.run);
+    } else {
+        for (0..chunk.modules.len) |slot| try PrepCtx.run(prep_ctx, slot);
+    }
+    profile.end(.minify_root_prep, prep_start);
+    const entries_start = profile.begin();
+    const slot_of = try alloc().alloc(usize, emit_semantics.len);
+    @memset(slot_of, std.math.maxInt(usize));
+    for (chunk.modules, 0..) |index, slot| slot_of[index] = slot;
 
     const MangleEntry = struct {
         wide: []const u8,
         freq: usize = 0,
         keep: bool = false,
         jsx: bool = false,
-        avoid_modules: std.ArrayList(usize) = .empty,
+        /// Prep slots of modules using this binding; the
+        /// candidate must not be forbidden in any of them.
+        /// Inline for the common one/two-module case: a list
+        /// allocation per entry dominated entry building.
+        avoid_inline: [2]usize = .{ 0, 0 },
+        avoid_rest: std.ArrayList(usize) = .empty,
+        avoid_len: usize = 0,
+
+        /// Union of forbidden indices, built only for
+        /// entries used by many modules (shared imports),
+        /// where scanning every module per probe is costly.
+        blocked_set: ?*std.AutoHashMap(usize, void) = null,
+        chosen: ?[]const u8 = null,
+
+        fn appendAvoid(self: *@This(), slot: usize) BuildError!void {
+            if (self.avoid_len < 2) {
+                self.avoid_inline[self.avoid_len] = slot;
+            } else {
+                try self.avoid_rest.append(alloc(), slot);
+            }
+            self.avoid_len += 1;
+        }
+
+        fn avoidSlot(self: *const @This(), at: usize) usize {
+            return if (at < 2)
+                self.avoid_inline[at]
+            else
+                self.avoid_rest.items[at - 2];
+        }
+
+        fn setAvoidSlot(self: *@This(), at: usize, slot: usize) void {
+            if (at < 2) {
+                self.avoid_inline[at] = slot;
+            } else {
+                self.avoid_rest.items[at - 2] = slot;
+            }
+        }
+
+        fn truncateAvoid(self: *@This(), len: usize) void {
+            self.avoid_len = len;
+            if (len > 2) {
+                self.avoid_rest.shrinkRetainingCapacity(len - 2);
+            } else {
+                self.avoid_rest.clearRetainingCapacity();
+            }
+        }
     };
     var entries: std.ArrayList(MangleEntry) = .empty;
     var by_wide = std.StringHashMap(usize).init(alloc());
+    {
+        const binding_total = names.by_binding.count() +
+            names.default_names.count() + names.namespace_names.count();
+        try entries.ensureTotalCapacity(alloc(), binding_total);
+        try by_wide.ensureTotalCapacity(binding_total);
+    }
     const entryFor = struct {
         fn get(
             list: *std.ArrayList(MangleEntry),
             map: *std.StringHashMap(usize),
             wide: []const u8,
         ) BuildError!*MangleEntry {
-            if (map.get(wide)) |at| return &list.items[at];
-            try map.put(wide, list.items.len);
-            try list.append(alloc(), .{ .wide = wide });
-            return &list.items[list.items.len - 1];
+            const slot = try map.getOrPut(wide);
+            if (!slot.found_existing) {
+                slot.value_ptr.* = list.items.len;
+                try list.append(alloc(), .{ .wide = wide });
+            }
+            return &list.items[slot.value_ptr.*];
         }
     }.get;
-
-    var bail_modules = std.AutoHashMap(usize, void).init(alloc());
-    var observed_by_module = std.AutoHashMap(
-        usize,
-        std.AutoHashMap(SymbolId, void),
-    ).init(alloc());
-    for (chunk.modules) |index| {
-        if (moduleBailsMangling(index)) try bail_modules.put(index, {});
-        try observed_by_module.put(index, try nameObservedSymbols(index));
-    }
 
     var binding_it = names.by_binding.iterator();
     while (binding_it.next()) |kv| {
         const module_index = kv.key_ptr.module;
         const symbol = kv.key_ptr.symbol;
+        const slot = slot_of[module_index];
         const entry = try entryFor(&entries, &by_wide, kv.value_ptr.*);
         const semantic = moduleSemantic(module_index).?;
         entry.freq += semantic.uses(symbol).len + semantic.decls(symbol).len;
-        try entry.avoid_modules.append(alloc(), module_index);
-        if (bail_modules.contains(module_index)) entry.keep = true;
-        if (observed_by_module.get(module_index)) |observed| {
-            if (observed.contains(symbol)) entry.keep = true;
+        try entry.appendAvoid(slot);
+        if (prep[slot].bail) entry.keep = true;
+        if (symbolInSorted(prep[slot].observed, symbol)) entry.keep = true;
+        if (symbolInSorted(prep[slot].exported_observable, symbol)) {
+            entry.keep = true;
         }
-        if (exportedNameObservable(module_index, symbol)) entry.keep = true;
         if (symbolHasJsxUse(module_index, symbol)) entry.jsx = true;
     }
     var default_it = names.default_names.iterator();
     while (default_it.next()) |kv| {
+        const slot = slot_of[kv.key_ptr.*];
         const entry = try entryFor(&entries, &by_wide, kv.value_ptr.*);
         entry.freq += 2;
-        try entry.avoid_modules.append(alloc(), kv.key_ptr.*);
-        if (bail_modules.contains(kv.key_ptr.*)) entry.keep = true;
+        try entry.appendAvoid(slot);
+        if (prep[slot].bail) entry.keep = true;
     }
     var namespace_it = names.namespace_names.iterator();
     while (namespace_it.next()) |kv| {
+        const slot = slot_of[kv.key_ptr.module];
         const entry = try entryFor(&entries, &by_wide, kv.value_ptr.*);
         entry.freq += 2;
-        try entry.avoid_modules.append(alloc(), kv.key_ptr.module);
-        if (bail_modules.contains(kv.key_ptr.module)) entry.keep = true;
+        try entry.appendAvoid(slot);
+        if (prep[slot].bail) entry.keep = true;
     }
 
-    std.mem.sort(MangleEntry, entries.items, {}, struct {
-        fn lessThan(_: void, a: MangleEntry, b: MangleEntry) bool {
+    profile.end(.minify_root_entries, entries_start);
+    const sort_start = profile.begin();
+    // Allocation order: frequency descending, wide name
+    // ascending on ties. Sorting indices keeps by_wide
+    // valid for the remap phase and avoids moving entries.
+    // Sort compact keys by value: comparing through entry
+    // indices pointer-chases on every comparison.
+    const SortKey = struct {
+        freq: usize,
+        wide: []const u8,
+        index: usize,
+    };
+    const keys = try alloc().alloc(SortKey, entries.items.len);
+    for (keys, entries.items, 0..) |*key, entry, i| {
+        key.* = .{ .freq = entry.freq, .wide = entry.wide, .index = i };
+    }
+    const KeyOrder = struct {
+        fn lessThan(_: void, a: SortKey, b: SortKey) bool {
             if (a.freq != b.freq) return a.freq > b.freq;
             return std.mem.order(u8, a.wide, b.wide) == .lt;
         }
-    }.lessThan);
+    };
+    // Single-chunk builds have no chunk parallelism to hide
+    // behind, so sort runs in parallel and merge pairwise.
+    // The order is total (wide names are unique), so the
+    // result is identical at any worker count.
+    var sorted_keys = keys;
+    const sort_workers = if (chunks.items.len == 1 and keys.len > 8192)
+        @min(workerCount(), 16)
+    else
+        1;
+    if (sort_workers <= 1) {
+        std.mem.sort(SortKey, keys, {}, KeyOrder.lessThan);
+    } else {
+        const run_len = (keys.len + sort_workers - 1) / sort_workers;
+        const SortCtx = struct {
+            keys: []SortKey,
+            run_len: usize,
+            fn run(ctx: @This(), at: usize) BuildError!void {
+                const run_start = at * ctx.run_len;
+                if (run_start >= ctx.keys.len) return;
+                const end = @min(run_start + ctx.run_len, ctx.keys.len);
+                std.mem.sort(
+                    SortKey,
+                    ctx.keys[run_start..end],
+                    {},
+                    KeyOrder.lessThan,
+                );
+            }
+        };
+        try parallelFor(
+            sort_workers,
+            SortCtx{ .keys = keys, .run_len = run_len },
+            SortCtx.run,
+        );
+        var src = keys;
+        var dst = try alloc().alloc(SortKey, keys.len);
+        var width = run_len;
+        while (width < keys.len) : (width *= 2) {
+            const merges = (keys.len + 2 * width - 1) / (2 * width);
+            const MergeCtx = struct {
+                src: []SortKey,
+                dst: []SortKey,
+                width: usize,
+                fn run(ctx: @This(), at: usize) BuildError!void {
+                    const merge_start = at * 2 * ctx.width;
+                    const mid = @min(merge_start + ctx.width, ctx.src.len);
+                    const end = @min(merge_start + 2 * ctx.width, ctx.src.len);
+                    var a = merge_start;
+                    var b = mid;
+                    var w = merge_start;
+                    while (a < mid and b < end) {
+                        if (KeyOrder.lessThan({}, ctx.src[b], ctx.src[a])) {
+                            ctx.dst[w] = ctx.src[b];
+                            b += 1;
+                        } else {
+                            ctx.dst[w] = ctx.src[a];
+                            a += 1;
+                        }
+                        w += 1;
+                    }
+                    while (a < mid) : (a += 1) {
+                        ctx.dst[w] = ctx.src[a];
+                        w += 1;
+                    }
+                    while (b < end) : (b += 1) {
+                        ctx.dst[w] = ctx.src[b];
+                        w += 1;
+                    }
+                }
+            };
+            try parallelFor(
+                merges,
+                MergeCtx{ .src = src, .dst = dst, .width = width },
+                MergeCtx.run,
+            );
+            const swap = src;
+            src = dst;
+            dst = swap;
+        }
+        sorted_keys = src;
+    }
+    const order = try alloc().alloc(usize, entries.items.len);
+    for (order, sorted_keys) |*slot, key| slot.* = key.index;
 
-    var assigned = std.StringHashMap(void).init(alloc());
-    var remap = std.StringHashMap([]const u8).init(alloc());
+    // Dedupe avoid slots (a shared wide name appends once
+    // per using binding) and build blocked unions for the
+    // widely-shared entries.
+    const stamps = try alloc().alloc(u32, chunk.modules.len);
+    @memset(stamps, 0);
+    var stamp: u32 = 0;
+    for (entries.items) |*entry| {
+        if (entry.avoid_len <= 1) continue;
+        stamp += 1;
+        var write: usize = 0;
+        for (0..entry.avoid_len) |read| {
+            const slot = entry.avoidSlot(read);
+            if (stamps[slot] == stamp) continue;
+            stamps[slot] = stamp;
+            entry.setAvoidSlot(write, slot);
+            write += 1;
+        }
+        entry.truncateAvoid(write);
+        if (write > 16) {
+            const set = try alloc().create(std.AutoHashMap(usize, void));
+            set.* = std.AutoHashMap(usize, void).init(alloc());
+            for (0..entry.avoid_len) |at| {
+                const slot = entry.avoidSlot(at);
+                for (prep[slot].forbidden_indices) |candidate| {
+                    try set.put(candidate, {});
+                }
+            }
+            entry.blocked_set = set;
+        }
+    }
+
+    const Blocked = struct {
+        fn check(
+            entry: *const MangleEntry,
+            prep_: []const ManglePrep,
+            candidate: usize,
+        ) bool {
+            if (entry.blocked_set) |set| return set.contains(candidate);
+            for (0..entry.avoid_len) |at| {
+                const slot = entry.avoidSlot(at);
+                for (prep_[slot].forbidden_indices) |forbidden| {
+                    if (forbidden == candidate) return true;
+                }
+            }
+            return false;
+        }
+    };
+
+    profile.end(.minify_root_sort, sort_start);
+    const alloc_start = profile.begin();
+    defer profile.end(.minify_root_alloc, alloc_start);
+    var free: FreeShortNames = .{};
+    try free.reserve(entries.items.len + 1024);
+    var any_chosen = false;
     // Kept and already-short names reserve themselves first,
     // so a generated name never collides with a binding that
     // keeps its (short) original name.
+    var kept_indices = std.AutoHashMap(usize, void).init(alloc());
+    try kept_indices.ensureTotalCapacity(@intCast(@min(entries.items.len, 1 << 20)));
     for (entries.items) |entry| {
         if (entry.keep or entry.wide.len <= 2) {
-            try assigned.put(entry.wide, {});
-        }
-    }
-    for (entries.items) |entry| {
-        if (entry.keep or entry.wide.len <= 2) continue;
-        var candidate_index: usize = 0;
-        const chosen = while (true) {
-            const candidate = try minify_mod.shortName(alloc(), candidate_index);
-            candidate_index += 1;
-            if (candidate.len >= entry.wide.len) break entry.wide;
-            if (minify_mod.isReserved(candidate)) continue;
-            if (assigned.contains(candidate)) continue;
-            if (entry.jsx and !jsxSafeName(candidate)) continue;
-            var blocked = false;
-            for (entry.avoid_modules.items) |module_index| {
-                if (names.forbidden.get(module_index)) |set| {
-                    if (set.contains(candidate)) {
-                        blocked = true;
-                        break;
-                    }
-                }
+            if (minify_mod.shortNameIndex(entry.wide)) |candidate| {
+                try kept_indices.put(candidate, {});
             }
-            if (blocked) continue;
-            break candidate;
-        };
-        try assigned.put(chosen, {});
-        if (!std.mem.eql(u8, chosen, entry.wide)) {
-            try remap.put(entry.wide, chosen);
-            _ = try names.claimed.insert(chosen);
         }
     }
-    if (remap.count() == 0) return;
+    for (order) |entry_index| {
+        const entry = &entries.items[entry_index];
+        if (entry.keep or entry.wide.len <= 2) continue;
+        var candidate = try free.find(entry.jsx, 0);
+        var chosen_index: ?usize = null;
+        while (true) {
+            profile.count(.minify_candidate_probes);
+            if (minify_mod.shortNameLen(candidate) >= entry.wide.len) break;
+            if (minify_mod.isReservedIndex(candidate) or
+                kept_indices.contains(candidate))
+            {
+                try free.remove(candidate);
+                candidate = try free.find(entry.jsx, candidate);
+                continue;
+            }
+            if (Blocked.check(entry, prep, candidate)) {
+                candidate = try free.find(entry.jsx, candidate + 1);
+                continue;
+            }
+            chosen_index = candidate;
+            break;
+        }
+        if (chosen_index == null) {
+            // No shorter name is available: keep the wide
+            // name, unless an earlier entry already took it
+            // as its candidate (possible once short names
+            // run out), in which case take the smallest
+            // available name of any length instead of
+            // redeclaring it.
+            const wide_index = minify_mod.shortNameIndex(entry.wide);
+            if (wide_index == null or !free.isTaken(wide_index.?)) {
+                if (wide_index) |candidate_index| {
+                    try kept_indices.put(candidate_index, {});
+                }
+                continue;
+            }
+            while (true) {
+                profile.count(.minify_candidate_probes);
+                if (minify_mod.isReservedIndex(candidate) or
+                    kept_indices.contains(candidate))
+                {
+                    try free.remove(candidate);
+                    candidate = try free.find(entry.jsx, candidate);
+                    continue;
+                }
+                if (Blocked.check(entry, prep, candidate)) {
+                    candidate = try free.find(entry.jsx, candidate + 1);
+                    continue;
+                }
+                chosen_index = candidate;
+                break;
+            }
+        }
+        const index = chosen_index.?;
+        try free.remove(index);
+        try free.markTaken(index);
+        const chosen = try minify_mod.shortName(alloc(), index);
+        entry.chosen = chosen;
+        any_chosen = true;
+        _ = try names.claimed.insert(chosen);
+    }
+    if (!any_chosen) return;
+    const Remap = struct {
+        fn apply(
+            list: []MangleEntry,
+            map: *std.StringHashMap(usize),
+            value: *[]const u8,
+        ) void {
+            if (map.get(value.*)) |entry_index| {
+                if (list[entry_index].chosen) |chosen| value.* = chosen;
+            }
+        }
+    };
 
     var remap_binding = names.by_binding.iterator();
     while (remap_binding.next()) |kv| {
-        if (remap.get(kv.value_ptr.*)) |new_name| kv.value_ptr.* = new_name;
+        Remap.apply(entries.items, &by_wide, kv.value_ptr);
     }
     var by_name_it = names.by_name.iterator();
     while (by_name_it.next()) |kv| {
         var inner = kv.value_ptr.iterator();
         while (inner.next()) |entry_kv| {
-            if (remap.get(entry_kv.value_ptr.*)) |new_name| {
-                entry_kv.value_ptr.* = new_name;
-            }
+            Remap.apply(entries.items, &by_wide, entry_kv.value_ptr);
         }
     }
     var remap_default = names.default_names.iterator();
     while (remap_default.next()) |kv| {
-        if (remap.get(kv.value_ptr.*)) |new_name| kv.value_ptr.* = new_name;
+        Remap.apply(entries.items, &by_wide, kv.value_ptr);
     }
     var remap_namespace = names.namespace_names.iterator();
     while (remap_namespace.next()) |kv| {
-        if (remap.get(kv.value_ptr.*)) |new_name| kv.value_ptr.* = new_name;
+        Remap.apply(entries.items, &by_wide, kv.value_ptr);
     }
-}
-
-fn scopeIsAncestor(semantic: Semantic, ancestor: ScopeId, scope: ScopeId) bool {
-    var current: ?ScopeId = scope;
-    while (current) |id| {
-        if (id == ancestor) return true;
-        const parent = semantic.scopes.get(id).parent;
-        if (parent == .none) return false;
-        current = parent;
-    }
-    return false;
 }
 
 /// Rename one module's nested (non-root) bindings to short
@@ -8650,15 +9093,28 @@ fn scopeIsAncestor(semantic: Semantic, ancestor: ScopeId, scope: ScopeId) bool {
 /// rejected when it is reserved, a global/label/root-final name
 /// in this module, JSX-unsafe for a JSX-used binding, or used
 /// by another binding whose scope overlaps this one.
+///
+/// Near-linear: overlap queries are O(scope depth) hash
+/// lookups (direct uses plus per-ancestor subtree counts)
+/// instead of scanning every recorded scope for the name,
+/// and each scope remembers how far its candidate scan has
+/// proven unavailable (rejections are permanent as uses only
+/// grow), instead of rescanning from candidate 0 — and
+/// allocating its string — for every binding. Both preserve
+/// exactly the names a scan from 0 would pick.
 fn mangleNestedModule(names: *ChunkNames, index: usize) BuildError!void {
-    if (moduleBailsMangling(index)) return;
+    const start = profile.begin();
+    defer profile.end(.minify_nested, start);
+    const scan = try scanModuleForMangling(index, true);
+    if (scan.bail) return;
     const module = modulePtr(index) orelse return;
     const tree = module.tree orelse return;
     const semantic = moduleSemantic(index) orelse return;
     const root_scope = emit_root_scopes[index].?;
-    const observed = try nameObservedSymbols(index);
+    const observed = scan.observed;
 
     var avoid = std.StringHashMap(void).init(alloc());
+    try avoid.ensureTotalCapacity(32);
     for (semantic.references) |reference| {
         if (reference.symbol == .none and !reference.flags.type_position) {
             try avoid.put(tree.string(reference.name), {});
@@ -8668,15 +9124,122 @@ fn mangleNestedModule(names: *ChunkNames, index: usize) BuildError!void {
         var it = by_name.iterator();
         while (it.next()) |kv| try avoid.put(kv.value_ptr.*, {});
     }
+    for (scan.labels) |label| try avoid.put(label, {});
+    var blocked_indices: std.ArrayList(usize) = .empty;
     {
-        var i: usize = 0;
-        while (i < tree.nodes.len) : (i += 1) {
-            const node: NodeIndex = @fromBackingInt(@intCast(i));
-            if (tree.data(node) == .label_identifier) {
-                try avoid.put(nodeName(tree, node), {});
+        var it = avoid.keyIterator();
+        while (it.next()) |name| {
+            if (minify_mod.shortNameIndex(name.*)) |candidate| {
+                try blocked_indices.append(alloc(), candidate);
             }
         }
     }
+
+    const NameScope = struct {
+        name: []const u8,
+        hash: u64,
+        scope: ScopeId,
+    };
+    const NameScopeContext = struct {
+        pub fn hash(_: @This(), key: NameScope) u64 {
+            const scope_int = @backingInt(key.scope);
+            var hasher = std.hash.Wyhash.init(key.hash);
+            hasher.update(std.mem.asBytes(&scope_int));
+            return hasher.final();
+        }
+        pub fn eql(_: @This(), a: NameScope, b: NameScope) bool {
+            return a.scope == b.scope and std.mem.eql(u8, a.name, b.name);
+        }
+    };
+    const UsedNames = struct {
+        /// Names used directly in a scope.
+        direct: std.HashMap(
+            NameScope,
+            void,
+            NameScopeContext,
+            std.hash_map.default_max_load_percentage,
+        ),
+        /// Per (name, scope): uses in that scope's subtree.
+        /// A name overlaps a scope iff its subtree count for
+        /// the scope is nonzero (use at or below it) or it is
+        /// used directly in a strict ancestor.
+        subtree: std.HashMap(
+            NameScope,
+            u32,
+            NameScopeContext,
+            std.hash_map.default_max_load_percentage,
+        ),
+
+        fn record(
+            self: *@This(),
+            sem: Semantic,
+            name: []const u8,
+            scope: ScopeId,
+        ) BuildError!void {
+            const name_hash = std.hash.Wyhash.hash(0, name);
+            try self.direct.put(
+                .{ .name = name, .hash = name_hash, .scope = scope },
+                {},
+            );
+            if (scope == .none) return;
+            var current = scope;
+            while (true) {
+                const entry = try self.subtree.getOrPut(.{
+                    .name = name,
+                    .hash = name_hash,
+                    .scope = current,
+                });
+                if (!entry.found_existing) entry.value_ptr.* = 0;
+                entry.value_ptr.* += 1;
+                const parent = sem.scopes.get(current).parent;
+                if (parent == .none) break;
+                current = parent;
+            }
+        }
+
+        fn overlaps(
+            self: *@This(),
+            sem: Semantic,
+            name: []const u8,
+            scope: ScopeId,
+        ) bool {
+            const name_hash = std.hash.Wyhash.hash(0, name);
+            if (scope == .none) {
+                return self.direct.contains(.{
+                    .name = name,
+                    .hash = name_hash,
+                    .scope = scope,
+                });
+            }
+            if (self.subtree.get(.{
+                .name = name,
+                .hash = name_hash,
+                .scope = scope,
+            })) |count| {
+                if (count > 0) return true;
+            }
+            var parent = sem.scopes.get(scope).parent;
+            while (parent != .none) {
+                if (self.direct.contains(.{
+                    .name = name,
+                    .hash = name_hash,
+                    .scope = parent,
+                })) return true;
+                parent = sem.scopes.get(parent).parent;
+            }
+            return false;
+        }
+    };
+    var used: UsedNames = .{
+        .direct = .init(alloc()),
+        .subtree = .init(alloc()),
+    };
+    try used.direct.ensureTotalCapacity(
+        @intCast(@min(semantic.symbols.len, 1 << 16)),
+    );
+    try used.subtree.ensureTotalCapacity(
+        @intCast(@min(semantic.symbols.len * 4, 1 << 18)),
+    );
 
     const Candidate = struct {
         symbol: SymbolId,
@@ -8685,19 +9248,6 @@ fn mangleNestedModule(names: *ChunkNames, index: usize) BuildError!void {
         jsx: bool,
     };
     var candidates: std.ArrayList(Candidate) = .empty;
-    var used_scopes = std.StringHashMap(std.ArrayList(ScopeId)).init(alloc());
-    const recordUse = struct {
-        fn run(
-            map: *std.StringHashMap(std.ArrayList(ScopeId)),
-            name: []const u8,
-            scope: ScopeId,
-        ) BuildError!void {
-            const entry = try map.getOrPut(name);
-            if (!entry.found_existing) entry.value_ptr.* = .empty;
-            try entry.value_ptr.append(alloc(), scope);
-        }
-    }.run;
-
     for (semantic.symbols, 0..) |symbol, symbol_index| {
         const symbol_id: SymbolId = @fromBackingInt(@intCast(symbol_index));
         if (symbol.scope == root_scope) continue;
@@ -8709,10 +9259,10 @@ fn mangleNestedModule(names: *ChunkNames, index: usize) BuildError!void {
             scope_kind != .class and scope_kind != .expression_name and
             !std.mem.eql(u8, original, "eval") and
             !std.mem.eql(u8, original, "arguments") and
-            !observed.contains(symbol_id);
+            !symbolInSorted(observed, symbol_id);
         if (!mangleable) {
             if (symbol.flags.visibleIn(.value)) {
-                try recordUse(&used_scopes, original, symbol.scope);
+                try used.record(semantic, original, symbol.scope);
             }
             continue;
         }
@@ -8730,42 +9280,50 @@ fn mangleNestedModule(names: *ChunkNames, index: usize) BuildError!void {
         }
     }.lessThan);
 
-    const overlaps = struct {
-        fn run(
-            map: *std.StringHashMap(std.ArrayList(ScopeId)),
-            sem: Semantic,
-            name: []const u8,
-            scope: ScopeId,
-        ) bool {
-            const scopes = map.get(name) orelse return false;
-            for (scopes.items) |other| {
-                if (scopeIsAncestor(sem, other, scope) or
-                    scopeIsAncestor(sem, scope, other)) return true;
-            }
-            return false;
-        }
-    }.run;
+    // Per-scope candidate scan pointers (general and JSX):
+    // every index below the pointer is permanently
+    // unavailable for that kind of candidate in that scope.
+    const next_general = try alloc().alloc(usize, semantic.scopes.list.len);
+    @memset(next_general, 0);
+    const next_jsx = try alloc().alloc(usize, semantic.scopes.list.len);
+    @memset(next_jsx, 0);
 
     for (candidates.items) |candidate| {
         const scope = semantic.symbols[@backingInt(candidate.symbol)].scope;
         if (candidate.original.len <= 2 and
             !avoid.contains(candidate.original) and
-            !overlaps(&used_scopes, semantic, candidate.original, scope))
+            !used.overlaps(semantic, candidate.original, scope))
         {
-            try recordUse(&used_scopes, candidate.original, scope);
+            try used.record(semantic, candidate.original, scope);
             continue;
         }
-        var candidate_index: usize = 0;
-        const chosen = while (true) {
-            const name = try minify_mod.shortName(alloc(), candidate_index);
+        const pointers = if (candidate.jsx) next_jsx else next_general;
+        var candidate_index = pointers[@backingInt(scope)];
+        const chosen_index = while (true) {
+            profile.count(.minify_candidate_probes);
+            const index_ = candidate_index;
             candidate_index += 1;
-            if (minify_mod.isReserved(name)) continue;
-            if (avoid.contains(name)) continue;
-            if (candidate.jsx and !jsxSafeName(name)) continue;
-            if (overlaps(&used_scopes, semantic, name, scope)) continue;
-            break name;
+            if (minify_mod.isReservedIndex(index_)) continue;
+            var blocked = false;
+            for (blocked_indices.items) |forbidden| {
+                if (forbidden == index_) {
+                    blocked = true;
+                    break;
+                }
+            }
+            if (blocked) continue;
+            if (candidate.jsx and !minify_mod.shortNameJsxSafe(index_)) {
+                continue;
+            }
+            var buf: [16]u8 = undefined;
+            const name = minify_mod.shortNameBuf(index_, &buf) orelse
+                try minify_mod.shortName(alloc(), index_);
+            if (used.overlaps(semantic, name, scope)) continue;
+            break index_;
         };
-        try recordUse(&used_scopes, chosen, scope);
+        pointers[@backingInt(scope)] = chosen_index + 1;
+        const chosen = try minify_mod.shortName(alloc(), chosen_index);
+        try used.record(semantic, chosen, scope);
         if (std.mem.eql(u8, chosen, candidate.original)) continue;
         const name_string = try tree.addString(chosen);
         for (semantic.decls(candidate.symbol)) |decl| {
@@ -10599,6 +11157,8 @@ fn emitChunk(chunk_index: usize) BuildError!EmitResult {
             }
             try expandPlaceholders(index, tree);
             if (ctx.minify) {
+                const start = profile.begin();
+                defer profile.end(.minify_compress, start);
                 minify_mod.compress(alloc(), tree) catch |err|
                     return oom(err);
             }
@@ -11034,6 +11594,8 @@ fn generateCssAssets() BuildError!void {
         }
         try writer.writeAll(rendered);
         if (config.bundles[node.bundle.?].minify) {
+            const start = profile.begin();
+            defer profile.end(.minify_css, start);
             const minified = css_mod.minifyCss(alloc(), contents.items) catch |err|
                 return oom(err);
             contents = .empty;

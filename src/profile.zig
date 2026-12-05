@@ -47,6 +47,17 @@ pub const Metric = enum {
     assign_names,
     facades,
     emit,
+    /// Minify subphases: minify_root is per-chunk wall time
+    /// (inside assign_names), the rest are cumulative work
+    /// summed across threads (inside emit, except minify_css).
+    minify_root,
+    minify_root_prep,
+    minify_root_entries,
+    minify_root_sort,
+    minify_root_alloc,
+    minify_nested,
+    minify_compress,
+    minify_css,
     manifest_json,
     parse,
     semantic,
@@ -107,6 +118,9 @@ pub const Counter = enum {
     resolve_cache_hit,
     resolve_cache_miss,
     resolve_cache_bypass,
+    /// Candidate names examined by the manglers; a scaling
+    /// guard asserts this stays near-linear in bindings.
+    minify_candidate_probes,
 };
 
 const metric_count = @typeInfo(Metric).@"enum".field_names.len;
