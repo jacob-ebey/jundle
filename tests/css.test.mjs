@@ -62,7 +62,7 @@ test("bare CSS import emits a fingerprinted asset listed in the manifest", async
   assert.equal(entry.out, "ran");
   assert.equal(assets.length, 1);
   assert.match(assets[0].file, /^example-[0-9a-f]+\.css$/);
-  assert.match(readAsset(root, result, assets[0]), /\.example \{ color: red; \}/);
+  assert.match(readAsset(root, result, assets[0]), /\.example\{color:red\}/);
 });
 
 test("bare package CSS import resolves through the package style field", async (t) => {
@@ -81,7 +81,7 @@ test("bare package CSS import resolves through the package style field", async (
   // Assert
   assert.equal(entry.out, "ran");
   assert.equal(assets.length, 1);
-  assert.match(readAsset(root, result, assets[0]), /\.pkg \{ color: green; \}/);
+  assert.match(readAsset(root, result, assets[0]), /\.pkg\{color:green\}/);
 });
 
 test("CSS module namespace import exposes scoped class names", async (t) => {
@@ -100,7 +100,7 @@ test("CSS module namespace import exposes scoped class names", async (t) => {
   // Assert
   assert.deepEqual(Object.keys(entry.out), ["box"]);
   assert.match(entry.out.box, /^box_[0-9a-f]+$/);
-  assert.ok(css.includes(`.${entry.out.box} { color: red; }`));
+  assert.ok(css.includes(`.${entry.out.box}{color:red}`));
 });
 
 test("CSS module named import exposes the scoped class name", async (t) => {
@@ -118,7 +118,7 @@ test("CSS module named import exposes the scoped class name", async (t) => {
 
   // Assert
   assert.match(entry.out, /^className_[0-9a-f]+$/);
-  assert.ok(css.includes(`.${entry.out} { color: blue; }`));
+  assert.ok(css.includes(`.${entry.out}{color:blue}`));
 });
 
 test("CSS modules have no default export", async (t) => {
@@ -159,8 +159,8 @@ test("plugin transform returning CSS continues to extraction and scoping", async
 
   // Assert
   assert.ok(seen.includes("css"));
-  assert.ok(css.includes(`.${entry.out[0]} { color: blue; }`));
-  assert.ok(css.includes(`.${entry.out[1]} { color: green; }`));
+  assert.ok(css.includes(`.${entry.out[0]}{color:blue}`));
+  assert.ok(css.includes(`.${entry.out[1]}{color:green}`));
 });
 
 test("plugin transform returning a module takes over the CSS module", async (t) => {
@@ -268,8 +268,8 @@ test("manifest lists CSS assets per entry in DFS import order", async (t) => {
   );
 
   // Assert
-  assert.match(ordered[0], /\.a \{/);
-  assert.match(ordered[1], /\.b \{/);
+  assert.match(ordered[0], /\.a\{/);
+  assert.match(ordered[1], /\.b\{/);
 });
 
 test("React style preinit runs on server-entry and client transforms", async (t) => {
@@ -379,7 +379,7 @@ test("React style preinit runs on server-entry and client transforms", async (t)
     browser.cssAssets.find((asset) => asset.id.includes("counter.module.css")),
     "browser",
   );
-  assert.ok(counterCss.includes(`.${className} { color: red; }`));
+  assert.ok(counterCss.includes(`.${className}{color:red}`));
   const byServerEntry = bundleManifest(result, "node").cssAssetsByServerEntry;
   const serverEntryKey = Object.keys(byServerEntry).find((key) => key.includes("src/page.js"));
   assert.equal(byServerEntry[serverEntryKey].length, 2);
@@ -525,8 +525,8 @@ test("global/local wrappers are stripped, nested pseudos inherit mode", async (t
     "parent",
   ]);
   assert.ok(!/:global|:local/i.test(css), css);
-  assert.ok(css.includes(".reset { margin: 0; }"), css);
-  assert.ok(css.includes(".upper { color: green; }"), css);
+  assert.ok(css.includes(".reset{margin:0}"), css);
+  assert.ok(css.includes(".upper{color:green}"), css);
   assert.ok(css.includes(".ext)"), css);
   assert.ok(css.includes(".also-global)"), css);
   for (const [name, scoped] of Object.entries(entry.out)) {
@@ -613,7 +613,7 @@ test("class-like text in strings, comments, and attributes is not a class", asyn
   ]);
   assert.ok(css.includes('[data-x=".phantom"]'), css);
   assert.ok(css.includes('[title=":global(.phantom2)"]'), css);
-  assert.ok(css.includes('content: ".phantom6 :global(.phantom7)"'), css);
+  assert.ok(css.includes('content:".phantom6 :global(.phantom7)"'), css);
 });
 
 test("keyframes are scoped, exported, and animation references rewritten", async (t) => {
@@ -646,25 +646,25 @@ test("keyframes are scoped, exported, and animation references rewritten", async
     "pulse",
     "spin",
   ]);
-  assert.ok(css.includes(`@keyframes ${entry.out.spin} {`), css);
-  assert.ok(css.includes(`@-webkit-keyframes ${entry.out.fade} {`), css);
-  assert.ok(css.includes(`@KEYFRAMES ${entry.out.pulse} {`), css);
+  assert.ok(css.includes(`@keyframes ${entry.out.spin}{`), css);
+  assert.ok(css.includes(`@-webkit-keyframes ${entry.out.fade}{`), css);
+  assert.ok(css.includes(`@KEYFRAMES ${entry.out.pulse}{`), css);
   assert.ok(
     css.includes(
-      `animation: ${entry.out.spin} 1s ease infinite, ${entry.out.fade} 2s linear;`,
+      `animation:${entry.out.spin} 1s ease infinite,${entry.out.fade} 2s linear`,
     ),
     css,
   );
   assert.ok(
-    css.includes(`animation-name: ${entry.out.spin}, none, external;`),
+    css.includes(`animation-name:${entry.out.spin},none,external;`),
     css,
   );
-  assert.ok(css.includes(`ANIMATION: ${entry.out.pulse} 1s;`), css);
+  assert.ok(css.includes(`ANIMATION:${entry.out.pulse} 1s`), css);
   // Global keyframes and references to them stay global; a
   // global rule's animation reference is not rewritten.
-  assert.ok(css.includes("@keyframes global-spin {"), css);
-  assert.ok(css.includes("animation: global-spin 1s;"), css);
-  assert.ok(css.includes(".ext { animation: spin 1s; }"), css);
+  assert.ok(css.includes("@keyframes global-spin{"), css);
+  assert.ok(css.includes("animation:global-spin 1s"), css);
+  assert.ok(css.includes(".ext{animation:spin 1s}"), css);
 });
 
 test("kebab and reserved classes are string-named exports, default is not exported", async (t) => {
@@ -694,10 +694,10 @@ test("kebab and reserved classes are string-named exports, default is not export
   ]);
   assert.equal(entry.out.fooBar, entry.out.styles["foo-bar"]);
   assert.equal(entry.out.className, entry.out.styles["class"]);
-  assert.ok(css.includes(`.${entry.out.fooBar} { color: red; }`), css);
-  assert.ok(css.includes(`.${entry.out.className} { color: blue; }`), css);
+  assert.ok(css.includes(`.${entry.out.fooBar}{color:red}`), css);
+  assert.ok(css.includes(`.${entry.out.className}{color:blue}`), css);
   // .default is scoped in the asset but has no export.
-  assert.match(css, /\.default_[0-9a-f]+ \{ color: green; \}/);
+  assert.match(css, /\.default_[0-9a-f]+\{color:green\}/);
   assert.equal(entry.out.styles.default, undefined);
 });
 
@@ -737,7 +737,7 @@ test("CSS escapes decode in class names, @import, and url()", async (t) => {
 
   // Assert
   assert.deepEqual(Object.keys(entry.out).sort(), ["-lead", "123", "foo:bar"]);
-  assert.ok(css.includes(".base { color: black; }"), css);
+  assert.ok(css.includes(".base{color:black}"), css);
   assert.ok(!css.includes("@import"), css);
   for (const scoped of Object.values(entry.out)) {
     assert.ok(css.includes(`.${scoped}`), css);
@@ -794,15 +794,15 @@ test("@import layer, supports, and media conditions nest in order", async (t) =>
   // Assert
   assert.match(
     css,
-    /@layer base \{\s*@supports \(display: grid\) \{\s*@media screen \{\s*\.a \{ color: red; \}/,
+    /@layer base\{@supports \(display:grid\)\{@media screen\{\.a\{color:red\}/,
   );
   assert.match(
     css,
-    /@layer \{\s*@supports \(display: flex\) \{\s*\.b \{ color: blue; \}/,
+    /@layer\{@supports \(display:flex\)\{\.b\{color:blue\}/,
   );
   assert.match(
     css,
-    /@layer utilities \{\s*@supports \(display: block\) \{\s*@media print \{\s*\.c \{ color: green; \}/,
+    /@layer utilities\{@supports \(display:block\)\{@media print\{\.c\{color:green\}/,
   );
 });
 
@@ -832,11 +832,11 @@ test("duplicate @import dedupes by condition, keeping cascade position", async (
   // (its last import position); the layered .a appears once
   // under the layer, after that. Different conditions are
   // not deduped away.
-  const occurrences = css.match(/\.a \{ color: red; \}/g) ?? [];
+  const occurrences = css.match(/\.a\{color:red\}/g) ?? [];
   assert.equal(occurrences.length, 2, css);
-  assert.ok(css.indexOf(".b {") < css.indexOf(".a {"), css);
-  assert.ok(css.indexOf(".a {") < css.indexOf("@layer base"), css);
-  assert.ok(css.indexOf("@layer base") < css.indexOf(".main {"), css);
+  assert.ok(css.indexOf(".b{") < css.indexOf(".a{"), css);
+  assert.ok(css.indexOf(".a{") < css.indexOf("@layer base"), css);
+  assert.ok(css.indexOf("@layer base") < css.indexOf(".main{"), css);
 });
 
 test("plain CSS strips global/local wrappers without scoping", async (t) => {
@@ -856,8 +856,8 @@ test("plain CSS strips global/local wrappers without scoping", async (t) => {
 
   // Assert
   assert.ok(!/:global|:local/i.test(css), css);
-  assert.ok(css.includes(".a { color: red; }"), css);
-  assert.ok(css.includes(".b { color: blue; }"), css);
-  assert.ok(css.includes("@keyframes spin {"), css);
-  assert.ok(css.includes("animation: spin 1s;"), css);
+  assert.ok(css.includes(".a{color:red}"), css);
+  assert.ok(css.includes(".b{color:blue}"), css);
+  assert.ok(css.includes("@keyframes spin{"), css);
+  assert.ok(css.includes("animation:spin 1s"), css);
 });

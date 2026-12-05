@@ -25,6 +25,7 @@ const ast = parser.ast;
 const transforms = @import("transforms.zig");
 const cjs = @import("cjs.zig");
 const css_mod = @import("css.zig");
+const minify_mod = @import("minify.zig");
 const regex = @import("regex.zig");
 const resolver_mod = @import("resolver.zig");
 const spin = @import("spin.zig");
@@ -283,6 +284,9 @@ const Bundle = struct {
     define: transforms.DefineMap,
     out_dir: []const u8,
     source_maps: enum { off, on, inline_ },
+    /// Identifier mangling + safe compress + CSS minify.
+    /// On by default; bundle config `minify: false` opts out.
+    minify: bool = true,
     // Graph state (insertion-ordered, deduped by node index).
     entry_nodes: std.ArrayList(usize) = .empty,
     server_entries: std.ArrayList(usize) = .empty,
@@ -601,6 +605,7 @@ fn parseConfig(root: Json) BuildError!Config {
             .out_dir = jsonString(jsonGet(raw, "outDir")) orelse
                 try std.fmt.allocPrint(alloc(), "{s}/{s}", .{ output_dir, name }),
             .source_maps = source_maps,
+            .minify = jsonBool(jsonGet(raw, "minify"), true),
         });
     }
 
@@ -8375,6 +8380,410 @@ fn assignChunkNames(chunk_index: usize) BuildError!void {
     }
 }
 
+// --- Minify: identifier mangling --------------------------------------
+//
+// Root bindings already have chunk-wide names (assignChunkNames);
+// mangling remaps those wide names to short names by reference
+// frequency, then renames nested bindings per module with
+// scope-aware reuse. Never renamed: export/facade names (the
+// facade keeps `binding as exportName`), globals/unresolved
+// references, property names, labels, private names, bindings
+// in modules using eval/with (eval can name locals, `with` can
+// capture renamed references), exported function/class/arrow
+// bindings and any binding observed through `.name` (renaming
+// would change the observed name), and named function/class
+// expression name bindings. JSX component bindings never get a
+// lowercase-first name (that would read as an intrinsic tag).
+
+fn moduleBailsMangling(index: usize) bool {
+    const module = modulePtr(index) orelse return true;
+    const tree = module.tree orelse return true;
+    const semantic = moduleSemantic(index);
+    var i: usize = 0;
+    while (i < tree.nodes.len) : (i += 1) {
+        const node: NodeIndex = @fromBackingInt(@intCast(i));
+        switch (tree.data(node)) {
+            .with_statement => return true,
+            .identifier_reference => |id| {
+                if (!std.mem.eql(u8, tree.string(id.name), "eval")) continue;
+                if (semantic) |sem| {
+                    if (i < sem.node_links.len and sem.symbolOf(node) != null) continue;
+                }
+                return true;
+            },
+            else => {},
+        }
+    }
+    return false;
+}
+
+/// Symbols observed through `.name` / `["name"]` in a module.
+fn nameObservedSymbols(
+    index: usize,
+) BuildError!std.AutoHashMap(SymbolId, void) {
+    var observed = std.AutoHashMap(SymbolId, void).init(alloc());
+    const module = modulePtr(index) orelse return observed;
+    const tree = module.tree orelse return observed;
+    const semantic = moduleSemantic(index) orelse return observed;
+    var i: usize = 0;
+    while (i < tree.nodes.len) : (i += 1) {
+        const node: NodeIndex = @fromBackingInt(@intCast(i));
+        const member = switch (tree.data(node)) {
+            .member_expression => |m| m,
+            else => continue,
+        };
+        const prop_name: ?[]const u8 = switch (tree.data(member.property)) {
+            .identifier_name => |id| tree.string(id.name),
+            .string_literal => |lit| tree.string(lit.value),
+            else => null,
+        };
+        if (prop_name == null or !std.mem.eql(u8, prop_name.?, "name")) continue;
+        if (tree.data(member.object) != .identifier_reference) continue;
+        if (@backingInt(member.object) >= semantic.node_links.len) continue;
+        if (semantic.symbolOf(member.object)) |symbol| {
+            try observed.put(symbol, {});
+        }
+    }
+    return observed;
+}
+
+/// Whether a root symbol's `.name` is observable through the
+/// module's exports: an exported function/class declaration, or
+/// an exported binding initialized with a function/arrow/class
+/// (name inference from the binding).
+fn exportedNameObservable(index: usize, symbol: SymbolId) bool {
+    const module = modulePtr(index) orelse return false;
+    const tree = module.tree orelse return false;
+    const semantic = moduleSemantic(index) orelse return false;
+    const original = tree.string(semantic.symbols[@backingInt(symbol)].name);
+    var exported = false;
+    for (module.exports) |ref| {
+        if (ref.type_only) continue;
+        if (ref.local != null and std.mem.eql(u8, ref.local.?, original)) {
+            exported = true;
+        }
+    }
+    if (!exported) return false;
+    const flags = semantic.symbols[@backingInt(symbol)].flags;
+    if (flags.function or flags.class) return true;
+    for (semantic.decls(symbol)) |decl| {
+        const parent = semantic.parentOf(decl) orelse continue;
+        if (tree.data(parent) != .variable_declarator) continue;
+        const init = tree.data(parent).variable_declarator.init;
+        if (init == .null) continue;
+        switch (tree.data(init)) {
+            .function, .arrow_function_expression, .class => return true,
+            else => {},
+        }
+    }
+    return false;
+}
+
+fn symbolHasJsxUse(index: usize, symbol: SymbolId) bool {
+    const module = modulePtr(index) orelse return false;
+    const tree = module.tree orelse return false;
+    const semantic = moduleSemantic(index) orelse return false;
+    for (semantic.uses(symbol)) |use_id| {
+        const reference = semantic.reference(use_id);
+        if (tree.data(reference.node) == .jsx_identifier) return true;
+    }
+    return false;
+}
+
+fn jsxSafeName(name: []const u8) bool {
+    return name.len > 0 and !(name[0] >= 'a' and name[0] <= 'z');
+}
+
+/// Remap a chunk's wide names to short names. Runs after
+/// assignChunkNames, before facades (facade bindings read the
+/// remapped tables) and before applyRenames.
+fn mangleChunkNames(chunk_index: usize) BuildError!void {
+    const chunk = chunks.items[chunk_index];
+    if (!config.bundles[chunk.bundle].minify) return;
+    const names = chunk_names[chunk_index];
+
+    const MangleEntry = struct {
+        wide: []const u8,
+        freq: usize = 0,
+        keep: bool = false,
+        jsx: bool = false,
+        avoid_modules: std.ArrayList(usize) = .empty,
+    };
+    var entries: std.ArrayList(MangleEntry) = .empty;
+    var by_wide = std.StringHashMap(usize).init(alloc());
+    const entryFor = struct {
+        fn get(
+            list: *std.ArrayList(MangleEntry),
+            map: *std.StringHashMap(usize),
+            wide: []const u8,
+        ) BuildError!*MangleEntry {
+            if (map.get(wide)) |at| return &list.items[at];
+            try map.put(wide, list.items.len);
+            try list.append(alloc(), .{ .wide = wide });
+            return &list.items[list.items.len - 1];
+        }
+    }.get;
+
+    var bail_modules = std.AutoHashMap(usize, void).init(alloc());
+    var observed_by_module = std.AutoHashMap(
+        usize,
+        std.AutoHashMap(SymbolId, void),
+    ).init(alloc());
+    for (chunk.modules) |index| {
+        if (moduleBailsMangling(index)) try bail_modules.put(index, {});
+        try observed_by_module.put(index, try nameObservedSymbols(index));
+    }
+
+    var binding_it = names.by_binding.iterator();
+    while (binding_it.next()) |kv| {
+        const module_index = kv.key_ptr.module;
+        const symbol = kv.key_ptr.symbol;
+        const entry = try entryFor(&entries, &by_wide, kv.value_ptr.*);
+        const semantic = moduleSemantic(module_index).?;
+        entry.freq += semantic.uses(symbol).len + semantic.decls(symbol).len;
+        try entry.avoid_modules.append(alloc(), module_index);
+        if (bail_modules.contains(module_index)) entry.keep = true;
+        if (observed_by_module.get(module_index)) |observed| {
+            if (observed.contains(symbol)) entry.keep = true;
+        }
+        if (exportedNameObservable(module_index, symbol)) entry.keep = true;
+        if (symbolHasJsxUse(module_index, symbol)) entry.jsx = true;
+    }
+    var default_it = names.default_names.iterator();
+    while (default_it.next()) |kv| {
+        const entry = try entryFor(&entries, &by_wide, kv.value_ptr.*);
+        entry.freq += 2;
+        try entry.avoid_modules.append(alloc(), kv.key_ptr.*);
+        if (bail_modules.contains(kv.key_ptr.*)) entry.keep = true;
+    }
+    var namespace_it = names.namespace_names.iterator();
+    while (namespace_it.next()) |kv| {
+        const entry = try entryFor(&entries, &by_wide, kv.value_ptr.*);
+        entry.freq += 2;
+        try entry.avoid_modules.append(alloc(), kv.key_ptr.module);
+        if (bail_modules.contains(kv.key_ptr.module)) entry.keep = true;
+    }
+
+    std.mem.sort(MangleEntry, entries.items, {}, struct {
+        fn lessThan(_: void, a: MangleEntry, b: MangleEntry) bool {
+            if (a.freq != b.freq) return a.freq > b.freq;
+            return std.mem.order(u8, a.wide, b.wide) == .lt;
+        }
+    }.lessThan);
+
+    var assigned = std.StringHashMap(void).init(alloc());
+    var remap = std.StringHashMap([]const u8).init(alloc());
+    // Kept and already-short names reserve themselves first,
+    // so a generated name never collides with a binding that
+    // keeps its (short) original name.
+    for (entries.items) |entry| {
+        if (entry.keep or entry.wide.len <= 2) {
+            try assigned.put(entry.wide, {});
+        }
+    }
+    for (entries.items) |entry| {
+        if (entry.keep or entry.wide.len <= 2) continue;
+        var candidate_index: usize = 0;
+        const chosen = while (true) {
+            const candidate = try minify_mod.shortName(alloc(), candidate_index);
+            candidate_index += 1;
+            if (candidate.len >= entry.wide.len) break entry.wide;
+            if (minify_mod.isReserved(candidate)) continue;
+            if (assigned.contains(candidate)) continue;
+            if (entry.jsx and !jsxSafeName(candidate)) continue;
+            var blocked = false;
+            for (entry.avoid_modules.items) |module_index| {
+                if (names.forbidden.get(module_index)) |set| {
+                    if (set.contains(candidate)) {
+                        blocked = true;
+                        break;
+                    }
+                }
+            }
+            if (blocked) continue;
+            break candidate;
+        };
+        try assigned.put(chosen, {});
+        if (!std.mem.eql(u8, chosen, entry.wide)) {
+            try remap.put(entry.wide, chosen);
+            _ = try names.claimed.insert(chosen);
+        }
+    }
+    if (remap.count() == 0) return;
+
+    var remap_binding = names.by_binding.iterator();
+    while (remap_binding.next()) |kv| {
+        if (remap.get(kv.value_ptr.*)) |new_name| kv.value_ptr.* = new_name;
+    }
+    var by_name_it = names.by_name.iterator();
+    while (by_name_it.next()) |kv| {
+        var inner = kv.value_ptr.iterator();
+        while (inner.next()) |entry_kv| {
+            if (remap.get(entry_kv.value_ptr.*)) |new_name| {
+                entry_kv.value_ptr.* = new_name;
+            }
+        }
+    }
+    var remap_default = names.default_names.iterator();
+    while (remap_default.next()) |kv| {
+        if (remap.get(kv.value_ptr.*)) |new_name| kv.value_ptr.* = new_name;
+    }
+    var remap_namespace = names.namespace_names.iterator();
+    while (remap_namespace.next()) |kv| {
+        if (remap.get(kv.value_ptr.*)) |new_name| kv.value_ptr.* = new_name;
+    }
+}
+
+fn scopeIsAncestor(semantic: Semantic, ancestor: ScopeId, scope: ScopeId) bool {
+    var current: ?ScopeId = scope;
+    while (current) |id| {
+        if (id == ancestor) return true;
+        const parent = semantic.scopes.get(id).parent;
+        if (parent == .none) return false;
+        current = parent;
+    }
+    return false;
+}
+
+/// Rename one module's nested (non-root) bindings to short
+/// names, reusing names across sibling scopes. A candidate is
+/// rejected when it is reserved, a global/label/root-final name
+/// in this module, JSX-unsafe for a JSX-used binding, or used
+/// by another binding whose scope overlaps this one.
+fn mangleNestedModule(names: *ChunkNames, index: usize) BuildError!void {
+    if (moduleBailsMangling(index)) return;
+    const module = modulePtr(index) orelse return;
+    const tree = module.tree orelse return;
+    const semantic = moduleSemantic(index) orelse return;
+    const root_scope = emit_root_scopes[index].?;
+    const observed = try nameObservedSymbols(index);
+
+    var avoid = std.StringHashMap(void).init(alloc());
+    for (semantic.references) |reference| {
+        if (reference.symbol == .none and !reference.flags.type_position) {
+            try avoid.put(tree.string(reference.name), {});
+        }
+    }
+    if (names.by_name.get(index)) |by_name| {
+        var it = by_name.iterator();
+        while (it.next()) |kv| try avoid.put(kv.value_ptr.*, {});
+    }
+    {
+        var i: usize = 0;
+        while (i < tree.nodes.len) : (i += 1) {
+            const node: NodeIndex = @fromBackingInt(@intCast(i));
+            if (tree.data(node) == .label_identifier) {
+                try avoid.put(nodeName(tree, node), {});
+            }
+        }
+    }
+
+    const Candidate = struct {
+        symbol: SymbolId,
+        original: []const u8,
+        freq: usize,
+        jsx: bool,
+    };
+    var candidates: std.ArrayList(Candidate) = .empty;
+    var used_scopes = std.StringHashMap(std.ArrayList(ScopeId)).init(alloc());
+    const recordUse = struct {
+        fn run(
+            map: *std.StringHashMap(std.ArrayList(ScopeId)),
+            name: []const u8,
+            scope: ScopeId,
+        ) BuildError!void {
+            const entry = try map.getOrPut(name);
+            if (!entry.found_existing) entry.value_ptr.* = .empty;
+            try entry.value_ptr.append(alloc(), scope);
+        }
+    }.run;
+
+    for (semantic.symbols, 0..) |symbol, symbol_index| {
+        const symbol_id: SymbolId = @fromBackingInt(@intCast(symbol_index));
+        if (symbol.scope == root_scope) continue;
+        const original = tree.string(symbol.name);
+        const scope_kind = semantic.scopes.get(symbol.scope).kind;
+        const mangleable = symbol.flags.visibleIn(.value) and
+            !symbol.flags.ambient and
+            scope_kind != .global and scope_kind != .ts_module and
+            scope_kind != .class and scope_kind != .expression_name and
+            !std.mem.eql(u8, original, "eval") and
+            !std.mem.eql(u8, original, "arguments") and
+            !observed.contains(symbol_id);
+        if (!mangleable) {
+            if (symbol.flags.visibleIn(.value)) {
+                try recordUse(&used_scopes, original, symbol.scope);
+            }
+            continue;
+        }
+        try candidates.append(alloc(), .{
+            .symbol = symbol_id,
+            .original = original,
+            .freq = semantic.uses(symbol_id).len + semantic.decls(symbol_id).len,
+            .jsx = symbolHasJsxUse(index, symbol_id),
+        });
+    }
+    std.mem.sort(Candidate, candidates.items, {}, struct {
+        fn lessThan(_: void, a: Candidate, b: Candidate) bool {
+            if (a.freq != b.freq) return a.freq > b.freq;
+            return @backingInt(a.symbol) < @backingInt(b.symbol);
+        }
+    }.lessThan);
+
+    const overlaps = struct {
+        fn run(
+            map: *std.StringHashMap(std.ArrayList(ScopeId)),
+            sem: Semantic,
+            name: []const u8,
+            scope: ScopeId,
+        ) bool {
+            const scopes = map.get(name) orelse return false;
+            for (scopes.items) |other| {
+                if (scopeIsAncestor(sem, other, scope) or
+                    scopeIsAncestor(sem, scope, other)) return true;
+            }
+            return false;
+        }
+    }.run;
+
+    for (candidates.items) |candidate| {
+        const scope = semantic.symbols[@backingInt(candidate.symbol)].scope;
+        if (candidate.original.len <= 2 and
+            !avoid.contains(candidate.original) and
+            !overlaps(&used_scopes, semantic, candidate.original, scope))
+        {
+            try recordUse(&used_scopes, candidate.original, scope);
+            continue;
+        }
+        var candidate_index: usize = 0;
+        const chosen = while (true) {
+            const name = try minify_mod.shortName(alloc(), candidate_index);
+            candidate_index += 1;
+            if (minify_mod.isReserved(name)) continue;
+            if (avoid.contains(name)) continue;
+            if (candidate.jsx and !jsxSafeName(name)) continue;
+            if (overlaps(&used_scopes, semantic, name, scope)) continue;
+            break name;
+        };
+        try recordUse(&used_scopes, chosen, scope);
+        if (std.mem.eql(u8, chosen, candidate.original)) continue;
+        const name_string = try tree.addString(chosen);
+        for (semantic.decls(candidate.symbol)) |decl| {
+            switch (tree.data(decl)) {
+                .binding_identifier, .identifier_name, .string_literal => tree.setName(decl, name_string),
+                else => {},
+            }
+        }
+        for (semantic.uses(candidate.symbol)) |use_id| {
+            const reference = semantic.reference(use_id);
+            switch (tree.data(reference.node)) {
+                .identifier_reference, .jsx_identifier, .identifier_name => tree.setName(reference.node, name_string),
+                else => {},
+            }
+        }
+    }
+}
+
 fn sanitizedBase(file: []const u8) BuildError![]const u8 {
     var base = std.fs.path.basename(file);
     if (std.mem.lastIndexOfScalar(u8, base, '.')) |dot| {
@@ -8410,14 +8819,25 @@ fn applyRenames(chunk_index: usize) BuildError!void {
         const Ctx = struct {
             names: *ChunkNames,
             modules: []const usize,
+            minify: bool,
             fn run(ctx: @This(), i: usize) BuildError!void {
                 try renameModule(ctx.names, ctx.modules[i]);
+                if (ctx.minify) try mangleNestedModule(ctx.names, ctx.modules[i]);
             }
         };
-        try parallelFor(chunk.modules.len, Ctx{ .names = names, .modules = chunk.modules }, Ctx.run);
+        try parallelFor(chunk.modules.len, Ctx{
+            .names = names,
+            .modules = chunk.modules,
+            .minify = config.bundles[chunk.bundle].minify,
+        }, Ctx.run);
         return;
     }
-    for (chunk.modules) |index| try renameModule(names, index);
+    for (chunk.modules) |index| {
+        try renameModule(names, index);
+        if (config.bundles[chunk.bundle].minify) {
+            try mangleNestedModule(names, index);
+        }
+    }
 }
 
 fn renameModule(names: *ChunkNames, index: usize) BuildError!void {
@@ -10164,6 +10584,7 @@ fn emitChunk(chunk_index: usize) BuildError!EmitResult {
         chunk_index: usize,
         chunk_name: []const u8,
         source_maps: @TypeOf(bundle.source_maps),
+        minify: bool,
         modules: []const usize,
         slots: []?Part,
         fn run(ctx: @This(), slot: usize) BuildError!void {
@@ -10177,6 +10598,10 @@ fn emitChunk(chunk_index: usize) BuildError!EmitResult {
                 transforms.stripTypes(tree) catch |err| return oom(err);
             }
             try expandPlaceholders(index, tree);
+            if (ctx.minify) {
+                minify_mod.compress(alloc(), tree) catch |err|
+                    return oom(err);
+            }
             const result = generateCode(tree, .{
                 .minify = true,
                 .format = .compact,
@@ -10212,6 +10637,7 @@ fn emitChunk(chunk_index: usize) BuildError!EmitResult {
         .chunk_index = chunk_index,
         .chunk_name = chunk.name,
         .source_maps = bundle.source_maps,
+        .minify = bundle.minify,
         .modules = chunk.modules,
         .slots = slots,
     };
@@ -10607,6 +11033,12 @@ fn generateCssAssets() BuildError!void {
             try writer.writeByte('\n');
         }
         try writer.writeAll(rendered);
+        if (config.bundles[node.bundle.?].minify) {
+            const minified = css_mod.minifyCss(alloc(), contents.items) catch |err|
+                return oom(err);
+            contents = .empty;
+            try contents.appendSlice(alloc(), minified);
+        }
         css.asset_file = try std.fmt.allocPrint(
             alloc(),
             "{s}-{s}.css",
@@ -10848,6 +11280,14 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
             }
         };
         try parallelFor(chunks.items.len, Ctx{}, Ctx.run);
+        // Mangling remaps each chunk's wide names in place;
+        // chunks are disjoint, facades read the remapped tables.
+        const MangleCtx = struct {
+            fn run(_: @This(), chunk_index: usize) BuildError!void {
+                try mangleChunkNames(chunk_index);
+            }
+        };
+        try parallelFor(chunks.items.len, MangleCtx{}, MangleCtx.run);
     }
     {
         const start = profile.begin();

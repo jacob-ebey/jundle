@@ -3,7 +3,8 @@
 // byte-identical files and an identical manifest. The graph
 // exercises CSS + CSS modules, client/server entries, namespace
 // imports (emit-time claims), and enough modules that parallel
-// scheduling actually varies.
+// scheduling actually varies. Minification is on by default,
+// so mangled names and minified CSS are covered too.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";

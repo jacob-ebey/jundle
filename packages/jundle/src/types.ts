@@ -80,6 +80,14 @@ export type BundleConfig = {
    * Defaults to off for browser-platform bundles, on otherwise.
    */
   sourceMaps?: boolean | "inline";
+  /**
+   * Minify this bundle's output: identifier mangling, safe
+   * compress transforms, and CSS minification. On by default
+   * in build mode; set `false` to preserve readable names.
+   * Export, facade, global, and property names are never
+   * renamed either way.
+   */
+  minify?: boolean;
 };
 
 export type TreeshakeConfig = {
@@ -265,6 +273,7 @@ export type ResolvedBundle = {
   platform: Platform;
   define: Record<string, string>;
   sourceMaps: boolean | "inline";
+  minify: boolean;
   /** Resolved output directory for this bundle, when `outDir` is set. */
   outDir?: string;
 };

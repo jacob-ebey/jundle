@@ -1354,3 +1354,301 @@ pub fn isExternalUrl(spec: []const u8) bool {
     }
     return false;
 }
+
+// ---------------------------------------------------------------------
+// Minification
+//
+// Whitespace/comment removal only: no value rewriting (colors,
+// zero units, numbers stay as written), so the correctness
+// argument is token separation. Strings and url(...) spans are
+// verbatim; custom-property values and var() interiors keep
+// single spaces where whitespace existed (their token streams
+// are substituted later); binary +/- inside math functions
+// keep surrounding spaces; a descendant combinator space is
+// never dropped; comments drop without merging tokens, except
+// /*! license comments, kept verbatim.
+// ---------------------------------------------------------------------
+
+const MinifyToken = enum { ident, at_keyword, hash, number, string, url, punct };
+
+fn isMathFunction(name: []const u8) bool {
+    const names = [_][]const u8{
+        "calc", "min",  "max",   "clamp", "round", "mod",  "rem",
+        "sin",  "cos",  "tan",   "asin",  "acos",  "atan", "atan2",
+        "pow",  "sqrt", "hypot", "log",   "exp",   "abs",  "sign",
+    };
+    for (names) |candidate| {
+        if (std.ascii.eqlIgnoreCase(name, candidate)) return true;
+    }
+    return false;
+}
+
+pub fn minifyCss(alloc: Allocator, css_in: []const u8) Allocator.Error![]const u8 {
+    const css = stripBom(css_in);
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    var pending_space = false;
+    var prev_kind: ?MinifyToken = null;
+    var prev_text: []const u8 = "";
+    // Paren stack: function name (lowercased) or "" for plain.
+    var parens: std.ArrayList([]const u8) = .empty;
+    var bracket_depth: usize = 0;
+    var brace_depth: usize = 0;
+    // Inside a custom-property value (token stream): keep
+    // single spaces, tighten nothing. Ends at ; or } at the
+    // depth where it started.
+    var custom_value: ?struct { brace: usize, paren: usize } = null;
+    // Segment-start tracking for custom-property detection:
+    // the last ident seen at segment start, and whether a
+    // colon followed it.
+    var segment_ident: ?[]const u8 = null;
+    var segment_has_colon = false;
+
+    const inMath = struct {
+        fn run(stack: []const []const u8) bool {
+            for (stack) |name| {
+                if (isMathFunction(name)) return true;
+            }
+            return false;
+        }
+    }.run;
+    const inVar = struct {
+        fn run(stack: []const []const u8) bool {
+            for (stack) |name| {
+                if (std.mem.eql(u8, name, "var")) return true;
+            }
+            return false;
+        }
+    }.run;
+
+    while (i < css.len) {
+        const c = css[i];
+        if (std.ascii.isWhitespace(c)) {
+            pending_space = true;
+            i += 1;
+            continue;
+        }
+        if (c == '/' and i + 1 < css.len and css[i + 1] == '*') {
+            const end = skipCommentOrString(css, i).?;
+            if (i + 2 < css.len and css[i + 2] == '!') {
+                // License comment: verbatim, separated.
+                if (out.items.len > 0 and pending_space) {
+                    try out.append(alloc, ' ');
+                }
+                try out.appendSlice(alloc, css[i..end]);
+                prev_kind = .punct;
+                prev_text = "*/";
+                pending_space = true;
+            } else {
+                // Comment removal must not merge tokens, but
+                // must not invent a descendant combinator:
+                // only a merge-risk separator.
+                if (prev_kind != null and end < css.len) {
+                    const next = css[end];
+                    const prev_merges = prev_kind.? == .ident or
+                        prev_kind.? == .at_keyword or prev_kind.? == .hash or
+                        prev_kind.? == .number or prev_kind.? == .string or
+                        prev_kind.? == .url;
+                    const next_merges = isIdentStart(next) or next == '-' or
+                        next == '(' or next == '"' or next == '\'' or
+                        std.ascii.isDigit(next) or next == '#';
+                    if (prev_merges and next_merges) pending_space = true;
+                }
+                if (custom_value != null) pending_space = true;
+            }
+            i = end;
+            continue;
+        }
+
+        // Tokenize one token.
+        var kind: MinifyToken = .punct;
+        var end = i + 1;
+        if (c == '"' or c == '\'') {
+            kind = .string;
+            end = skipCommentOrString(css, i).?;
+        } else if (c == '@' and parseIdent(css, i + 1, css.len) != null) {
+            kind = .at_keyword;
+            end = parseIdent(css, i + 1, css.len).?.end;
+        } else if (c == '#' and parseIdent(css, i + 1, css.len) != null) {
+            kind = .hash;
+            end = parseIdent(css, i + 1, css.len).?.end;
+        } else if (std.ascii.isDigit(c) or
+            (c == '.' and i + 1 < css.len and std.ascii.isDigit(css[i + 1])))
+        {
+            kind = .number;
+            var j = i;
+            while (j < css.len and (std.ascii.isDigit(css[j]) or css[j] == '.')) j += 1;
+            if (j < css.len and (css[j] == 'e' or css[j] == 'E')) {
+                var k = j + 1;
+                if (k < css.len and (css[k] == '+' or css[k] == '-')) k += 1;
+                if (k < css.len and std.ascii.isDigit(css[k])) {
+                    j = k;
+                    while (j < css.len and std.ascii.isDigit(css[j])) j += 1;
+                }
+            }
+            if (j < css.len and css[j] == '%') {
+                j += 1;
+            } else if (parseIdent(css, j, css.len)) |unit| {
+                j = unit.end;
+            }
+            end = j;
+        } else if (parseIdent(css, i, css.len)) |token| {
+            // url(...) verbatim as one token.
+            const prev_ok = i == 0 or (!isIdentChar(css[i - 1]) and css[i - 1] != '\\');
+            if (prev_ok) {
+                if (try parseUrlFunction(alloc, css, i)) |url| {
+                    kind = .url;
+                    end = url.end;
+                } else {
+                    kind = .ident;
+                    end = token.end;
+                }
+            } else {
+                kind = .ident;
+                end = token.end;
+            }
+        }
+        const text = css[i..end];
+
+        // Drop `;` immediately before `}` or another `;`.
+        if (kind == .punct and c == ';' and custom_value == null) {
+            const next = skipWsAndComments(css, end);
+            if (next < css.len and (css[next] == '}' or css[next] == ';')) {
+                i = end;
+                continue;
+            }
+        }
+
+        // Spacing decision.
+        var space = false;
+        if (pending_space and prev_kind != null) {
+            space = true;
+            const prev = prev_text;
+            if (custom_value != null or inVar(parens.items)) {
+                // Token-stream contexts: keep the space,
+                // except at the very start of the value.
+                if (std.mem.eql(u8, prev, ":")) space = false;
+            } else if (prev_kind.? == .punct and
+                (prev[prev.len - 1] == '}' or prev[prev.len - 1] == '{' or
+                    prev[prev.len - 1] == ';' or prev[prev.len - 1] == ','))
+            {
+                space = false;
+            } else if (kind == .punct) {
+                switch (c) {
+                    '}', ';', ',', ')', ']', '>', '~', '=', '|', '/', '!', '{' => space = false,
+                    '+' => {
+                        // Combinator outside math; binary plus
+                        // inside math keeps its spaces.
+                        if (!inMath(parens.items)) space = false;
+                    },
+                    '-' => {
+                        if (!inMath(parens.items) and prev_kind.? != .number and
+                            prev_kind.? != .ident)
+                        {
+                            space = false;
+                        }
+                    },
+                    '(' => {
+                        // Function-token risk after a name:
+                        // `and (` must not become `and(`.
+                        if (prev_kind.? == .punct) space = false;
+                    },
+                    '<' => {
+                        if (parens.items.len == 0) space = false;
+                    },
+                    else => {},
+                }
+                if (bracket_depth > 0 and (c == '=' or c == '~' or c == '|' or
+                    c == '^' or c == '$' or c == '*'))
+                {
+                    space = false;
+                }
+            } else if (prev_kind.? == .punct) {
+                const p = prev[prev.len - 1];
+                switch (p) {
+                    '{', ';', ',', '(', '[', '>', '~', '=', '|', '/', '!', ':', '.', '#' => space = false,
+                    '+' => {
+                        if (!inMath(parens.items)) space = false;
+                    },
+                    '-' => {
+                        if (!inMath(parens.items)) space = false;
+                    },
+                    '}' => space = false,
+                    else => {},
+                }
+                if (bracket_depth > 0 and (p == '=' or p == '~' or p == '|' or
+                    p == '^' or p == '$' or p == '*'))
+                {
+                    space = false;
+                }
+            }
+        }
+        if (space) try out.append(alloc, ' ');
+        try out.appendSlice(alloc, text);
+        pending_space = false;
+
+        // Context tracking.
+        if (kind == .punct) {
+            switch (c) {
+                '(' => {
+                    const name = if (prev_kind == .ident)
+                        try lowerAscii(alloc, try decodeEscapes(alloc, prev_text, false))
+                    else
+                        "";
+                    try parens.append(alloc, name);
+                },
+                ')' => {
+                    if (parens.items.len > 0) _ = parens.pop();
+                },
+                '[' => bracket_depth += 1,
+                ']' => bracket_depth -|= 1,
+                '{' => {
+                    brace_depth += 1;
+                    segment_ident = null;
+                    segment_has_colon = false;
+                },
+                '}' => {
+                    brace_depth -|= 1;
+                    if (custom_value) |cv| {
+                        if (brace_depth < cv.brace) custom_value = null;
+                    }
+                    segment_ident = null;
+                    segment_has_colon = false;
+                },
+                ';' => {
+                    if (custom_value) |cv| {
+                        if (brace_depth == cv.brace and parens.items.len == cv.paren) {
+                            custom_value = null;
+                        }
+                    }
+                    segment_ident = null;
+                    segment_has_colon = false;
+                },
+                ':' => {
+                    if (parens.items.len == 0 and bracket_depth == 0 and
+                        !segment_has_colon)
+                    {
+                        segment_has_colon = true;
+                        if (segment_ident) |ident| {
+                            if (std.mem.startsWith(u8, ident, "--")) {
+                                custom_value = .{
+                                    .brace = brace_depth,
+                                    .paren = parens.items.len,
+                                };
+                            }
+                        }
+                    }
+                },
+                else => {},
+            }
+        } else if (segment_ident == null and !segment_has_colon and
+            parens.items.len == 0 and bracket_depth == 0)
+        {
+            segment_ident = text;
+        }
+        prev_kind = kind;
+        prev_text = text;
+        i = end;
+    }
+    return out.items;
+}

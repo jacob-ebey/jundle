@@ -458,6 +458,7 @@ async function serializeConfig(config: JundleConfig): Promise<{
       define: bundle.define,
       outDir: bundle.outDir,
       sourceMaps: bundle.sourceMaps,
+      minify: bundle.minify ?? true,
     })),
     pluginHooks: {
       resolve: plugins.some((p) => !["jundle:cjs-to-esm", "jundle:react"].includes(p.name) && p.resolve),
