@@ -2840,41 +2840,47 @@ pub const Resolver = struct {
             }
         }
 
-        // Alias: exact (`$`-suffixed key) or prefix at a `/`
-        // boundary. A relative target resolves against the root;
-        // a bare target re-resolves as a bare specifier.
-        for (options.alias) |alias| {
-            const exact = std.mem.endsWith(u8, alias.from, "$");
-            const from = if (exact) alias.from[0 .. alias.from.len - 1] else alias.from;
-            const matched = if (exact)
-                std.mem.eql(u8, request, from)
-            else
-                std.mem.eql(u8, request, from) or
-                    (request.len > from.len and
-                        std.mem.startsWith(u8, request, from) and
-                        request[from.len] == '/');
-            if (!matched) continue;
-            const to = alias.to orelse
-                return .{ .external = true, .id = spec, .module_type = .external };
-            const rewritten = try self.concat(&.{ to, request[from.len..] });
-            if (std.mem.startsWith(u8, rewritten, "./") or
-                std.mem.startsWith(u8, rewritten, "../"))
-            {
-                const candidate = try self.join(&.{ self.root, rewritten });
-                if (try self.loadAsFileOrDir(options, candidate, 0)) |found| {
-                    return self.finishResolved(options, found, suffix, depth);
+        // Alias: an exact (`$`-suffixed key) match wins over a
+        // prefix match regardless of key order; within each
+        // kind, the first match in key order wins. A prefix
+        // matches the whole request or at a `/` boundary. A
+        // relative target resolves against the root; a bare
+        // target re-resolves as a bare specifier.
+        for ([_]bool{ true, false }) |exact_pass| {
+            for (options.alias) |alias| {
+                const exact = std.mem.endsWith(u8, alias.from, "$");
+                if (exact != exact_pass) continue;
+                const from = if (exact) alias.from[0 .. alias.from.len - 1] else alias.from;
+                const matched = if (exact)
+                    std.mem.eql(u8, request, from)
+                else
+                    std.mem.eql(u8, request, from) or
+                        (request.len > from.len and
+                            std.mem.startsWith(u8, request, from) and
+                            request[from.len] == '/');
+                if (!matched) continue;
+                const to = alias.to orelse
+                    return .{ .external = true, .id = spec, .module_type = .external };
+                const rewritten = try self.concat(&.{ to, request[from.len..] });
+                if (std.mem.startsWith(u8, rewritten, "./") or
+                    std.mem.startsWith(u8, rewritten, "../"))
+                {
+                    const candidate = try self.join(&.{ self.root, rewritten });
+                    if (try self.loadAsFileOrDir(options, candidate, 0)) |found| {
+                        return self.finishResolved(options, found, suffix, depth);
+                    }
+                    return self.fail(
+                        "alias \"{s}\" maps to \"{s}\", but that file does not exist",
+                        .{ alias.from, rewritten },
+                    );
                 }
-                return self.fail(
-                    "alias \"{s}\" maps to \"{s}\", but that file does not exist",
-                    .{ alias.from, rewritten },
+                return self.resolveUncached(
+                    options,
+                    try self.concat(&.{ rewritten, suffix }),
+                    importer_dir,
+                    depth + 1,
                 );
             }
-            return self.resolveUncached(
-                options,
-                try self.concat(&.{ rewritten, suffix }),
-                importer_dir,
-                depth + 1,
-            );
         }
 
         // Browser object map, bare keys: exact match against

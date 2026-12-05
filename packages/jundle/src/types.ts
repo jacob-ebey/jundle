@@ -25,11 +25,17 @@ export type ResolutionConfig = {
    */
   mainFields?: string[];
   /**
-   * Request aliases, matched in key order before resolution: an
-   * exact key, a prefix key at a `/` boundary, or an exact-only
-   * key with a trailing `$`. A relative target (`./...`) resolves
-   * against the root; a bare target re-resolves as a specifier;
-   * `false` externalizes the request.
+   * Request aliases, matched before resolution. A key with a
+   * trailing `$` matches the exact request only (e.g.
+   * `"react-dom/client$": "react-dom/profiling"` rewrites
+   * `react-dom/client` but leaves `react-dom` and
+   * `react-dom/server` unchanged); any other key matches the
+   * whole request or as a prefix at a `/` boundary. An exact
+   * match wins over a prefix match regardless of key order;
+   * within each kind, the first match in key order wins. A
+   * relative target (`./...`) resolves against the root; a bare
+   * target re-resolves as a specifier; `false` externalizes the
+   * request.
    */
   alias?: Record<string, string | false>;
   /**

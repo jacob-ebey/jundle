@@ -319,7 +319,8 @@ function serializeResolution(
     context: resolution.context,
     extensions: resolution.extensions,
     mainFields: resolution.mainFields,
-    // Ordered entries: alias matching is first-match in key order.
+    // Ordered entries: exact (`$`) aliases win over prefix
+    // aliases; within each kind, first match in key order wins.
     alias: resolution.alias
       ? Object.entries(resolution.alias).map(([from, to]) => ({
           from,

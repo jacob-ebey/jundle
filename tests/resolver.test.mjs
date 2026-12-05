@@ -300,6 +300,123 @@ test("alias config rewrites prefix and exact requests", async (t) => {
   assert.deepEqual(entry.out, ["aliased", "exact"]);
 });
 
+test("exact alias rewrites an exact subpath request only", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js":
+      'import { a } from "react-dom";\nimport { b } from "react-dom/client";\n' +
+      'import { c } from "react-dom/server";\nexport const out = [a, b, c];\n',
+    "node_modules/react-dom/package.json":
+      '{"name":"react-dom","type":"module","exports":{".":"./index.js",' +
+      '"./client":"./client.js","./profiling":"./profiling.js",' +
+      '"./server":"./server.js"}}',
+    "node_modules/react-dom/index.js": 'export const a = "react-dom";\n',
+    "node_modules/react-dom/profiling.js": 'export const b = "profiling";\n',
+    "node_modules/react-dom/client.js": 'export const b = "client";\n',
+    "node_modules/react-dom/server.js": 'export const c = "server";\n',
+  });
+
+  // Act
+  const result = await buildMain(root, {
+    alias: { "react-dom/client$": "react-dom/profiling" },
+  });
+  const entry = await importEntry(root, result);
+
+  // Assert
+  assert.deepEqual(entry.out, ["react-dom", "profiling", "server"]);
+});
+
+test("exact alias wins over a prefix alias listed before it", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js":
+      'import { a } from "thing";\nimport { b } from "thing/other";\n' +
+      "export const out = [a, b];\n",
+    "src/prefix.js": 'export const a = "prefix";\n',
+    "src/prefix/other.js": 'export const b = "prefix-other";\n',
+    "src/exact.js": 'export const a = "exact";\n',
+  });
+
+  // Act
+  const result = await buildMain(root, {
+    alias: { thing: "./src/prefix", "thing$": "./src/exact.js" },
+  });
+  const entry = await importEntry(root, result);
+
+  // Assert
+  assert.deepEqual(entry.out, ["exact", "prefix-other"]);
+});
+
+test("exact alias matches a scoped package name only", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js":
+      'import { a } from "@scope/pkg";\nimport { b } from "@scope/pkg/sub";\n' +
+      "export const out = [a, b];\n",
+    "src/scoped-exact.js": 'export const a = "scoped-exact";\n',
+    "node_modules/@scope/pkg/package.json":
+      '{"name":"@scope/pkg","type":"module","exports":{".":"./index.js","./sub":"./sub.js"}}',
+    "node_modules/@scope/pkg/index.js": 'export const a = "scoped";\n',
+    "node_modules/@scope/pkg/sub.js": 'export const b = "sub";\n',
+  });
+
+  // Act
+  const result = await buildMain(root, {
+    alias: { "@scope/pkg$": "./src/scoped-exact.js" },
+  });
+  const entry = await importEntry(root, result);
+
+  // Assert
+  assert.deepEqual(entry.out, ["scoped-exact", "sub"]);
+});
+
+test("exact aliases chain through bare targets", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js": 'import { a } from "first";\nexport const out = a;\n',
+    "src/final.js": 'export const a = "final";\n',
+  });
+
+  // Act
+  const result = await buildMain(root, {
+    alias: { "first$": "second", "second$": "./src/final.js" },
+  });
+  const entry = await importEntry(root, result);
+
+  // Assert
+  assert.equal(entry.out, "final");
+});
+
+test("exact alias loops are a detailed error", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js": 'import { a } from "first";\nexport const out = a;\n',
+  });
+
+  // Act / Assert
+  await assert.rejects(
+    buildMain(root, { alias: { "first$": "second", "second$": "first" } }),
+    /too many alias\/imports redirects/,
+  );
+});
+
+test("exact alias accepts an absolute target", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js": 'import { a } from "abs";\nexport const out = a;\n',
+    "src/abs.js": 'export const a = "absolute";\n',
+  });
+
+  // Act
+  const result = await buildMain(root, {
+    alias: { "abs$": path.join(root, "src/abs.js") },
+  });
+  const entry = await importEntry(root, result);
+
+  // Assert
+  assert.equal(entry.out, "absolute");
+});
+
 test("alias false externalizes the request", async (t) => {
   // Arrange
   const root = makeProject(t, {
