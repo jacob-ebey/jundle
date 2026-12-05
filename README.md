@@ -22,6 +22,13 @@ Distribution is esbuild/rollup-style: per-target packages
 listed as `optionalDependencies` of `jundle`, so installers
 download only the matching binary.
 
+Tailwind CSS v4 is supported through the `@jundle/tailwindcss`
+plugin package (`packages/jundle-tailwindcss`): add
+`tailwindcss()` to `plugins` and `@import "tailwindcss"` in a
+stylesheet; utility candidates are scanned from the project
+root (honoring `@source`), and the generated CSS goes through
+the normal CSS asset pipeline.
+
 Build: `pnpm run build` (host target + recursive tsc).
 Test: `pnpm test`.
 Profile: `pnpm run profile`.
