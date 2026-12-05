@@ -4,7 +4,8 @@ import "./browser.tsx";
 import "./styles.css";
 // @ts-ignore - no types
 import commonjs from "./commonjs.cjs";
-import { Page } from "./page.tsx";
+import { About } from "./about.tsx";
+import { Home } from "./home.tsx";
 import { callAction, renderLocation } from "./rsc.tsx";
 
 export default {
@@ -16,7 +17,17 @@ export default {
     const nonce = crypto.randomUUID();
     const csp = `script-src 'self' 'nonce-${nonce}'; style-src 'self' 'nonce-${nonce}';`;
 
-    return renderLocation(request, <Page />, {
+    let root: React.ReactNode;
+    switch (new URL(request.url).pathname.replace(/\/$/, "")) {
+      case "/about":
+        root = <About />;
+        break;
+      default:
+        root = <Home />;
+        break;
+    }
+
+    return renderLocation(request, root, {
       ...actionResult,
       headers: {
         "Content-Security-Policy": csp,

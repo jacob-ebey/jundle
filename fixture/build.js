@@ -11,6 +11,9 @@ const result = await build({
       graph: {
         resolution: {
           context: "react-client",
+          alias: {
+            "react-dom/client": "react-dom/profiling",
+          },
         },
       },
     },

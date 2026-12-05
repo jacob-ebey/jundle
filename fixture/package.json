@@ -12,7 +12,6 @@
     "build": "node build.js"
   },
   "dependencies": {
-    "jundle": "workspace:*",
     "react": "catalog:",
     "react-dom": "catalog:",
     "react-server-dom-jundle": "catalog:",
@@ -28,6 +27,7 @@
     "@types/node": "catalog:",
     "@types/react": "catalog:",
     "@types/react-dom": "catalog:",
+    "jundle": "workspace:*",
     "typescript": "catalog:"
   }
 }

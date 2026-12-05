@@ -100,9 +100,6 @@ importers:
       hono:
         specifier: 'catalog:'
         version: 4.13.23
-      jundle:
-        specifier: workspace:*
-        version: link:../packages/jundle
       react:
         specifier: 'catalog:'
         version: 19.3.1
@@ -134,6 +131,9 @@ importers:
       '@types/react-dom':
         specifier: 'catalog:'
         version: 19.3.0(@types/react@19.3.3)
+      jundle:
+        specifier: workspace:*
+        version: link:../packages/jundle
       typescript:
         specifier: 'catalog:'
         version: 6.0.3
