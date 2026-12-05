@@ -255,6 +255,78 @@ export function printPhaseProfile(stderr, wallMs, medianMs) {
     );
   }
 
+  // Minify subphases (src/profile.zig): minify_root is
+  // per-chunk wall time inside assign_names, with prep /
+  // entries / sort / alloc inside it; nested, compress, and
+  // css are cumulative thread-ms (inside emit, except css).
+  // candidate_probes is the manglers' scaling counter: it
+  // should stay near-linear in bindings, so probes/module
+  // is the number to watch after a mangling change.
+  const minifyRootMs = get("core.minify_root_ms");
+  const minifyRootParts = [
+    ["minify_root_prep", "  root prep (parallel)"],
+    ["minify_root_entries", "  root entries"],
+    ["minify_root_sort", "  root sort"],
+    ["minify_root_alloc", "  root alloc"],
+  ].map(([part, label]) => ({
+    label,
+    ms: get(`core.${part}_ms`),
+  }));
+  const minifyWork = [
+    ["minify_nested", "nested mangling"],
+    ["minify_compress", "compress"],
+    ["minify_css", "css minify"],
+  ].map(([part, label]) => ({
+    label,
+    ms: get(`core.${part}_ms`),
+    count: get(`core.${part}_count`),
+  }));
+  const candidateProbes = get("core.minify_candidate_probes_count");
+  if (
+    (minifyRootMs ?? 0) >= 0.05 ||
+    minifyWork.some((part) => (part.ms ?? 0) >= 0.05) ||
+    (candidateProbes ?? 0) > 0
+  ) {
+    console.log("\n  minify breakdown:");
+    if (minifyRootMs !== undefined) {
+      const assignNamesMs = get("core.assign_names_ms");
+      console.log(
+        `    ${"root (wall, in assign_names)".padEnd(28)} ` +
+          `${minifyRootMs.toFixed(1).padStart(8)}ms  ` +
+          (assignNamesMs > 0
+            ? `${((minifyRootMs / assignNamesMs) * 100).toFixed(1)}% of assign_names`
+            : ""),
+      );
+      for (const part of minifyRootParts) {
+        if (part.ms === undefined) continue;
+        console.log(
+          `    ${part.label.padEnd(28)} ${part.ms.toFixed(1).padStart(8)}ms  ` +
+            (minifyRootMs > 0
+              ? `${((part.ms / minifyRootMs) * 100).toFixed(1)}% of root`
+              : ""),
+        );
+      }
+    }
+    for (const part of minifyWork) {
+      if (part.ms === undefined || part.ms < 0.05) continue;
+      const extras = [
+        `${(part.ms / threads).toFixed(1)}ms/thread`,
+        part.count !== undefined ? `count=${formatCount(part.count)}` : null,
+      ]
+        .filter(Boolean)
+        .join(" ");
+      console.log(
+        `    ${part.label.padEnd(28)} ${part.ms.toFixed(1).padStart(8)} thread-ms  ${extras}`,
+      );
+    }
+    if (candidateProbes !== undefined) {
+      console.log(
+        `    candidate-probes=${formatCount(candidateProbes)} ` +
+          `(${perModule(candidateProbes, modules)})`,
+      );
+    }
+  }
+
   const counter = (name) => get(`core.${name}_count`);
   const fileOpen = counter("file_open");
   const fileRead = counter("file_read");
