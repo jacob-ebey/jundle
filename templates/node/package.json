@@ -15,7 +15,9 @@
     }
   },
   "scripts": {
-    "build": "jundle && tsc"
+    "build": "jundle && tsc",
+    "start:hono": "node --enable-source-maps server-hono.ts",
+    "start:remix": "node --enable-source-maps server-remix.ts"
   },
   "dependencies": {
     "@hono/node-server": "catalog:",
