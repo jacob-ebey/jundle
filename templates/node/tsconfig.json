@@ -5,9 +5,10 @@
   ],
   "compilerOptions": {
     "lib": ["DOM", "DOM.Iterable", "ES2024"],
+    "types": ["navigation-api-types", "node"],
     "jsx": "react-jsx",
     "noEmit": true,
     "skipLibCheck": true,
-    "allowImportingTsExtensions": true
+    "allowImportingTsExtensions": true,
   },
 }

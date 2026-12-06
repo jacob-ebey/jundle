@@ -30,6 +30,7 @@
     "@types/react-dom": "catalog:",
     "client-only": "catalog:",
     "jundle": "workspace:*",
+    "navigation-api-types": "^0.6.1",
     "react": "catalog:",
     "react-dom": "catalog:",
     "react-server-dom-jundle": "catalog:",

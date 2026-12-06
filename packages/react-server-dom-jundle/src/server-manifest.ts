@@ -22,7 +22,7 @@ function manifestEntries(
     Object.keys(loaders).flatMap((id) =>
       (referenceExports[id] ?? ["*"]).map((name) => [
         `${id}#${name}`,
-        { id, chunks: [id, id], name, ...extra },
+        { id, chunks: [], name, ...extra },
       ]),
     ),
   );
