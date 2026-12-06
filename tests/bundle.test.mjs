@@ -11,7 +11,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 
-import { build, createMermaidTreemap } from "../packages/jundle/dist/node/mod.js";
+import { build, createSondaReport } from "../packages/jundle/dist/node/mod.js";
 import { cjsToEsm } from "../packages/jundle/dist/node/plugins/cjs-to-esm.js";
 import { react } from "../packages/jundle/dist/node/plugins/react.js";
 
@@ -301,7 +301,7 @@ test("source maps point back to the source file", async (t) => {
   assert.ok(!run.stdout.includes("dist/main/src/index.js"), run.stdout);
 });
 
-test("createMermaidTreemap groups bundles, sub-graphs, chunks, and modules", () => {
+test("createSondaReport groups bundles, sub-graphs, chunks, and modules", () => {
   // Arrange
   const result = {
     manifest: {
@@ -339,8 +339,9 @@ test("createMermaidTreemap groups bundles, sub-graphs, chunks, and modules", () 
               modules: [
                 "node::src/page.js",
                 "node:react-client::src/counter.js",
+                "node::node_modules/react/index.js",
               ],
-              moduleSizes: [300, 200],
+              moduleSizes: [300, 200, 1000],
               staticDeps: [],
               dynamicDeps: [],
               isEntry: false,
@@ -365,32 +366,52 @@ test("createMermaidTreemap groups bundles, sub-graphs, chunks, and modules", () 
   };
 
   // Act
-  const treemap = createMermaidTreemap(result);
+  const report = createSondaReport(result);
 
   // Assert
-  assert.equal(
-    treemap,
+  assert.deepEqual(Object.keys(report), [
+    "metadata",
+    "resources",
+    "connections",
+    "dependencies",
+    "issues",
+    "sourcemaps",
+  ]);
+  assert.equal(report.metadata.integration, "unknown");
+  assert.deepEqual(
+    report.resources.filter((r) => r.kind === "asset").map((r) => [r.name, r.uncompressed]),
     [
-      "treemap-beta",
-      '  "browser"',
-      '    "root"',
-      '      "browser.js"',
-      '        "src/browser.js": 120',
-      '  "node"',
-      '    "root"',
-      '      "shared-abc.js"',
-      '        "src/page.js": 300',
-      '      "css assets"',
-      '        "styles-abc.css": 50',
-      '    "react-client"',
-      '      "shared-abc.js"',
-      '        "src/counter.js": 200',
-      "",
-    ].join("\n"),
+      ["browser/root/browser.js", 120],
+      ["node/react-client/shared-abc.js", 200],
+      ["node/root/shared-abc.js", 1300],
+      ["node/root/styles-abc.css", 50],
+    ],
   );
+  assert.deepEqual(
+    report.resources
+      .filter((r) => r.kind === "chunk")
+      .map((r) => [r.name, r.parent, r.uncompressed]),
+    [
+      ["node_modules/react/index.js", "node/root/shared-abc.js", 1000],
+      ["src/browser.js", "browser/root/browser.js", 120],
+      ["src/counter.js", "node/react-client/shared-abc.js", 200],
+      ["src/page.js", "node/root/shared-abc.js", 300],
+    ],
+  );
+  assert.deepEqual(report.connections, [
+    {
+      kind: "entrypoint",
+      source: "browser/root/browser.js",
+      target: "src/browser.js",
+      original: null,
+    },
+  ]);
+  assert.deepEqual(report.dependencies, [
+    { name: "react", paths: ["node_modules/react"] },
+  ]);
 });
 
-test("CLI --treemap writes the treemap to the given filepath", async (t) => {
+test("CLI --sonda writes a Sonda JSON report to the given filepath", async (t) => {
   // Arrange
   const root = makeProject(t, {
     "src/index.js": "export const out = 1;\n",
@@ -404,16 +425,26 @@ test("CLI --treemap writes the treemap to the given filepath", async (t) => {
   // Act
   const run = spawnSync(
     process.execPath,
-    [cli, "-c", "jundle.config.js", "--treemap", "maps/treemap.mmd"],
+    [cli, "-c", "jundle.config.js", "--sonda", "reports/sonda.json"],
     { cwd: root, encoding: "utf8" },
   );
 
   // Assert
   assert.equal(run.status, 0, run.stderr);
-  const treemap = fs.readFileSync(path.join(root, "maps/treemap.mmd"), "utf8");
-  assert.ok(treemap.startsWith("treemap-beta\n"));
-  assert.ok(treemap.includes('"main"'));
-  assert.ok(treemap.includes('"src/index.js":'));
+  const report = JSON.parse(
+    fs.readFileSync(path.join(root, "reports/sonda.json"), "utf8"),
+  );
+  assert.ok(report.metadata);
+  assert.ok(
+    report.resources.some(
+      (r) => r.kind === "asset" && r.name.startsWith("main/root/"),
+    ),
+  );
+  assert.ok(
+    report.resources.some(
+      (r) => r.kind === "chunk" && r.name === "src/index.js",
+    ),
+  );
 });
 
 test("CLI --mode overrides the config mode", async (t) => {
