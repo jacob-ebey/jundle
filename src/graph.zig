@@ -12471,6 +12471,33 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
             }
             try writer.writeAll("]}");
         }
+        try writer.writeAll("],\"modules\":[");
+        var first_module = true;
+        for (nodes.items) |node| {
+            if (node.bundle == null or node.bundle.? != bundle_idx) continue;
+            const module = switch (node.kind) {
+                .module => |m| m,
+                else => continue,
+            };
+            if (module.dropped) continue;
+            if (!first_module) try writer.writeByte(',');
+            first_module = false;
+            try writer.writeAll("{\"key\":");
+            try jsonEscape(writer, node.key);
+            try writer.print(",\"sourceSize\":{d}", .{module.source.len});
+            try writer.writeAll(",\"imports\":[");
+            for (module.imports, 0..) |ref, i| {
+                if (i > 0) try writer.writeByte(',');
+                try writer.writeAll("{\"target\":");
+                try jsonEscape(writer, nodes.items[ref.target].key);
+                try writer.writeAll(",\"kind\":");
+                try jsonEscape(writer, @tagName(ref.kind));
+                try writer.writeAll(",\"specifier\":");
+                try jsonEscape(writer, ref.specifier);
+                try writer.writeByte('}');
+            }
+            try writer.writeAll("]}");
+        }
         try writer.writeAll("],\"clientChunksByServerEntry\":{");
         var by_server_entry = try clientChunksByServerEntry(bundle_idx);
         for (bundle.server_entries.items, 0..) |entry, i| {

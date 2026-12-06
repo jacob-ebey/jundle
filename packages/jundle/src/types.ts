@@ -361,9 +361,25 @@ export type CssAssetManifestEntry = {
   modules: string[];
 };
 
+export type ModuleManifestEntry = {
+  /** Canonical module key. */
+  key: string;
+  /** Source byte size of the module as loaded/transformed. */
+  sourceSize: number;
+  imports: {
+    /** Canonical module key of the import target. */
+    target: string;
+    kind: "static" | "dynamic";
+    /** Original import specifier. */
+    specifier: string;
+  }[];
+};
+
 export type BundleManifest = {
   outDir: string;
   chunks: ChunkManifestEntry[];
+  /** Every module in the bundle's graphs, with import edges. */
+  modules: ModuleManifestEntry[];
   /** Extracted CSS assets emitted into this bundle, in module order. */
   cssAssets: CssAssetManifestEntry[];
   /**

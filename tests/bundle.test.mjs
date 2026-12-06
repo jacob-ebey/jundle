@@ -323,6 +323,13 @@ test("createSondaReport groups bundles, sub-graphs, chunks, and modules", () => 
               clientEntryPoints: [],
             },
           ],
+          modules: [
+            {
+              key: "browser::src/browser.js",
+              sourceSize: 200,
+              imports: [],
+            },
+          ],
           cssAssets: [],
           cssAssetsByEntry: {},
           cssAssetsByServerEntry: {},
@@ -347,6 +354,34 @@ test("createSondaReport groups bundles, sub-graphs, chunks, and modules", () => 
               isEntry: false,
               isSplitPoint: true,
               clientEntryPoints: [],
+            },
+          ],
+          modules: [
+            {
+              key: "node::src/page.js",
+              sourceSize: 400,
+              imports: [
+                {
+                  target: "node:react-client::src/counter.js",
+                  kind: "static",
+                  specifier: "./counter.js",
+                },
+                {
+                  target: "node::node_modules/react/index.js",
+                  kind: "dynamic",
+                  specifier: "react",
+                },
+              ],
+            },
+            {
+              key: "node:react-client::src/counter.js",
+              sourceSize: 250,
+              imports: [],
+            },
+            {
+              key: "node::node_modules/react/index.js",
+              sourceSize: 2000,
+              imports: [],
             },
           ],
           cssAssets: [
@@ -398,7 +433,30 @@ test("createSondaReport groups bundles, sub-graphs, chunks, and modules", () => 
       ["src/page.js", "node/root/shared-abc.js", 300],
     ],
   );
+  assert.deepEqual(
+    report.resources
+      .filter((r) => r.kind === "filesystem")
+      .map((r) => [r.name, r.uncompressed]),
+    [
+      ["node_modules/react/index.js", 2000],
+      ["src/browser.js", 200],
+      ["src/counter.js", 250],
+      ["src/page.js", 400],
+    ],
+  );
   assert.deepEqual(report.connections, [
+    {
+      kind: "import",
+      source: "src/page.js",
+      target: "src/counter.js",
+      original: "./counter.js",
+    },
+    {
+      kind: "dynamic-import",
+      source: "src/page.js",
+      target: "node_modules/react/index.js",
+      original: "react",
+    },
     {
       kind: "entrypoint",
       source: "browser/root/browser.js",

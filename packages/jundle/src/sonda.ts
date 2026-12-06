@@ -53,7 +53,9 @@ export type SondaConnection = {
  * resource sized by its emitted byte size. CSS assets become
  * `asset` resources under their bundle/sub-graph. Static and
  * dynamic chunk dependencies become connections, as do entry
- * points.
+ * points. Input files become `filesystem` resources (deduped
+ * by path across bundles/sub-graphs) with import connections
+ * between them.
  *
  * Browser-platform bundles (from `config`, falling back to a
  * bundle named "browser") also get gzip/brotli sizes: the
@@ -67,8 +69,6 @@ export function createSondaReport(
   const resources: SondaResource[] = [];
   const connections: SondaConnection[] = [];
   const dependencies = new Map<string, Set<string>>();
-  // Chunk id -> asset names (one per sub-graph it spans).
-  const assetsByChunkId = new Map<string, string[]>();
 
   const parseKey = (key: string): { subgraph: string; file: string } => {
     const split = key.indexOf("::");
@@ -100,6 +100,47 @@ export function createSondaReport(
     if (!paths) dependencies.set(name, (paths = new Set()));
     paths.add(path);
   };
+
+  // Input files: one filesystem resource per source path,
+  // import connections between them (deduped across graphs).
+  const inputs = new Map<string, number>();
+  const seenConnections = new Set<string>();
+  for (const bundle of Object.values(result.manifest.bundles)) {
+    for (const module of bundle.modules ?? []) {
+      const { file } = parseKey(module.key);
+      if (file.startsWith("jundle:")) continue;
+      inputs.set(file, Math.max(inputs.get(file) ?? 0, module.sourceSize));
+      noteDependency(file);
+    }
+  }
+  for (const bundle of Object.values(result.manifest.bundles)) {
+    for (const module of bundle.modules ?? []) {
+      const source = parseKey(module.key).file;
+      for (const ref of module.imports) {
+        const target = parseKey(ref.target).file;
+        if (source === target || !inputs.has(target)) continue;
+        const kind = ref.kind === "dynamic" ? "dynamic-import" : "import";
+        const dedupe = `${kind}\0${source}\0${target}`;
+        if (seenConnections.has(dedupe)) continue;
+        seenConnections.add(dedupe);
+        connections.push({
+          kind,
+          source,
+          target,
+          original: ref.specifier.includes("__jundle") ? null : ref.specifier,
+        });
+      }
+    }
+  }
+  for (const [file, size] of inputs) {
+    resources.push({
+      kind: "filesystem",
+      name: file,
+      type: typeOf(file),
+      format: typeOf(file) === "script" ? "esm" : "other",
+      uncompressed: size,
+    });
+  }
 
   let compressed = false;
   const compressedSizes = (
@@ -173,7 +214,6 @@ export function createSondaReport(
           });
         }
       }
-      assetsByChunkId.set(chunk.id, assetNames);
     }
     for (const asset of bundle.cssAssets ?? []) {
       const { subgraph } = parseKey(asset.id);
@@ -187,26 +227,6 @@ export function createSondaReport(
         brotli: assetCompressed.brotli,
       });
       for (const moduleKey of asset.modules) noteDependency(parseKey(moduleKey).file);
-    }
-  }
-
-  // Chunk dependency connections, after every asset exists.
-  for (const bundle of Object.values(result.manifest.bundles)) {
-    for (const chunk of bundle.chunks) {
-      const sources = assetsByChunkId.get(chunk.id) ?? [];
-      const link = (deps: string[], kind: SondaConnection["kind"]) => {
-        for (const dep of deps) {
-          for (const source of sources) {
-            for (const target of assetsByChunkId.get(dep) ?? []) {
-              if (source !== target) {
-                connections.push({ kind, source, target, original: null });
-              }
-            }
-          }
-        }
-      };
-      link(chunk.staticDeps, "import");
-      link(chunk.dynamicDeps, "dynamic-import");
     }
   }
 
