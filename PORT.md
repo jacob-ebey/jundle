@@ -26,6 +26,7 @@ Config resolution:
 - Define per bundle: `{"process.env.NODE_ENV": "\"<mode>\"", ...bundle.define}`
   on **all** platforms.
 - Minify per bundle: `bundle.minify ?? (mode == "production")`.
+  Codegen prints `pretty` in development mode, `compact` otherwise.
 - Source maps per bundle: `bundle.sourceMaps ?? (platform=="browser" ? false : output.sourceMaps ?? true)`.
 - `outDir` per bundle resolved against root; output dir default `dist`.
 - Treeshake: `false` disables; object enables with optional

@@ -11258,7 +11258,7 @@ fn emitChunk(chunk_index: usize) BuildError!EmitResult {
             }
             const result = generateCode(tree, .{
                 .minify = true,
-                .format = .compact,
+                .format = if (config.mode == .development) .pretty else .compact,
                 .quotes = .shortest,
                 .source_map = if (ctx.source_maps == .off) null else .{
                     .file = ctx.chunk_name,

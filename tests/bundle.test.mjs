@@ -202,6 +202,31 @@ test("mode defines NODE_ENV and a bundle define overrides it", async (t) => {
   });
 });
 
+test("development mode prints pretty code", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js":
+      "export function greet(name) {\n" +
+      '  const message = "hi " + name;\n' +
+      "  return message;\n" +
+      "}\n" +
+      'export const out = greet("x");\n',
+  });
+
+  // Act
+  const dev = await buildMain(root, { mode: "development" });
+  const devCode = readChunk(root, dev, entryChunk(dev));
+  const prod = await buildMain(root, {
+    mode: "production",
+    output: { dir: "dist-prod" },
+  });
+  const prodCode = readChunk(root, prod, entryChunk(prod));
+
+  // Assert
+  assert.ok(devCode.includes("\n  return message;"));
+  assert.ok(!prodCode.includes("\n  return"));
+});
+
 test("CLI --mode overrides the config mode", async (t) => {
   // Arrange
   const root = makeProject(t, {
