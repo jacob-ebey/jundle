@@ -13,9 +13,6 @@ export default defineConfig({
       graph: {
         resolution: {
           context: "react-client",
-          alias: {
-            "react-dom/client$": "react-dom/profiling",
-          },
         },
       },
     },

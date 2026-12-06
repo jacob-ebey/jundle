@@ -9,9 +9,9 @@ import build from "#router-remix";
 const router = createRouter({
   middleware: [
     compression({
-      filterMediaType: (contentType) =>
-        !contentType.match(/\btext\/html\b/) &&
-        !contentType.match(/\btext\/x-component\b/),
+      // filterMediaType: (contentType) =>
+      //   !contentType.match(/\btext\/html\b/) &&
+      //   !contentType.match(/\btext\/x-component\b/),
     }),
     staticFiles("./dist/browser"),
   ],

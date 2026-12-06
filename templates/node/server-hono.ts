@@ -8,8 +8,8 @@ import build from "#router-hono";
 const app = new Hono();
 app.use(
   compress({
-    contentTypeFilter: (contentType) =>
-      !contentType.match(/\btext\/html\b/) && !contentType.match(/\btext\/x-component\b/),
+    // contentTypeFilter: (contentType) =>
+    //   !contentType.match(/\btext\/html\b/) && !contentType.match(/\btext\/x-component\b/),
   }),
 );
 app.use(

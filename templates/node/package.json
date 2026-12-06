@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "imports": {
+    "#components/*.actions": "./src/components/*.actions.ts",
     "#components/*": "./src/components/*.tsx",
     "#router-hono": {
       "types": "./src/router-hono.tsx",
