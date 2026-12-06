@@ -13,10 +13,7 @@ type CounterProps = {
 
 export function Counter({ countReducer, initialCount }: CounterProps) {
   return (
-    <ErrorBoundary
-      resetKeys={[location]}
-      fallback={<p>Oops, did the counter go above 6?</p>}
-    >
+    <ErrorBoundary fallback={<p>Oops, did the counter go above 6?</p>}>
       <CounterImp countReducer={countReducer} initialCount={initialCount} />
     </ErrorBoundary>
   );

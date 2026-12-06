@@ -15,10 +15,14 @@ const app = new Hono()
   .use(csrf())
   .use(reactActions(), reactRenderer(Document), async (c, next) => {
     const nonce = crypto.randomUUID();
-    c.set(
-      "csp",
-      `script-src 'self' 'nonce-${nonce}'; style-src 'self' 'nonce-${nonce}' https://fonts.googleapis.com; font-src 'self' 'nonce-${nonce}' https://fonts.gstatic.com`,
-    );
+    const isDev = process.env.NODE_ENV === "development";
+    const csp = [
+      `script-src 'self' 'nonce-${nonce}'${isDev ? " 'unsafe-eval'" : ""}`,
+      `style-src 'self' 'nonce-${nonce}' https://fonts.googleapis.com`,
+      `font-src 'self' https://fonts.gstatic.com`,
+    ].join("; ");
+
+    c.set("csp", csp);
     c.set("nonce", nonce);
     await next();
   });

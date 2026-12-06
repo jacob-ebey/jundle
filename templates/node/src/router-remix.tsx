@@ -15,12 +15,21 @@ import { Document } from "./components/document.tsx";
 import { About } from "./routes/about.tsx";
 import { Home } from "./routes/home.tsx";
 
+console.log(process.env.NODE_ENV);
+
 const router = createRouter({
   middleware: [
     (c, next) => {
       const nonce = crypto.randomUUID();
+      const isDev = process.env.NODE_ENV === "development";
+      const csp = [
+        `script-src 'self' 'nonce-${nonce}'${isDev ? " 'unsafe-eval'" : ""}`,
+        `style-src 'self' 'nonce-${nonce}' https://fonts.googleapis.com`,
+        `font-src 'self' https://fonts.gstatic.com`,
+      ].join("; ");
+
       c.set(ReactSecurityPolicy, {
-        csp: `script-src 'self' 'nonce-${nonce}'; style-src 'self' 'nonce-${nonce}' https://fonts.googleapis.com; font-src 'self' 'nonce-${nonce}' https://fonts.gstatic.com`,
+        csp,
         nonce,
       });
       return next();
