@@ -1,8 +1,9 @@
+import { tailwindcss } from "@jundle/tailwindcss";
 import { defineConfig } from "jundle";
 import { cjsToEsm } from "jundle/plugins/cjs-to-esm";
 import { react } from "jundle/plugins/react";
 
-const externals = ["@hono/node-server", "hono", "..."];
+const externals = ["@hono/node-server", "hono", "remix", "..."];
 
 export default defineConfig({
   clientBundle: "browser",
@@ -19,7 +20,7 @@ export default defineConfig({
       },
     },
     node: {
-      entries: ["./src/server.tsx"],
+      entries: ["./src/router-hono.tsx", "./src/router-remix.tsx"],
       graph: {
         resolution: {
           conditions: ["react-server", "..."],
@@ -35,5 +36,5 @@ export default defineConfig({
       },
     },
   },
-  plugins: [cjsToEsm(), react()],
+  plugins: [cjsToEsm(), react(), tailwindcss()],
 });

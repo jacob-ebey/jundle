@@ -2,6 +2,8 @@ packages:
   - benches/*
   - packages/*
   - templates/*
+allowBuilds:
+  esbuild: false
 catalog:
   "@tsconfig/node-ts": "23.6.5"
   "@tsconfig/node26": "26.0.2"

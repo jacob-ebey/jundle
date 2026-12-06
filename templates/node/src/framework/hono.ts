@@ -1,7 +1,7 @@
 import type {} from "hono";
 import { createMiddleware } from "hono/factory";
 import type { ReactFormState } from "react-dom/client";
-import { renderLocation } from "./rsc.tsx";
+import { callAction, renderLocation, type CallActionResult } from "./rsc.tsx";
 
 declare module "hono" {
   interface ContextRenderer {
@@ -19,14 +19,30 @@ declare module "hono" {
   }
 }
 
+export function reactActions() {
+  return createMiddleware<{
+    Variables: {
+      callActionResult?: CallActionResult;
+    };
+  }>(async (c, next) => {
+    if (c.req.method === "POST") {
+      const callActionResult = await callAction(c.req.raw);
+      c.set("callActionResult", callActionResult);
+    }
+    return next();
+  });
+}
+
 export function reactRenderer() {
   return createMiddleware<{
     Variables: {
+      callActionResult?: CallActionResult;
       csp?: string;
       nonce?: string;
     };
   }>((c, next) => {
     c.setRenderer((root, { headers: headers_, ...options } = {}) => {
+      const callActionResult = c.get("callActionResult");
       const csp = c.get("csp");
       const nonce = c.get("nonce");
       const headers = new Headers(headers_);
@@ -34,7 +50,12 @@ export function reactRenderer() {
         headers.set("Content-Security-Policy", csp);
       }
 
-      return renderLocation(c.req.raw, root, { headers, nonce, ...options });
+      return renderLocation(c.req.raw, root, {
+        headers,
+        nonce,
+        ...callActionResult,
+        ...options,
+      });
     });
     return next();
   });

@@ -71,20 +71,16 @@ export type CallActionResult = {
   temporaryReferences?: unknown;
 };
 
-export async function callAction(
-  request: Request,
-): Promise<CallActionResult | undefined> {
+export async function callAction(request: Request): Promise<CallActionResult | undefined> {
   if (request.method !== "POST") return;
 
   const actionId = request.headers.get("X-Action-Id");
   const contentType = request.headers.get("Content-Type");
-  const isFormData =
-    contentType && contentType.match(/\bmultipart\/form-data\b/);
+  const isFormData = contentType && contentType.match(/\bmultipart\/form-data\b/);
   if (actionId) {
     try {
       const bodyPromise =
-        isFormData ||
-        contentType?.match(/\bapplication\/x-www-form-urlencoded\b/)
+        isFormData || contentType?.match(/\bapplication\/x-www-form-urlencoded\b/)
           ? request.formData()
           : request.text();
 
