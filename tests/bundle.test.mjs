@@ -265,6 +265,42 @@ test("development mode enables source maps by default on all platforms", async (
   assert.equal(entryChunk(devOff, "browser").mapFile, null);
 });
 
+test("source maps point back to the source file", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js":
+      "export function boom() {\n" +
+      '  throw new Error("oops");\n' +
+      "}\n",
+  });
+
+  // Act
+  const result = await build({
+    root,
+    mode: "development",
+    bundles: {
+      main: { entries: ["./src/index.js"], platform: "browser" },
+    },
+  });
+  const manifest = result.manifest.bundles.main;
+  const entry = path.join(root, manifest.outDir, entryChunk(result).file);
+  const run = spawnSync(
+    process.execPath,
+    [
+      "--enable-source-maps",
+      "-e",
+      `import(${JSON.stringify(pathToFileURL(entry).href)}).then((m) => {` +
+        " try { m.boom(); } catch (error) { console.log(error.stack); } });",
+    ],
+    { encoding: "utf8" },
+  );
+
+  // Assert
+  assert.equal(run.status, 0, run.stderr);
+  assert.ok(run.stdout.includes("src/index.js:2:"), run.stdout);
+  assert.ok(!run.stdout.includes("dist/main/src/index.js"), run.stdout);
+});
+
 test("CLI --mode overrides the config mode", async (t) => {
   // Arrange
   const root = makeProject(t, {

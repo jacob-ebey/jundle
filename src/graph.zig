@@ -7092,6 +7092,19 @@ fn serverModuleId(file: []const u8) []const u8 {
     return alloc().dupe(u8, &out) catch "00000000";
 }
 
+fn sourceMapSource(out_dir: []const u8, file: []const u8) []const u8 {
+    // Absolute paths, URLs, and virtual ids are already
+    // unambiguous; root-relative files need rebasing onto the
+    // map's directory.
+    if (std.mem.startsWith(u8, file, "/") or
+        std.mem.startsWith(u8, file, "\x00") or
+        std.mem.indexOf(u8, file, "://") != null)
+    {
+        return file;
+    }
+    return relativePath(out_dir, file);
+}
+
 fn relativePath(from_dir: []const u8, to_path: []const u8) []const u8 {
     // Both root-relative, `/`-separated. Simple common-prefix walk.
     var from_parts: std.ArrayList([]const u8) = .empty;
@@ -11217,6 +11230,7 @@ fn emitChunk(chunk_index: usize) BuildError!EmitResult {
     const EmitCtx = struct {
         chunk_index: usize,
         chunk_name: []const u8,
+        out_dir: []const u8,
         source_maps: @TypeOf(bundle.source_maps),
         minify: bool,
         modules: []const usize,
@@ -11262,7 +11276,14 @@ fn emitChunk(chunk_index: usize) BuildError!EmitResult {
                 .quotes = .shortest,
                 .source_map = if (ctx.source_maps == .off) null else .{
                     .file = ctx.chunk_name,
-                    .source_file_name = nodes.items[index].file,
+                    // Sources are root-relative; maps resolve
+                    // them against the map's own directory, so
+                    // emit the path from the bundle out dir
+                    // back to the source file.
+                    .source_file_name = sourceMapSource(
+                        ctx.out_dir,
+                        nodes.items[index].file,
+                    ),
                     .sources_content = module.source,
                 },
             }) catch |err| return oom(err);
@@ -11290,6 +11311,7 @@ fn emitChunk(chunk_index: usize) BuildError!EmitResult {
     const emit_ctx = EmitCtx{
         .chunk_index = chunk_index,
         .chunk_name = chunk.name,
+        .out_dir = bundle.out_dir,
         .source_maps = bundle.source_maps,
         .minify = bundle.minify,
         .modules = chunk.modules,
