@@ -2530,7 +2530,7 @@ fn prepareModule(
         }
     }
 
-    // JSX + namespace desugar + erasable check + semantic
+    // JSX + namespace desugar + semantic
     // analysis run here, on discovery workers, instead of on
     // the sequential DFS in buildParsedModule/linkModule; the
     // semantic model and records are then reused by linking,
@@ -2543,7 +2543,6 @@ fn prepareModule(
     var analysis_out: ?*Analysis = null;
     var link_plan_out: ?*LinkPlan = null;
     if (effective_type == .module) {
-        try checkErasableTree(file, source, tree);
         {
             const start = profile.begin();
             defer profile.end(.jsx, start);
@@ -3102,42 +3101,6 @@ fn directiveOf(tree: *ast.Tree, stmt: NodeIndex) ?Directive {
     return null;
 }
 
-/// Only erasable TypeScript syntax is supported (Jacob decision):
-/// enums, namespaces with bodies, and parameter properties are
-/// detailed errors, never downlevel transforms.
-fn checkErasable(index: usize, file: []const u8) BuildError!void {
-    const tree = modulePtr(index).?.tree.?;
-    const source = modulePtr(index).?.source;
-    return checkErasableTree(file, source, tree);
-}
-
-fn checkErasableTree(file: []const u8, source: []const u8, tree: *ast.Tree) BuildError!void {
-    const count = tree.nodes.len;
-    var i: usize = 0;
-    while (i < count) : (i += 1) {
-        const node_index: NodeIndex = @fromBackingInt(@intCast(i));
-        const what: ?[]const u8 = switch (tree.data(node_index)) {
-            // Ambient declarations erase: `declare enum`,
-            // `declare module "x" { ... }` (module augmentation),
-            // and `declare namespace` carry no runtime code.
-            .ts_enum_declaration => |decl| if (!decl.declare)
-                "enum declarations are not erasable TypeScript syntax"
-            else
-                null,
-            .ts_module_declaration => |decl| if (decl.body != .null and
-                !decl.declare and tree.data(decl.id) != .string_literal)
-                "namespace declarations with bodies are not erasable TypeScript syntax"
-            else
-                null,
-            .ts_parameter_property => "parameter properties are not erasable TypeScript syntax",
-            else => null,
-        };
-        if (what) |message| {
-            return failAt(file, source, tree.span(node_index), "{s}; rewrite it as erasable syntax (only erasableSyntaxOnly is supported).", .{message});
-        }
-    }
-}
-
 fn recordCssImport(importer: usize, target: usize, order: usize) BuildError!void {
     const assoc = try css_imports.getOrPut(importer);
     if (!assoc.found_existing) assoc.value_ptr.* = .empty;
@@ -3189,7 +3152,6 @@ fn buildParsedModule(
 ) BuildError!void {
     const tree = modulePtr(index).?.tree.?;
     if (!modulePtr(index).?.jsx_done) {
-        try checkErasable(index, file);
         // JSX + desugar always both run (PORT.md §10.4 fix).
         {
             const start = profile.begin();
@@ -11160,7 +11122,25 @@ fn emitChunk(chunk_index: usize) BuildError!EmitResult {
             {
                 const start = profile.begin();
                 defer profile.end(.strip_types, start);
-                transforms.stripTypes(tree) catch |err| return oom(err);
+                transforms.stripTypes(tree) catch |err| switch (err) {
+                    error.OutOfMemory => return oom(err),
+                    error.TransformFailed => {
+                        // Strip-types is the erasable-syntax gate:
+                        // surface its diagnostic (enum, namespace
+                        // with runtime code, parameter property).
+                        const diags = tree.diagnostics.items;
+                        if (diags.len > 0) {
+                            last_error = transforms.formatDiagnostic(
+                                alloc(),
+                                nodes.items[index].file,
+                                module.source,
+                                diags[diags.len - 1],
+                            ) catch "out of memory";
+                            return error.BuildFailed;
+                        }
+                        return oom(err);
+                    },
+                };
             }
             try expandPlaceholders(index, tree);
             if (ctx.minify) {

@@ -196,8 +196,9 @@ test("non-erasable TypeScript syntax fails with a located error", async (t) => {
   // Act / Assert
   await assert.rejects(buildMain(root), {
     message:
-      "src/colors.ts:1:1: enum declarations are not erasable TypeScript syntax; " +
-      "rewrite it as erasable syntax (only erasableSyntaxOnly is supported).",
+      "src/colors.ts:1:1: enum is not erasable syntax\n" +
+      "  help: only erasable TypeScript syntax is supported; " +
+      "use a plain object with `as const` instead of an enum",
   });
 });
 
