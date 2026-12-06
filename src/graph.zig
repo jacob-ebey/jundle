@@ -3117,8 +3117,15 @@ fn checkErasableTree(file: []const u8, source: []const u8, tree: *ast.Tree) Buil
     while (i < count) : (i += 1) {
         const node_index: NodeIndex = @fromBackingInt(@intCast(i));
         const what: ?[]const u8 = switch (tree.data(node_index)) {
-            .ts_enum_declaration => "enum declarations are not erasable TypeScript syntax",
-            .ts_module_declaration => |decl| if (decl.body != .null)
+            // Ambient declarations erase: `declare enum`,
+            // `declare module "x" { ... }` (module augmentation),
+            // and `declare namespace` carry no runtime code.
+            .ts_enum_declaration => |decl| if (!decl.declare)
+                "enum declarations are not erasable TypeScript syntax"
+            else
+                null,
+            .ts_module_declaration => |decl| if (decl.body != .null and
+                !decl.declare and tree.data(decl.id) != .string_literal)
                 "namespace declarations with bodies are not erasable TypeScript syntax"
             else
                 null,

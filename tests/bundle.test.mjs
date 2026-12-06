@@ -201,6 +201,30 @@ test("non-erasable TypeScript syntax fails with a located error", async (t) => {
   });
 });
 
+test("ambient module declarations erase like other type-only syntax", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js": 'export { out } from "./types.ts";\n',
+    "src/types.ts":
+      'declare module "hono" {\n' +
+      "  interface ContextRenderer {\n" +
+      "    (\n" +
+      "      root: unknown,\n" +
+      "      options?: { nonce?: string; status?: number },\n" +
+      "    ): Response | Promise<Response>;\n" +
+      "  }\n" +
+      "}\n" +
+      "export const out = 42;\n",
+  });
+
+  // Act
+  const result = await buildMain(root);
+  const entry = await importEntry(root, result);
+
+  // Assert
+  assert.equal(entry.out, 42);
+});
+
 test("JSX compiles to the automatic runtime", async (t) => {
   // Arrange
   const root = makeProject(t, {
