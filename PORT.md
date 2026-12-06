@@ -427,11 +427,18 @@ Client chunk for file: client-bundle modules of file, split-point
 preferred.
 
 Manifest virtual modules: reference targets classified by target
-context (client wins ties), deduped. ssr-manifest: id `/<clientChunk>`,
+context (client wins ties), deduped. In-place `"use server"` modules
+are also split points and manifest targets even when no client graph
+imports them (a server component may pass an action to a client
+component as a prop; React still serializes it through the server
+manifest, and the loader must resolve it from the chunk facade).
+ssr-manifest: id `/<clientChunk>`,
 loader imports SSR-equivalent chunk (same file, non-client bundle,
 client context, split-point preferred) else client chunk.
 server-functions-manifest: id serverModuleId, loader imports target
-chunk. Entries sorted by localeCompare; dynamicDeps appended;
+chunk. ssr-manifest also exports `serverReferenceExports` (server
+module id -> export names, no loaders) for the SSR consumer
+manifest's `serverModuleMap`. Entries sorted by localeCompare; dynamicDeps appended;
 body `export default {id: () => import(path)}; export const
 referenceExports = {id: [names]};` generated before naming, reanalyzed.
 

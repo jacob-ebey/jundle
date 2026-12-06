@@ -771,6 +771,11 @@ const Module = struct {
     imports: []const ImportRef = &.{},
     exports: []const ExportRef = &.{},
     client: bool = false,
+    /// In-place "use server" module in the server context:
+    /// addressable through the server-functions manifest even
+    /// when no client graph imports it (a server component may
+    /// pass its actions to a client component as props).
+    server: bool = false,
     split_point: bool = false,
     reference_target: ?usize = null,
     server_entry: bool = false,
@@ -2688,7 +2693,7 @@ fn loadAndTransform(
         source = "";
         effective_type = .empty;
     } else if (isManifestSpecifier(file)) {
-        source = "export default {};\nexport const referenceExports = {};\n";
+        source = "export default {};\nexport const referenceExports = {};\nexport const serverReferenceExports = {};\n";
         effective_type = .module;
     } else {
         // Native-first loading: plain files read directly in the
@@ -3268,6 +3273,11 @@ fn buildParsedModule(
         else
             null;
         if (ctx != null and server_ctx != null and std.mem.eql(u8, ctx.?, server_ctx.?)) {
+            // Addressable like a cross-context split point: the
+            // manifest loader must resolve its exports by name
+            // from the chunk facade.
+            modulePtr(index).?.server = true;
+            try markSplitPoint(index);
             try registerServerReferences(index);
             modulePtr(index).?.semantic = null;
             modulePtr(index).?.analysis = null;
@@ -9668,24 +9678,32 @@ fn referenceTargets() BuildError![]ReferenceTarget {
     var seen = std.AutoHashMap(usize, void).init(alloc());
     const client_ctx = if (bundleIndex(config.client_bundle)) |cb| contextFor(cb, null) else null;
     const server_ctx = if (bundleIndex(config.server_bundle)) |sb| contextFor(sb, null) else null;
-    for (nodes.items) |node| {
+    for (nodes.items, 0..) |node, index| {
         const module = switch (node.kind) {
             .module => |m| m,
             else => continue,
         };
         if (module.dropped) continue;
-        const target = module.reference_target orelse continue;
-        if (seen.contains(target)) continue;
-        try seen.put(target, {});
-        const target_node = nodes.items[target];
-        if (target_node.kind == .module and target_node.kind.module.dropped) continue;
-        const ctx = if (target_node.bundle) |b| contextFor(b, target_node.env) else null;
-        const is_client = ctx != null and client_ctx != null and
-            std.mem.eql(u8, ctx.?, client_ctx.?);
-        const is_server = ctx != null and server_ctx != null and
-            std.mem.eql(u8, ctx.?, server_ctx.?);
-        if (!is_client and !is_server) continue;
-        try list.append(alloc(), .{ .target = target, .is_client = is_client });
+        // Cross-context reference targets, plus in-place
+        // "use server" modules themselves.
+        const candidates = [_]?usize{
+            module.reference_target,
+            if (module.server) index else null,
+        };
+        for (candidates) |candidate| {
+            const target = candidate orelse continue;
+            if (seen.contains(target)) continue;
+            try seen.put(target, {});
+            const target_node = nodes.items[target];
+            if (target_node.kind == .module and target_node.kind.module.dropped) continue;
+            const ctx = if (target_node.bundle) |b| contextFor(b, target_node.env) else null;
+            const is_client = ctx != null and client_ctx != null and
+                std.mem.eql(u8, ctx.?, client_ctx.?);
+            const is_server = ctx != null and server_ctx != null and
+                std.mem.eql(u8, ctx.?, server_ctx.?);
+            if (!is_client and !is_server) continue;
+            try list.append(alloc(), .{ .target = target, .is_client = is_client });
+        }
     }
     return list.items;
 }
@@ -9695,7 +9713,10 @@ fn referenceTargets() BuildError![]ReferenceTarget {
 /// module's. ssr-manifest maps each client chunk's public id to a
 /// dynamic import of the SSR-equivalent chunk; server-functions-
 /// manifest maps each server module's obfuscated id to its chunk.
-/// Both also export `referenceExports`.
+/// Both also export `referenceExports`; ssr-manifest additionally
+/// exports `serverReferenceExports` (server module id -> export
+/// names, no loaders) so the SSR consumer manifest can resolve
+/// server references serialized into the flight payload.
 fn generateManifestModules() BuildError!void {
     const targets = try referenceTargets();
     for (chunks.items, 0..) |chunk, chunk_index| {
@@ -9811,6 +9832,45 @@ fn generateManifestModules() BuildError!void {
                 try writer.writeByte(']');
             }
             try writer.writeAll("};\n");
+            if (is_ssr) {
+                // Server reference metadata for the consumer
+                // manifest: ids and export names only.
+                const ServerEntry = struct {
+                    id: []const u8,
+                    names: []const []const u8,
+                };
+                var server_entries: std.ArrayList(ServerEntry) = .empty;
+                for (targets) |reference| {
+                    if (reference.is_client) continue;
+                    const id = serverModuleId(nodes.items[reference.target].file);
+                    var exists = false;
+                    for (server_entries.items) |existing| {
+                        if (std.mem.eql(u8, existing.id, id)) exists = true;
+                    }
+                    if (!exists) {
+                        try server_entries.append(alloc(), .{
+                            .id = id,
+                            .names = try exportNamesOf(reference.target),
+                        });
+                    }
+                }
+                std.mem.sort(ServerEntry, server_entries.items, {}, struct {
+                    fn lessThan(_: void, a: ServerEntry, b: ServerEntry) bool {
+                        return std.mem.order(u8, a.id, b.id) == .lt;
+                    }
+                }.lessThan);
+                try writer.writeAll("export const serverReferenceExports = {");
+                for (server_entries.items, 0..) |entry, i| {
+                    if (i > 0) try writer.writeAll(", ");
+                    try writer.print("{s}: [", .{try jsonStringLiteral(entry.id)});
+                    for (entry.names, 0..) |name, j| {
+                        if (j > 0) try writer.writeAll(", ");
+                        try writer.writeAll(try jsonStringLiteral(name));
+                    }
+                    try writer.writeByte(']');
+                }
+                try writer.writeAll("};\n");
+            }
 
             const tree = try alloc().create(ast.Tree);
             tree.* = parseTree(body.items, .{

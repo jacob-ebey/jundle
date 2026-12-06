@@ -281,7 +281,10 @@ test("RSC client and server references are registered", async (t) => {
       '"use server-entry";\n' +
       'import { Counter } from "./counter.js";\n' +
       'import { greet } from "./actions.js";\n' +
-      "export const page = () => [Counter, greet];\n",
+      'import serverFunctions, { referenceExports } from "jundle:server-functions-manifest";\n' +
+      'import { serverReferenceExports } from "jundle:ssr-manifest";\n' +
+      "export const page = () => [Counter, greet];\n" +
+      "export const serverManifest = { loaders: serverFunctions, referenceExports, serverReferenceExports };\n",
     "src/counter.js": '"use client";\nexport function Counter() { return "counter"; }\n',
     "src/actions.js": '"use server";\nexport async function greet() { return "hi"; }\n',
     "node_modules/react/package.json":
@@ -331,11 +334,16 @@ test("RSC client and server references are registered", async (t) => {
   });
   const server = await importEntry(root, result, "node");
   const [Counter, greet] = server.page();
+  const moduleId = greet.$$id.split("#")[0];
+  const loaded = await server.serverManifest.loaders[moduleId]?.();
 
   // Assert
   assert.match(Counter.$$id, /#Counter$/);
   assert.match(greet.$$id, /#greet$/);
   assert.equal(await greet(), "hi");
+  assert.deepEqual(server.serverManifest.referenceExports[moduleId], ["greet"]);
+  assert.deepEqual(server.serverManifest.serverReferenceExports[moduleId], ["greet"]);
+  assert.equal(loaded?.greet, greet);
 });
 
 test("async plugin resolve and load hooks are awaited", async (t) => {
