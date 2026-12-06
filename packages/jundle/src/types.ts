@@ -76,7 +76,8 @@ export type BundleConfig = {
   outDir?: string;
   /**
    * Source maps for this bundle. Overrides `output.sourceMaps`.
-   * Defaults to off for browser-platform bundles, on otherwise.
+   * Defaults to on in development mode for all platforms; in
+   * production, off for browser-platform bundles and on otherwise.
    */
   sourceMaps?: boolean | "inline";
   /**
@@ -106,8 +107,9 @@ export type OutputConfig = {
   format?: "esm";
   /**
    * Source maps: `true` writes an external `.map` file per chunk,
-   * `"inline"` embeds the map, `false` disables them. On by default,
-   * except browser-platform bundles default to off; a bundle's own
+   * `"inline"` embeds the map, `false` disables them. On by default
+   * in development mode for all platforms; in production,
+   * browser-platform bundles default to off. A bundle's own
    * `sourceMaps` overrides this.
    */
   sourceMaps?: boolean | "inline";
@@ -118,8 +120,10 @@ export type OutputConfig = {
 export type JundleConfig = {
   /**
    * Build mode. Defines `process.env.NODE_ENV` as the mode
-   * (unless a bundle `define` overrides it) and sets the
-   * per-bundle `minify` default: on for production, off for
+   * (unless a bundle `define` overrides it), sets the
+   * per-bundle `minify` default (on for production, off for
+   * development), prints pretty code in development, and
+   * enables source maps by default on all platforms in
    * development. Defaults to `"production"`. The CLI
    * `--mode` flag overrides this value.
    */

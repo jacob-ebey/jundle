@@ -27,7 +27,8 @@ Config resolution:
   on **all** platforms.
 - Minify per bundle: `bundle.minify ?? (mode == "production")`.
   Codegen prints `pretty` in development mode, `compact` otherwise.
-- Source maps per bundle: `bundle.sourceMaps ?? (platform=="browser" ? false : output.sourceMaps ?? true)`.
+- Source maps per bundle: `bundle.sourceMaps ?? output.sourceMaps ??
+  (mode == "development" || platform != "browser")`.
 - `outDir` per bundle resolved against root; output dir default `dist`.
 - Treeshake: `false` disables; object enables with optional
   `moduleSideEffects`; otherwise enabled.

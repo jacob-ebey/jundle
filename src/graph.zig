@@ -604,10 +604,10 @@ fn parseConfig(root: Json) BuildError!Config {
                     .inline_
                 else
                     .on
-            else if (platform == .browser)
-                .off
+            else if (mode == .development or platform != .browser)
+                .on
             else
-                .on;
+                .off;
 
         try bundles.append(alloc(), .{
             .name = name,

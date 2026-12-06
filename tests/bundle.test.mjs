@@ -227,6 +227,44 @@ test("development mode prints pretty code", async (t) => {
   assert.ok(!prodCode.includes("\n  return"));
 });
 
+test("development mode enables source maps by default on all platforms", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js": "export const out = 1;\n",
+  });
+  const bundles = {
+    browser: { entries: ["./src/index.js"], platform: "browser" },
+    cloudflare: { entries: ["./src/index.js"], platform: "cloudflare" },
+    neutral: { entries: ["./src/index.js"], platform: "neutral" },
+    node: { entries: ["./src/index.js"], platform: "node" },
+  };
+
+  // Act
+  const dev = await build({ root, mode: "development", bundles });
+  const prod = await build({
+    root,
+    mode: "production",
+    output: { dir: "dist-prod" },
+    bundles,
+  });
+  const devOff = await build({
+    root,
+    mode: "development",
+    output: { dir: "dist-dev-off" },
+    bundles: {
+      browser: { ...bundles.browser, sourceMaps: false },
+    },
+  });
+
+  // Assert
+  for (const bundle of Object.keys(bundles)) {
+    assert.notEqual(entryChunk(dev, bundle).mapFile, null, bundle);
+  }
+  assert.equal(entryChunk(prod, "browser").mapFile, null);
+  assert.notEqual(entryChunk(prod, "node").mapFile, null);
+  assert.equal(entryChunk(devOff, "browser").mapFile, null);
+});
+
 test("CLI --mode overrides the config mode", async (t) => {
   // Arrange
   const root = makeProject(t, {
