@@ -6,7 +6,6 @@ const result = await build({
     browser: {
       entries: ["./src/index.jsx"],
       platform: "browser",
-      sourceMaps: true,
       graph: {
         resolution: {
           extensions: [".js", ".jsx", ".json", ".node"],

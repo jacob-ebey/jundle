@@ -4,7 +4,7 @@
     "@tsconfig/node-ts/tsconfig.json",
   ],
   "compilerOptions": {
-    "lib": ["DOM", "ES2024"],
+    "lib": ["DOM", "DOM.Iterable", "ES2024"],
     "jsx": "react-jsx",
   },
 }

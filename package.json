@@ -7,5 +7,9 @@
     "build:all-targets": "node scripts/build-native.mjs --all",
     "test": "pnpm run build && node --test \"tests/*.test.mjs\"",
     "profile": "node scripts/profile.mjs"
+  },
+  "devDependencies": {
+    "oxfmt": "catalog:",
+    "oxlint": "catalog:"
   }
 }

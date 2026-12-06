@@ -12,7 +12,7 @@ import {
 } from "react-server-dom-jundle/client";
 import { rscStream } from "rsc-html-stream/client";
 
-import type { Payload } from "./rsc.tsx";
+import type { Payload } from "./framework/rsc.tsx";
 
 let setPayloadPromise: (payloadPromise: Promise<Payload>) => void;
 

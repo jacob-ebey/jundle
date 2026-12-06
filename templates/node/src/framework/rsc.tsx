@@ -1,5 +1,6 @@
 import type { ReactFormState } from "react-dom/client";
 import {
+  createTemporaryReferenceSet,
   decodeAction,
   decodeFormState,
   decodeReply,
@@ -64,32 +65,37 @@ export async function renderLocation(
   });
 }
 
-export async function callAction(request: Request): Promise<
-  | {
-      action?: Promise<unknown>;
-      formState?: ReactFormState;
-    }
-  | undefined
-> {
+export type CallActionResult = {
+  action?: Promise<unknown>;
+  formState?: ReactFormState;
+  temporaryReferences?: unknown;
+};
+
+export async function callAction(
+  request: Request,
+): Promise<CallActionResult | undefined> {
   if (request.method !== "POST") return;
 
   const actionId = request.headers.get("X-Action-Id");
   const contentType = request.headers.get("Content-Type");
-  const isFormData = contentType && contentType.match(/\bmultipart\/form-data\b/);
+  const isFormData =
+    contentType && contentType.match(/\bmultipart\/form-data\b/);
   if (actionId) {
     try {
       const bodyPromise =
-        isFormData || contentType?.match(/\bapplication\/x-www-form-urlencoded\b/)
+        isFormData ||
+        contentType?.match(/\bapplication\/x-www-form-urlencoded\b/)
           ? request.formData()
           : request.text();
 
+      const temporaryReferences = createTemporaryReferenceSet();
       const [func, args] = await Promise.all([
         loadServerFunction(actionId),
-        bodyPromise.then((body) => decodeReply(body)),
+        bodyPromise.then((body) => decodeReply(body, { temporaryReferences })),
       ]);
       const action = func(...args);
       await action.catch(() => {});
-      return { action };
+      return { action, temporaryReferences };
     } catch (reason) {
       return { action: Promise.reject(reason) };
     }

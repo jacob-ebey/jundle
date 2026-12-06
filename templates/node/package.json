@@ -9,15 +9,9 @@
     }
   },
   "scripts": {
-    "build": "node build.js"
+    "build": "jundle"
   },
   "dependencies": {
-    "react": "catalog:",
-    "react-dom": "catalog:",
-    "react-server-dom-jundle": "catalog:",
-    "rsc-html-stream": "catalog:",
-    "client-only": "catalog:",
-    "server-only": "catalog:",
     "hono": "catalog:",
     "@hono/node-server": "catalog:"
   },
@@ -28,6 +22,12 @@
     "@types/react": "catalog:",
     "@types/react-dom": "catalog:",
     "jundle": "workspace:*",
+    "react": "catalog:",
+    "react-dom": "catalog:",
+    "react-server-dom-jundle": "catalog:",
+    "rsc-html-stream": "catalog:",
+    "client-only": "catalog:",
+    "server-only": "catalog:",
     "typescript": "catalog:"
   }
 }
