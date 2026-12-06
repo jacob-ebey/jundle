@@ -111,9 +111,10 @@ export function logBuildResult(
       }
 
       if (isBrowser(name)) {
-        // One line per "use client" module (split-point chunks serving
-        // a server entry), sized by what it adds beyond the entries'
-        // static closure — shared deps are already counted above.
+        // One line per "use client" chunk (split-point chunks serving
+        // a server entry; components with the same server-entry usage
+        // merge into one chunk), sized by what it adds beyond the
+        // entries' static closure — shared deps are counted above.
         const entryChunkIds = new Set(
           closure(bundle, entries).map((c) => c.id),
         );
@@ -131,7 +132,9 @@ export function logBuildResult(
           size = add(size, cssSize(cssIds));
           rows.push({
             bundle: name,
-            entry: label(chunk.id),
+            entry: chunk.id.startsWith("client-group:")
+              ? chunk.file
+              : label(chunk.id),
             chunks: chunks.length,
             size: kb(size.raw),
             gzip: `${kb(size.gzip)} gzip`,

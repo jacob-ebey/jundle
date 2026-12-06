@@ -254,7 +254,12 @@ marked. processAllExports: every named export (incl. type-only),
 star/namespace → markAllExports(from). processStmt: referenced import
 bindings mark target exports (namespace narrowing), local bindings
 mark declaring statements, dynamic imports keep+mark target with
-narrowing.
+narrowing. `"use client"` split points seed the module live but NOT
+all exports — they are not entry points. A live export of a generated
+reference module propagates to every same-file split-point copy
+(client bundle + SSR); a namespace-proxy export marks all. Facades
+and manifest `referenceExports` carry only live exports (merged
+client chunks union names per chunk id).
 
 Narrowing: namespaceUsedExports — member-access only, else all;
 computed string literal ok, write to binding escapes, `ns.foo=1` uses
@@ -299,7 +304,12 @@ client-entry nodes (naming only).
 
 Per bundle: modules = module-kind nodes of bundle. Roots = entries,
 split points, dynamic targets (reference-followed). Server-entry
-markers are NOT roots. Adjacency static only, reference-followed,
+markers are NOT roots. `"use client"` split points with a non-empty
+client-entry-point set merge into one root per server-entry signature
+(chunk id `client-group:<sorted server entries>`, named `client-<hash>.js`),
+in both the client bundle and SSR graphs; server actions, dynamic
+targets, entries, and client components no server entry reaches keep
+individual roots. Adjacency static only, reference-followed,
 intra-bundle, duplicates/self-edges preserved, import order.
 Kosaraju SCCs iterative, exact DFS orders (member order observable);
 SCC list importers-first; static cycle = one SCC = one chunk.

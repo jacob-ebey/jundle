@@ -529,6 +529,117 @@ test("RSC client and server references are registered", async (t) => {
   assert.equal(loaded?.greet, greet);
 });
 
+test("client components merge into chunks by server-entry usage", async (t) => {
+  // Arrange: X and Y are used by both pages, Z only by page A,
+  // Dyn is dynamically imported by page A, and the orphans are
+  // only reachable from the client entry.
+  const root = makeProject(t, {
+    "src/page-a.js":
+      '"use server-entry";\n' +
+      'import { X } from "./x.js";\n' +
+      'import { Y } from "./y.js";\n' +
+      'import { Z } from "./z.js";\n' +
+      "export const page = () => [X, Y, Z];\n" +
+      'export const loadDyn = () => import("./dyn.js");\n',
+    "src/page-b.js":
+      '"use server-entry";\n' +
+      'import { X } from "./x.js";\n' +
+      'import { Y } from "./y.js";\n' +
+      "export const page = () => [X, Y];\n",
+    "src/browser.js":
+      'import { OrphanA } from "./orphan-a.js";\n' +
+      'import { OrphanB } from "./orphan-b.js";\n' +
+      "export const orphans = [OrphanA, OrphanB];\n",
+    "src/shared.js": 'export const shared = "shared";\n',
+    "src/x.js":
+      '"use client";\nimport { shared } from "./shared.js";\n' +
+      "export function X() { return shared; }\n" +
+      'export const unusedX = "UNUSED_X_MARKER";\n', 
+    "src/y.js": '"use client";\nexport function Y() { return "y"; }\n',
+    "src/z.js":
+      '"use client";\nimport { shared } from "./shared.js";\n' +
+      "export function Z() { return shared; }\n",
+    "src/dyn.js":
+      '"use client";\nexport function Dyn() { return "dyn"; }\n' +
+      'export const unusedDyn = "UNUSED_DYN_MARKER";\n',
+    "src/orphan-a.js":
+      '"use client";\nexport function OrphanA() { return "a"; }\n',
+    "src/orphan-b.js":
+      '"use client";\nexport function OrphanB() { return "b"; }\n',
+    "node_modules/react/package.json":
+      '{"name":"react","type":"module","exports":{".":"./index.js","./jsx-runtime":"./jsx-runtime.js"}}',
+    "node_modules/react/index.js":
+      "export const createElement = (type, props, ...children) => ({ type, props, children });\n",
+    "node_modules/react/jsx-runtime.js":
+      "export function jsx(type, props) { return { type, props }; }\n" +
+      "export const jsxs = jsx;\n" +
+      'export const Fragment = "fragment";\n',
+    "node_modules/react-dom/package.json":
+      '{"name":"react-dom","type":"module","exports":{".":"./index.js"}}',
+    "node_modules/react-dom/index.js":
+      "export function preinit() {}\n" +
+      "export function preload() {}\n" +
+      "export function preinitModule() {}\n" +
+      "export function preloadModule() {}\n",
+    "node_modules/react-server-dom-jundle/package.json":
+      '{"name":"react-server-dom-jundle","type":"module","exports":{".":"./index.js","./server":"./server.js","./client":"./client.js"}}',
+    "node_modules/react-server-dom-jundle/index.js": "export {};\n",
+    "node_modules/react-server-dom-jundle/server.js":
+      "export function registerClientReference(ref, id, name) { ref.$$id = id + '#' + name; return ref; }\n" +
+      "export function createClientModuleProxy(id) { return { $$proxy: id }; }\n" +
+      "export function registerServerReference(fn, id, name) { fn.$$id = id + '#' + name; return fn; }\n",
+    "node_modules/react-server-dom-jundle/client.js":
+      "export function createServerReference(id) { const f = async () => id; f.$$id = id; return f; }\n" +
+      'export function useNonce() { return "test-nonce"; }\n' +
+      "export function setCallServer() {}\n",
+  });
+
+  // Act
+  const result = await build({
+    root,
+    clientBundle: "browser",
+    serverBundle: "node",
+    bundles: {
+      browser: {
+        entries: ["./src/browser.js"],
+        graph: { resolution: { context: "react-client" } },
+      },
+      node: {
+        entries: ["./src/page-a.js", "./src/page-b.js"],
+        graph: {
+          resolution: { conditions: ["react-server", "..."], context: "react-server" },
+          environments: { "react-client": { context: "react-client" } },
+        },
+      },
+    },
+    plugins: [react()],
+  });
+  const chunkOf = (bundle, file) =>
+    result.manifest.bundles[bundle].chunks.find((chunk) =>
+      chunk.modules.some((module) => module.endsWith(file)),
+    );
+
+  // Assert: same-signature components share a chunk in both the
+  // client bundle and the SSR graph; different signatures,
+  // dynamic targets, and orphans stay separate.
+  assert.equal(chunkOf("browser", "src/x.js"), chunkOf("browser", "src/y.js"));
+  assert.notEqual(chunkOf("browser", "src/x.js"), chunkOf("browser", "src/z.js"));
+  assert.notEqual(chunkOf("browser", "src/z.js"), chunkOf("browser", "src/dyn.js"));
+  // Orphans imported directly by the client entry are ordinary
+  // modules in its chunk, not split points.
+  assert.equal(chunkOf("browser", "src/orphan-a.js").isEntry, true);
+  assert.equal(chunkOf("browser", "src/orphan-b.js").isEntry, true);
+  assert.equal(chunkOf("node", "src/x.js"), chunkOf("node", "src/y.js"));
+  assert.notEqual(chunkOf("node", "src/x.js"), chunkOf("node", "src/z.js"));
+  // "use client" modules are not entry points: unreferenced
+  // exports tree-shake away, while a dynamically imported
+  // module keeps its exports (usage cannot be tracked).
+  const groupCode = readChunk(root, result, chunkOf("browser", "src/x.js"), "browser");
+  const dynCode = readChunk(root, result, chunkOf("browser", "src/dyn.js"), "browser");
+  assert.equal(groupCode.includes("UNUSED_X_MARKER"), false);
+  assert.equal(dynCode.includes("UNUSED_DYN_MARKER"), true);
+});
+
 test("async plugin resolve and load hooks are awaited", async (t) => {
   // Arrange
   const root = makeProject(t, {

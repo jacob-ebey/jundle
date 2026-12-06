@@ -837,6 +837,9 @@ const Module = struct {
 /// Tagged owner (PORT.md §10.14): never stringly-typed.
 const Owner = union(enum) {
     module: usize,
+    /// A merged "use client" chunk group, keyed by the sorted
+    /// server-entry signature its members share.
+    group: []const u8,
     client_association: usize, // server-entry node index
 };
 
@@ -6201,6 +6204,25 @@ const ConcurrentSuffixMap = struct {
 /// leftovers from a stopped shake are dropped, never run
 /// against a later build's state. Backed by page_allocator:
 /// the list itself outlives builds, bump memory does not.
+/// Live-export snapshot from the last shake, for facades and
+/// manifest metadata after elimination. Empty when tree-shaking
+/// is off (everything is live).
+var shake_live_exports: []std.atomic.Value(?*ConcurrentStringSet) = &.{};
+var shake_live_all_exports: []bool = &.{};
+/// Same-file split-point siblings by file, built before the
+/// shake worklist so reference-export liveness can propagate
+/// to every copy (client bundle + SSR graph).
+var split_siblings: std.StringHashMap([]const usize) = undefined;
+var split_siblings_ready = false;
+
+fn isLiveExportName(index: usize, name: []const u8) bool {
+    if (shake_live_all_exports.len == 0) return true;
+    if (index >= shake_live_all_exports.len) return true;
+    if (shake_live_all_exports[index]) return true;
+    const set = shake_live_exports[index].load(.acquire) orelse return false;
+    return set.contains(name);
+}
+
 threadlocal var shake_overflow: std.ArrayList(Shake.Work) = .empty;
 threadlocal var shake_overflow_owner: u64 = 0;
 var shake_generation: std.atomic.Value(u64) = .init(0);
@@ -6447,6 +6469,25 @@ fn shake() BuildError!void {
         state.live_stmts[i] = .init(null);
     }
     try state.initWork(node_count);
+    shake_live_exports = &.{};
+    shake_live_all_exports = &.{};
+    {
+        var lists = std.StringHashMap(std.ArrayList(usize)).init(alloc());
+        for (nodes.items, 0..) |node, index| {
+            if (node.kind != .module) continue;
+            if (!node.kind.module.split_point) continue;
+            if (node.kind.module.dropped) continue;
+            const entry = try lists.getOrPut(node.file);
+            if (!entry.found_existing) entry.value_ptr.* = .empty;
+            try entry.value_ptr.append(alloc(), index);
+        }
+        split_siblings = std.StringHashMap([]const usize).init(alloc());
+        var it = lists.iterator();
+        while (it.next()) |entry| {
+            try split_siblings.put(entry.key_ptr.*, entry.value_ptr.items);
+        }
+        split_siblings_ready = true;
+    }
 
     // Seeds: bundle entries and server entries, all exports live.
     for (config.bundles) |*bundle| {
@@ -6462,8 +6503,11 @@ fn shake() BuildError!void {
         }
     }
     // Split points are chunk roots referenced by no graph edge (a
-    // "use client" module's client-bundle copy), so they seed live
-    // with all exports: the entry-point interface precision trade.
+    // "use client" module's client-bundle copy), so the module
+    // seeds live. But "use client" modules are not entry points:
+    // their exports go live only when referenced (directly, via
+    // the generated reference module, or by an untracked dynamic
+    // import), so unreferenced exports tree-shake away.
     for (nodes.items, 0..) |node, index| {
         const module = switch (node.kind) {
             .module => |m| m,
@@ -6472,7 +6516,7 @@ fn shake() BuildError!void {
         if (!module.split_point) continue;
         state.keep_modules[index].store(true, .release);
         try state.markModule(index);
-        try state.markAllExports(index);
+        if (!module.client) try state.markAllExports(index);
     }
 
     // CSS assets reachable from entries/server entries seed
@@ -6513,6 +6557,11 @@ fn shake() BuildError!void {
             last_error = state.first_message;
             return err;
         }
+    }
+    shake_live_exports = state.live_exports;
+    shake_live_all_exports = try alloc().alloc(bool, node_count);
+    for (0..node_count) |i| {
+        shake_live_all_exports[i] = state.live_all_exports[i].load(.acquire);
     }
 
     // Decide drops up front so elimination can remove imports of
@@ -6613,7 +6662,35 @@ fn processModule(state: *Shake, index: usize) BuildError!void {
 }
 
 fn processExport(state: *Shake, index: usize, name: []const u8) BuildError!void {
-    if (modulePtr(index) == null) return;
+    const module = modulePtr(index) orelse return;
+    // A live export of a generated reference module makes the
+    // same export live on every same-file split-point copy
+    // (client bundle + SSR graph). A name the target does not
+    // export is a namespace proxy: usage is untracked, so all
+    // exports go live.
+    if (module.reference_target) |target| {
+        if (split_siblings_ready) {
+            if (split_siblings.get(nodes.items[target].file)) |siblings| {
+                var known = false;
+                var has_star = false;
+                for (targetExports(target)) |ref| {
+                    if (ref.type_only) continue;
+                    if (ref.kind == .star) has_star = true;
+                    if (ref.name) |ref_name| {
+                        if (std.mem.eql(u8, ref_name, name)) known = true;
+                    }
+                }
+                for (siblings) |sibling| {
+                    state.keep_modules[sibling].store(true, .release);
+                    if (known or has_star) {
+                        try state.markExport(sibling, name);
+                    } else {
+                        try state.markAllExports(sibling);
+                    }
+                }
+            }
+        }
+    }
     const analysis = (try getAnalysis(index)) orelse return;
     const resolved = (try resolveExport(index, name)) orelse return;
     // Every hop is a live export of its module, so elimination
@@ -7339,6 +7416,52 @@ fn chunkBundle(
         }
     }
 
+    // "use client" split points merge into one chunk per
+    // server-entry signature: components used by exactly the
+    // same server-entry graphs share a chunk root. Server
+    // actions, dynamic-import targets, entries, and client
+    // components no server entry reaches keep individual roots.
+    // A dynamic import in any graph (e.g. a server entry
+    // dynamically importing a client component) is a lazy
+    // boundary for every same-file copy, not just the graph
+    // containing the import.
+    var dynamic_files = std.StringHashMap(void).init(alloc());
+    for (nodes.items) |node| {
+        if (node.kind != .module) continue;
+        for (node.kind.module.imports) |ref| {
+            if (ref.kind != .dynamic) continue;
+            const target = followReference(ref.target);
+            try dynamic_files.put(nodes.items[target].file, {});
+            if (modulePtr(ref.target)) |target_module| {
+                if (target_module.reference_target) |split| {
+                    try dynamic_files.put(nodes.items[split].file, {});
+                }
+            }
+        }
+    }
+    var client_group = std.AutoHashMap(usize, []const u8).init(alloc());
+    for (modules.items) |index| {
+        const module = modulePtr(index).?;
+        if (!module.split_point or !module.client) continue;
+        if (entries.contains(index) or dynamic_targets.contains(index)) continue;
+        if (dynamic_files.contains(nodes.items[index].file)) continue;
+        const ceps = client_entry_points.get(index) orelse continue;
+        if (ceps.len == 0) continue;
+        var cep_keys: std.ArrayList([]const u8) = .empty;
+        for (ceps) |cep| try cep_keys.append(alloc(), nodes.items[cep].key);
+        std.mem.sort([]const u8, cep_keys.items, {}, struct {
+            fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.order(u8, a, b) == .lt;
+            }
+        }.lessThan);
+        const group_id = try std.fmt.allocPrint(
+            alloc(),
+            "client-group:{s}",
+            .{try std.mem.join(alloc(), "|", cep_keys.items)},
+        );
+        try client_group.put(index, group_id);
+    }
+
     // Forward/reverse static adjacency, intra-bundle, duplicates
     // and self-edges preserved in import order.
     const count = modules.items.len;
@@ -7405,28 +7528,47 @@ fn chunkBundle(
             }
         }
         const owners = &scc_owners[scc_index];
-        var real_owners: std.ArrayList(usize) = .empty;
+        var real_owners: std.ArrayList([]const u8) = .empty;
         for (owners.items) |owner| {
             switch (owner) {
-                .module => |owner_index| try real_owners.append(alloc(), owner_index),
+                .module => |owner_index| try real_owners.append(
+                    alloc(),
+                    nodes.items[owner_index].key,
+                ),
+                .group => |group_id| try real_owners.append(alloc(), group_id),
                 .client_association => {},
             }
         }
+        // The root owner: a grouped client split point roots its
+        // signature group's chunk, but an entry/dynamic/other
+        // root in the same SCC wins over the group.
+        var root_owner: ?Owner = null;
+        for (roots.items) |root| {
+            const owner: Owner = if (client_group.get(root)) |group_id|
+                .{ .group = group_id }
+            else
+                .{ .module = root };
+            if (root_owner == null) root_owner = owner;
+            if (owner == .module) {
+                root_owner = owner;
+                break;
+            }
+        }
         var chunk_id: []const u8 = undefined;
-        if (roots.items.len > 0) {
-            chunk_id = nodes.items[roots.items[0]].key;
-            try addOwner(owners, .{ .module = roots.items[0] });
+        if (root_owner) |owner| {
+            chunk_id = switch (owner) {
+                .module => |owner_index| nodes.items[owner_index].key,
+                .group => |group_id| group_id,
+                .client_association => unreachable,
+            };
+            try addOwner(owners, owner);
         } else if (real_owners.items.len == 1) {
-            chunk_id = nodes.items[real_owners.items[0]].key;
+            chunk_id = real_owners.items[0];
         } else if (real_owners.items.len == 0) {
             chunk_id = nodes.items[modules.items[scc[0]]].key;
             try addOwner(owners, .{ .module = modules.items[scc[0]] });
         } else {
-            var owner_keys: std.ArrayList([]const u8) = .empty;
-            for (real_owners.items) |owner_index| {
-                try owner_keys.append(alloc(), nodes.items[owner_index].key);
-            }
-            std.mem.sort([]const u8, owner_keys.items, {}, struct {
+            std.mem.sort([]const u8, real_owners.items, {}, struct {
                 fn lessThan(_: void, a: []const u8, b: []const u8) bool {
                     return std.mem.order(u8, a, b) == .lt;
                 }
@@ -7434,7 +7576,7 @@ fn chunkBundle(
             chunk_id = try std.fmt.allocPrint(
                 alloc(),
                 "shared:{s}",
-                .{try std.mem.join(alloc(), ",", owner_keys.items)},
+                .{try std.mem.join(alloc(), ",", real_owners.items)},
             );
         }
         const builder_index = try ensureChunk(&builders, &builder_by_id, chunk_id);
@@ -7460,7 +7602,7 @@ fn chunkBundle(
                     &builders.items[builder_index].client_entry_points,
                     cep,
                 ),
-                .module => {},
+                .module, .group => {},
             }
         }
 
@@ -7468,8 +7610,8 @@ fn chunkBundle(
         // ownership boundary: only its own key (and its client
         // entry points) propagate forward.
         var propagate: std.ArrayList(Owner) = .empty;
-        if (roots.items.len > 0) {
-            try propagate.append(alloc(), .{ .module = roots.items[0] });
+        if (root_owner) |owner| {
+            try propagate.append(alloc(), owner);
         } else {
             for (owners.items) |owner| try propagate.append(alloc(), owner);
         }
@@ -7513,6 +7655,8 @@ fn chunkBundle(
             hashed = client_entries.contains(entry_index);
         } else if (std.mem.startsWith(u8, builder.id, "shared:")) {
             base_name = "shared";
+        } else if (std.mem.startsWith(u8, builder.id, "client-group:")) {
+            base_name = "client";
         } else {
             const file = nodes.items[builder.modules.items[0]].file;
             base_name = try replaceExt(file, "");
@@ -7567,7 +7711,14 @@ fn chunkBundle(
 
 fn addOwner(list: *std.ArrayList(Owner), owner: Owner) BuildError!void {
     for (list.items) |existing| {
-        if (std.meta.eql(existing, owner)) return;
+        const same = switch (existing) {
+            .module => |index| owner == .module and owner.module == index,
+            .group => |group_id| owner == .group and
+                std.mem.eql(u8, owner.group, group_id),
+            .client_association => |cep| owner == .client_association and
+                owner.client_association == cep,
+        };
+        if (same) return;
     }
     try list.append(alloc(), owner);
 }
@@ -9633,7 +9784,11 @@ fn computeFacades() BuildError!void {
                 if (target_chunk == chunk_index) continue;
                 if (modulePtr(target) == null) continue;
                 if (ref.kind == .dynamic) {
+                    // Only live exports: a tracked dynamic import
+                    // narrows usage; an untracked one marked all
+                    // exports live during shake.
                     for (try exportNamesOf(target)) |name| {
+                        if (!isLiveExportName(target, name)) continue;
                         try facadeAddExport(target_chunk, target, name, true);
                     }
                     continue;
@@ -9642,6 +9797,7 @@ fn computeFacades() BuildError!void {
                     if (binding.type_only) continue;
                     if (std.mem.eql(u8, binding.imported, "*")) {
                         for (try exportNamesOf(target)) |name| {
+                            if (!isLiveExportName(target, name)) continue;
                             try facadeAddExport(target_chunk, target, name, true);
                         }
                     } else {
@@ -9680,8 +9836,12 @@ fn computeFacades() BuildError!void {
         }
         if (chunk.is_split_point) {
             for (chunk.modules) |index| {
-                if (!modulePtr(index).?.split_point) continue;
+                const module = modulePtr(index).?;
+                if (!module.split_point) continue;
                 for (try exportNamesOf(index)) |name| {
+                    // "use client" modules are not entry points:
+                    // only referenced exports reach the facade.
+                    if (module.client and !isLiveExportName(index, name)) continue;
                     try facadeAddExport(chunk_index, index, name, true);
                 }
             }
@@ -9745,6 +9905,14 @@ fn referenceTargets() BuildError![]ReferenceTarget {
 /// exports `serverReferenceExports` (server module id -> export
 /// names, no loaders) so the SSR consumer manifest can resolve
 /// server references serialized into the flight payload.
+fn liveExportNamesOf(index: usize) BuildError![]const []const u8 {
+    var names: std.ArrayList([]const u8) = .empty;
+    for (try exportNamesOf(index)) |name| {
+        if (isLiveExportName(index, name)) try names.append(alloc(), name);
+    }
+    return names.items;
+}
+
 fn generateManifestModules() BuildError!void {
     const targets = try referenceTargets();
     for (chunks.items, 0..) |chunk, chunk_index| {
@@ -9800,7 +9968,7 @@ fn generateManifestModules() BuildError!void {
                         ),
                         .target_chunk = module_chunk.get(loader_module) orelse client_chunk,
                         .target_module = loader_module,
-                        .names = try exportNamesOf(reference.target),
+                        .names = try liveExportNamesOf(reference.target),
                     };
                 } else {
                     const target_chunk = module_chunk.get(reference.target) orelse continue;
@@ -9808,14 +9976,27 @@ fn generateManifestModules() BuildError!void {
                         .id = serverModuleId(target_node.file),
                         .target_chunk = target_chunk,
                         .target_module = reference.target,
-                        .names = try exportNamesOf(reference.target),
+                        .names = try liveExportNamesOf(reference.target),
                     };
                 }
-                var exists = false;
-                for (entries.items) |existing| {
-                    if (std.mem.eql(u8, existing.id, entry.id)) exists = true;
+                // Merged client chunks share one id across
+                // several reference targets: union their names.
+                var merged = false;
+                for (entries.items) |*existing| {
+                    if (!std.mem.eql(u8, existing.id, entry.id)) continue;
+                    var names: std.ArrayList([]const u8) = .empty;
+                    for (existing.names) |name| try names.append(alloc(), name);
+                    for (entry.names) |name| {
+                        var dup = false;
+                        for (names.items) |have| {
+                            if (std.mem.eql(u8, have, name)) dup = true;
+                        }
+                        if (!dup) try names.append(alloc(), name);
+                    }
+                    existing.names = names.items;
+                    merged = true;
                 }
-                if (!exists) try entries.append(alloc(), entry);
+                if (!merged) try entries.append(alloc(), entry);
             }
             // Byte order, not localeCompare (PORT.md §10.9).
             std.mem.sort(ManifestEntry, entries.items, {}, struct {
@@ -9878,7 +10059,7 @@ fn generateManifestModules() BuildError!void {
                     if (!exists) {
                         try server_entries.append(alloc(), .{
                             .id = id,
-                            .names = try exportNamesOf(reference.target),
+                            .names = try liveExportNamesOf(reference.target),
                         });
                     }
                 }
