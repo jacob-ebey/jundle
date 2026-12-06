@@ -5,8 +5,6 @@
   "imports": {
     "#components/*.ts": "./src/components/*.ts",
     "#components/*.tsx": "./src/components/*.tsx",
-    "#framework/*.ts": "./src/framework/*.ts",
-    "#framework/*.tsx": "./src/framework/*.tsx",
     "#router-hono": {
       "types": "./src/router-hono.tsx",
       "default": "./dist/node/router-hono.js"
@@ -22,9 +20,10 @@
   "dependencies": {
     "@hono/node-server": "catalog:",
     "hono": "catalog:",
-    "remix": "^3.4.0"
+    "remix": "catalog:"
   },
   "devDependencies": {
+    "@jundle/rsc": "workspace:*",
     "@jundle/tailwindcss": "workspace:*",
     "@tsconfig/node-ts": "catalog:",
     "@tsconfig/node26": "catalog:",
@@ -33,10 +32,8 @@
     "@types/react-dom": "catalog:",
     "client-only": "catalog:",
     "jundle": "workspace:*",
-    "navigation-api-types": "^0.6.1",
     "react": "catalog:",
     "react-dom": "catalog:",
-    "react-error-boundary": "^6.1.6",
     "react-server-dom-jundle": "catalog:",
     "rsc-html-stream": "catalog:",
     "server-only": "catalog:",

@@ -4,13 +4,14 @@ import {
   ReactSecurityPolicy,
   reactActions,
   reactRenderer,
-} from "#framework/remix.ts";
+} from "@jundle/rsc/remix";
 import { createRouter, type RouterContext } from "remix/router";
 import { cop } from "remix/middleware/cop";
 
 import "./browser.tsx";
 import "./styles.css";
 
+import { Document } from "./components/document.tsx";
 import { About } from "./routes/about.tsx";
 import { Home } from "./routes/home.tsx";
 
@@ -26,7 +27,7 @@ const router = createRouter({
     },
     cop(),
     reactActions(),
-    reactRenderer(),
+    reactRenderer(Document),
   ],
 } as const);
 

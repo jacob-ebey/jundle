@@ -1,12 +1,7 @@
 "use client-entry";
 import "client-only";
 
-import { ErrorBoundary } from "#framework/error-boundary.tsx";
-import { hydrate } from "#framework/hydrate.tsx";
-import { installRouter } from "#framework/router.ts";
+import { hydrate } from "@jundle/rsc/hydrate";
+import { installRouter } from "@jundle/rsc/router";
 
-import { DocumentErrorBoundary } from "#components/document-error-boundary.tsx";
-
-hydrate({
-  layoutElement: <ErrorBoundary fallback={<DocumentErrorBoundary />} />,
-}).then(installRouter);
+hydrate().then(installRouter);

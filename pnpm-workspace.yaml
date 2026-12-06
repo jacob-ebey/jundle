@@ -5,25 +5,28 @@ packages:
 allowBuilds:
   esbuild: false
 catalog:
-  "@tsconfig/node-ts": "23.6.5"
-  "@tsconfig/node26": "26.0.2"
-  "@types/node": "26.6.11"
-  "@types/react": ^19.3.3
-  "@types/react-dom": ^19.3.0
-  typescript: "7.1.1-rc"
-  react-server-dom-webpack: ^19.3.1
-  react: ^19.3.1
-  react-dom: ^19.3.1
-  react-server-dom-jundle: workspace:*
-  rsc-html-stream: 0.0.8
-  client-only: "0.0.1"
-  server-only: "0.0.1"
+  "@hono/node-server": ^2.1.11
   "@iconify-icons/material-symbols": "^2.0.5"
-  "@iconify/react": "^6.0.2"
-  tailwindcss: ^4.3.5
+  "@iconify/react": ^6.0.2
   "@tailwindcss/node": ^4.3.5
   "@tailwindcss/oxide": ^4.3.5
+  "@tsconfig/node-ts": 23.6.5
+  "@tsconfig/node26": 26.0.2
+  "@types/node": 26.6.11
+  "@types/react": ^19.3.3
+  "@types/react-dom": ^19.3.0
+  client-only: "0.0.1"
   hono: ^4.13.23
-  "@hono/node-server": ^2.1.11
-  "oxfmt": "~0.81.0"
-  "oxlint": "^1.96.0"
+  navigation-api-types: ^0.6.1
+  oxfmt: "~0.81.0"
+  oxlint: "^1.96.0"
+  react-dom: ^19.3.1
+  react-error-boundary: ^6.1.6
+  react-server-dom-jundle: workspace:*
+  react-server-dom-webpack: ^19.3.1
+  react: ^19.3.1
+  remix: ^3.4.0
+  rsc-html-stream: 0.0.8
+  server-only: "0.0.1"
+  tailwindcss: ^4.3.5
+  typescript: 7.1.1-rc

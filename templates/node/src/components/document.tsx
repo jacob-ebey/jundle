@@ -1,6 +1,5 @@
-"use client";
-
 import { Suspense } from "react";
+import { ErrorBoundary } from "@jundle/rsc/error-boundary";
 
 export function Document({ children }: { children?: React.ReactNode }) {
   return (
@@ -10,8 +9,25 @@ export function Document({ children }: { children?: React.ReactNode }) {
         <meta name="viewport" content="width=device-width, initial-scale=1.0" />
       </head>
       <body className="font-mono">
-        <Suspense>{children}</Suspense>
+        <ErrorBoundary fallback={<DocumentError />}>
+          <Suspense>{children}</Suspense>
+        </ErrorBoundary>
       </body>
     </html>
+  );
+}
+
+function DocumentError() {
+  return (
+    <main className="m-6">
+      <title>Oops | Jundle Template</title>
+      <h1 className="text-4xl font-bold tracking-tight">Oops</h1>
+      <p>
+        Something went wrong.{" "}
+        <a className="underline" href="">
+          Try Reloading
+        </a>
+      </p>
+    </main>
   );
 }

@@ -1,10 +1,4 @@
-import {
-  cloneElement,
-  startTransition,
-  StrictMode,
-  use,
-  useState,
-} from "react";
+import { startTransition, StrictMode, use, useState } from "react";
 import {
   hydrateRoot,
   type HydrationOptions,
@@ -32,11 +26,9 @@ export type Hydrated = {
 
 export async function hydrate({
   callServer,
-  layoutElement,
   ...options
 }: Omit<HydrationOptions, "formState"> & {
   callServer?: CallServerFunction;
-  layoutElement?: React.ReactElement;
 } = {}): Promise<Hydrated> {
   let id = 0;
   let setPayloadPromise: React.Dispatch<React.SetStateAction<Promise<Payload>>>;
@@ -85,19 +77,16 @@ export async function hydrate({
 
   const payload = await initialPromise;
 
-  const rootNode = layoutElement ? (
-    cloneElement(layoutElement, {
-      ...(layoutElement.props as any),
-      children: <Component />,
-    })
-  ) : (
-    <Component />
+  const root = hydrateRoot(
+    document,
+    <StrictMode>
+      <Component />
+    </StrictMode>,
+    {
+      ...options,
+      formState: payload.formState,
+    },
   );
-
-  const root = hydrateRoot(document, <StrictMode>{rootNode}</StrictMode>, {
-    ...options,
-    formState: payload.formState,
-  });
 
   let taskId = 0;
   let commitedTaskId = 0;

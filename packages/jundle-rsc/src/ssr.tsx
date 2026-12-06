@@ -5,6 +5,7 @@ import type { ReactFormState } from "react-dom/client";
 import { renderToReadableStream } from "react-dom/server";
 import { createFromReadableStream } from "react-server-dom-jundle/client";
 import { injectRSCPayload } from "rsc-html-stream/server";
+
 import type { Payload } from "./rsc.tsx";
 
 export async function renderHtml(
@@ -26,7 +27,9 @@ export async function renderHtml(
   const [streamA, streamB] = stream.tee();
   let payloadPromise: Promise<Payload>;
   function Component() {
-    payloadPromise ??= Promise.resolve(createFromReadableStream<Payload>(streamA));
+    payloadPromise ??= Promise.resolve(
+      createFromReadableStream<Payload>(streamA),
+    );
     const payload = use(payloadPromise);
     return payload.root;
   }

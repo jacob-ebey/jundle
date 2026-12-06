@@ -6,8 +6,14 @@ import { callAction, renderLocation, type CallActionResult } from "./rsc.tsx";
 
 export type ReactSecurityPolicy = { csp: string; nonce: string };
 
+// TODO: This needs to be re-exported from remix, remove one available and code is portable.
+export interface ContextKey<value> {
+  defaultValue?: value;
+}
+
 const CallActionResult = createContextKey<CallActionResult | undefined>();
-export const ReactSecurityPolicy = createContextKey<ReactSecurityPolicy>();
+export const ReactSecurityPolicy: ContextKey<ReactSecurityPolicy> =
+  createContextKey<ReactSecurityPolicy>();
 
 export function reactActions(): Middleware {
   return async (c, next) => {
@@ -19,7 +25,9 @@ export function reactActions(): Middleware {
   };
 }
 
-export function reactRenderer() {
+export function reactRenderer(
+  Layout?: React.ComponentType<{ children?: React.ReactNode }>,
+) {
   return renderWith(
     (
       c,
@@ -50,7 +58,9 @@ export function reactRenderer() {
           headers.set("Content-Security-Policy", securityPolicy.csp);
         }
 
-        return renderLocation(c.request, root, {
+        const rendered = Layout ? <Layout>{root}</Layout> : root;
+
+        return renderLocation(c.request, rendered, {
           headers,
           nonce: securityPolicy?.nonce,
           ...callActionResult,

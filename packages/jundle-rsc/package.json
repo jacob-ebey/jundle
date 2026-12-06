@@ -1,0 +1,69 @@
+{
+  "name": "@jundle/rsc",
+  "version": "0.0.0",
+  "description": "",
+  "keywords": [],
+  "license": "MIT",
+  "author": "Jacob Ebey",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/rsc.d.ts",
+      "default": "./dist/rsc.js"
+    },
+    "./error-boundary": {
+      "types": "./dist/error-boundary.d.ts",
+      "default": "./dist/error-boundary.js"
+    },
+    "./hono": {
+      "types": "./dist/hono.d.ts",
+      "default": "./dist/hono.js"
+    },
+    "./hydrate": {
+      "types": "./dist/hydrate.d.ts",
+      "default": "./dist/hydrate.js"
+    },
+    "./remix": {
+      "types": "./dist/remix.d.ts",
+      "default": "./dist/remix.js"
+    },
+    "./router": {
+      "types": "./dist/router.d.ts",
+      "default": "./dist/router.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "scripts": {
+    "build": "tsc"
+  },
+  "devDependencies": {
+    "@tsconfig/node-ts": "catalog:",
+    "@tsconfig/node26": "catalog:",
+    "@types/node": "catalog:",
+    "@types/react": "catalog:",
+    "@types/react-dom": "catalog:",
+    "jundle": "workspace:",
+    "navigation-api-types": "catalog:",
+    "typescript": "catalog:"
+  },
+  "dependencies": {
+    "client-only": "catalog:",
+    "react-error-boundary": "catalog:",
+    "react-server-dom-jundle": "workspace:"
+  },
+  "peerDependencies": {
+    "hono": "catalog:",
+    "react": "catalog:",
+    "react-dom": "catalog:",
+    "remix": "catalog:",
+    "rsc-html-stream": "catalog:"
+  },
+  "peerDependenciesMeta": {
+    "hono": {
+      "optional": true
+    },
+    "remix": {
+      "optional": true
+    }
+  }
+}

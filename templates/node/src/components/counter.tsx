@@ -1,6 +1,7 @@
 "use client";
 import "client-only";
 
+import { ErrorBoundary } from "@jundle/rsc/error-boundary";
 import { startTransition, useActionState, useOptimistic } from "react";
 
 import { parseCounterForm } from "./counter.shared.ts";
@@ -11,6 +12,17 @@ type CounterProps = {
 };
 
 export function Counter({ countReducer, initialCount }: CounterProps) {
+  return (
+    <ErrorBoundary
+      resetKeys={[location]}
+      fallback={<p>Oops, did the counter go above 6?</p>}
+    >
+      <CounterImp countReducer={countReducer} initialCount={initialCount} />
+    </ErrorBoundary>
+  );
+}
+
+function CounterImp({ countReducer, initialCount }: CounterProps) {
   const [count_, action, pending] = useActionState(countReducer, initialCount);
   const [count, setOptimisticCount] = useOptimistic(count_);
 

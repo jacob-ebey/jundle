@@ -1,6 +1,7 @@
 import type {} from "hono";
 import { createMiddleware } from "hono/factory";
 import type { ReactFormState } from "react-dom/client";
+
 import { callAction, renderLocation, type CallActionResult } from "./rsc.tsx";
 
 declare module "hono" {
@@ -33,7 +34,9 @@ export function reactActions() {
   });
 }
 
-export function reactRenderer() {
+export function reactRenderer(
+  Layout?: React.ComponentType<{ children?: React.ReactNode }>,
+) {
   return createMiddleware<{
     Variables: {
       callActionResult?: CallActionResult;
@@ -50,7 +53,9 @@ export function reactRenderer() {
         headers.set("Content-Security-Policy", csp);
       }
 
-      return renderLocation(c.req.raw, root, {
+      const rendered = Layout ? <Layout>{root}</Layout> : root;
+
+      return renderLocation(c.req.raw, rendered, {
         headers,
         nonce,
         ...callActionResult,
