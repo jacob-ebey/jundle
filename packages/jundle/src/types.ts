@@ -341,6 +341,8 @@ export type ChunkManifestEntry = {
   mapFile: string | null;
   /** Canonical module keys in the chunk, in emission order. */
   modules: string[];
+  /** Emitted byte size per module, aligned with `modules`. */
+  moduleSizes: number[];
   staticDeps: string[];
   dynamicDeps: string[];
   isEntry: boolean;
@@ -353,6 +355,8 @@ export type CssAssetManifestEntry = {
   id: string;
   /** Fingerprinted output path, relative to the bundle's output directory. */
   file: string;
+  /** Emitted byte size of the asset. */
+  size: number;
   /** Canonical module keys whose CSS is inlined into this asset (@import closure). */
   modules: string[];
 };

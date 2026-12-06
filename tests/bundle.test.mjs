@@ -11,7 +11,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 
-import { build } from "../packages/jundle/dist/node/mod.js";
+import { build, createMermaidTreemap } from "../packages/jundle/dist/node/mod.js";
 import { cjsToEsm } from "../packages/jundle/dist/node/plugins/cjs-to-esm.js";
 import { react } from "../packages/jundle/dist/node/plugins/react.js";
 
@@ -299,6 +299,121 @@ test("source maps point back to the source file", async (t) => {
   assert.equal(run.status, 0, run.stderr);
   assert.ok(run.stdout.includes("src/index.js:2:"), run.stdout);
   assert.ok(!run.stdout.includes("dist/main/src/index.js"), run.stdout);
+});
+
+test("createMermaidTreemap groups bundles, sub-graphs, chunks, and modules", () => {
+  // Arrange
+  const result = {
+    manifest: {
+      bundles: {
+        browser: {
+          outDir: "dist/browser",
+          chunks: [
+            {
+              id: "browser::src/browser.js",
+              name: "browser.js",
+              file: "browser.js",
+              mapFile: null,
+              modules: ["browser::src/browser.js"],
+              moduleSizes: [120],
+              staticDeps: [],
+              dynamicDeps: [],
+              isEntry: true,
+              isSplitPoint: false,
+              clientEntryPoints: [],
+            },
+          ],
+          cssAssets: [],
+          cssAssetsByEntry: {},
+          cssAssetsByServerEntry: {},
+          clientChunksByServerEntry: {},
+        },
+        node: {
+          outDir: "dist/node",
+          chunks: [
+            {
+              id: "shared:node::src/page.js,node:react-client::src/counter.js",
+              name: "shared-abc.js",
+              file: "shared-abc.js",
+              mapFile: null,
+              modules: [
+                "node::src/page.js",
+                "node:react-client::src/counter.js",
+              ],
+              moduleSizes: [300, 200],
+              staticDeps: [],
+              dynamicDeps: [],
+              isEntry: false,
+              isSplitPoint: true,
+              clientEntryPoints: [],
+            },
+          ],
+          cssAssets: [
+            {
+              id: "browser::src/styles.css",
+              file: "styles-abc.css",
+              size: 50,
+              modules: ["browser::src/styles.css"],
+            },
+          ],
+          cssAssetsByEntry: {},
+          cssAssetsByServerEntry: {},
+          clientChunksByServerEntry: {},
+        },
+      },
+    },
+  };
+
+  // Act
+  const treemap = createMermaidTreemap(result);
+
+  // Assert
+  assert.equal(
+    treemap,
+    [
+      "treemap-beta",
+      '  "browser"',
+      '    "root"',
+      '      "browser.js"',
+      '        "src/browser.js": 120',
+      '  "node"',
+      '    "root"',
+      '      "shared-abc.js"',
+      '        "src/page.js": 300',
+      '      "css assets"',
+      '        "styles-abc.css": 50',
+      '    "react-client"',
+      '      "shared-abc.js"',
+      '        "src/counter.js": 200',
+      "",
+    ].join("\n"),
+  );
+});
+
+test("CLI --treemap writes the treemap to the given filepath", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js": "export const out = 1;\n",
+    "jundle.config.js":
+      "export default {\n" +
+      '  bundles: { main: { entries: ["./src/index.js"], platform: "node" } },\n' +
+      "};\n",
+  });
+  const cli = new URL("../packages/jundle/cli.js", import.meta.url).pathname;
+
+  // Act
+  const run = spawnSync(
+    process.execPath,
+    [cli, "-c", "jundle.config.js", "--treemap", "maps/treemap.mmd"],
+    { cwd: root, encoding: "utf8" },
+  );
+
+  // Assert
+  assert.equal(run.status, 0, run.stderr);
+  const treemap = fs.readFileSync(path.join(root, "maps/treemap.mmd"), "utf8");
+  assert.ok(treemap.startsWith("treemap-beta\n"));
+  assert.ok(treemap.includes('"main"'));
+  assert.ok(treemap.includes('"src/index.js":'));
 });
 
 test("CLI --mode overrides the config mode", async (t) => {

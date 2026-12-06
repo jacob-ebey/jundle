@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 
-import { build, logBuildResult } from "./dist/node/mod.js";
+import { build, createMermaidTreemap, logBuildResult } from "./dist/node/mod.js";
 
 const { values } = parseArgs({
   options: {
@@ -14,6 +15,9 @@ const { values } = parseArgs({
       default: "jundle.config.ts",
     },
     mode: {
+      type: "string",
+    },
+    treemap: {
       type: "string",
     },
   },
@@ -38,3 +42,8 @@ const config =
 
 const result = await build(config);
 logBuildResult(result, config);
+if (values.treemap !== undefined) {
+  const treemapPath = path.resolve(values.treemap);
+  fs.mkdirSync(path.dirname(treemapPath), { recursive: true });
+  fs.writeFileSync(treemapPath, createMermaidTreemap(result));
+}

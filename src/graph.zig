@@ -11392,6 +11392,8 @@ const EmitFile = struct { path: []const u8, contents: []const u8 };
 const EmitResult = struct {
     map_file: ?[]const u8 = null,
     files: []EmitFile = &.{},
+    /// Emitted byte size per module, aligned with chunk.modules.
+    module_sizes: []const usize = &.{},
 };
 
 fn emitChunk(chunk_index: usize) BuildError!EmitResult {
@@ -11626,7 +11628,17 @@ fn emitChunk(chunk_index: usize) BuildError!EmitResult {
         .{ bundle.out_dir, chunk.name },
     );
     try files.append(alloc(), .{ .path = out_path, .contents = code.items });
-    return .{ .map_file = map_file, .files = files.items };
+    const module_sizes = try alloc().alloc(usize, chunk.modules.len);
+    for (0..chunk.modules.len) |i| {
+        // Slots are in reverse module order.
+        const slot = slots[chunk.modules.len - 1 - i];
+        module_sizes[i] = if (slot) |part| part.code.len else 0;
+    }
+    return .{
+        .map_file = map_file,
+        .files = files.items,
+        .module_sizes = module_sizes,
+    };
 }
 
 /// Replace hashed chunks' placeholder names with content-hash
@@ -12434,6 +12446,11 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
                 if (i > 0) try writer.writeByte(',');
                 try jsonEscape(writer, nodes.items[module_index].key);
             }
+            try writer.writeAll("],\"moduleSizes\":[");
+            for (emit_results[chunk_index].module_sizes, 0..) |size, i| {
+                if (i > 0) try writer.writeByte(',');
+                try writer.print("{d}", .{size});
+            }
             try writer.writeAll("],\"staticDeps\":[");
             for (chunk.static_deps, 0..) |dep, i| {
                 if (i > 0) try writer.writeByte(',');
@@ -12478,6 +12495,7 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
             try jsonEscape(writer, nodes.items[asset.node].key);
             try writer.writeAll(",\"file\":");
             try jsonEscape(writer, asset.file);
+            try writer.print(",\"size\":{d}", .{asset.contents.len});
             try writer.writeAll(",\"modules\":[");
             const asset_css = modulePtr(asset.node).?.css.?;
             for (asset_css.asset_modules, 0..) |module_key, i| {
