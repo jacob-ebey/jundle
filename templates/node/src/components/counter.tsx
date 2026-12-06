@@ -1,7 +1,6 @@
 "use client";
 import "client-only";
 
-import { ErrorBoundary } from "#framework/error-boundary.tsx";
 import { startTransition, useActionState, useOptimistic } from "react";
 
 import { parseCounterForm } from "./counter.shared.ts";
@@ -25,41 +24,11 @@ export function Counter({ countReducer, initialCount }: CounterProps) {
   };
 
   return (
-    <div className="border-blue-400 -mx-4 mt-4 rounded-sm border border-dashed p-4">
-      <ErrorBoundary
-        fallback={
-          <CounterForm
-            action={action}
-            count={count}
-            onSubmit={handleSubmit}
-            pending={pending}
-          />
-        }
-      >
-        <CounterForm
-          action={action}
-          count={count}
-          onSubmit={handleSubmit}
-          pending={pending}
-        />
-      </ErrorBoundary>
-    </div>
-  );
-}
-
-function CounterForm({
-  action,
-  count,
-  onSubmit,
-  pending,
-}: {
-  action: (formData: FormData) => void;
-  count: number;
-  onSubmit: React.SubmitEventHandler<HTMLFormElement>;
-  pending: boolean;
-}) {
-  return (
-    <form action={action} onSubmit={onSubmit}>
+    <form
+      action={action}
+      onSubmit={handleSubmit}
+      className="border-blue-400 -mx-4 mt-4 rounded-sm border border-dashed p-4"
+    >
       <div>
         Count: {count}
         {pending ? " (pending)" : ""}
