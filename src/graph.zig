@@ -6464,22 +6464,33 @@ fn shake() BuildError!void {
         .live_stmts = try alloc().alloc(std.atomic.Value(?*ConcurrentNodeSet), node_count),
         .keep_modules = try alloc().alloc(std.atomic.Value(bool), node_count),
     };
-    for (0..node_count) |i| {
-        state.live_modules[i] = .init(false);
-        state.live_all_exports[i] = .init(false);
-        state.keep_modules[i] = .init(false);
-        state.live_exports[i] = .init(null);
-        state.live_stmts[i] = .init(null);
-    }
     try state.initWork(node_count);
     shake_live_exports = &.{};
     shake_live_all_exports = &.{};
+    // One node loop: initialize liveness state, collect
+    // same-file split-point siblings, and seed split points.
+    // Split points are chunk roots referenced by no graph edge
+    // (a "use client" module's client-bundle copy), so the
+    // module seeds live. But "use client" modules are not entry
+    // points: their exports go live only when referenced
+    // (directly, via the generated reference module, or by an
+    // untracked dynamic import), so unreferenced exports
+    // tree-shake away.
     {
         var lists = std.StringHashMap(std.ArrayList(usize)).init(alloc());
         for (nodes.items, 0..) |node, index| {
+            state.live_modules[index] = .init(false);
+            state.live_all_exports[index] = .init(false);
+            state.keep_modules[index] = .init(false);
+            state.live_exports[index] = .init(null);
+            state.live_stmts[index] = .init(null);
             if (node.kind != .module) continue;
-            if (!node.kind.module.split_point) continue;
-            if (node.kind.module.dropped) continue;
+            const module = node.kind.module;
+            if (!module.split_point) continue;
+            state.keep_modules[index].store(true, .release);
+            try state.markModule(index);
+            if (!module.client) try state.markAllExports(index);
+            if (module.dropped) continue;
             const entry = try lists.getOrPut(node.file);
             if (!entry.found_existing) entry.value_ptr.* = .empty;
             try entry.value_ptr.append(alloc(), index);
@@ -6492,41 +6503,15 @@ fn shake() BuildError!void {
         split_siblings_ready = true;
     }
 
-    // Seeds: bundle entries and server entries, all exports live.
+    // Seeds: bundle entries and server entries, all exports
+    // live. CSS assets reachable from them seed live like split
+    // points: side-effect CSS imports from non-client bundles
+    // have no graph edge to mark them.
     for (config.bundles) |*bundle| {
         for (bundle.entry_nodes.items) |entry| {
             state.keep_modules[followReference(entry)].store(true, .release);
             try state.markModule(entry);
             try state.markAllExports(entry);
-        }
-        for (bundle.server_entries.items) |entry| {
-            state.keep_modules[followReference(entry)].store(true, .release);
-            try state.markModule(entry);
-            try state.markAllExports(entry);
-        }
-    }
-    // Split points are chunk roots referenced by no graph edge (a
-    // "use client" module's client-bundle copy), so the module
-    // seeds live. But "use client" modules are not entry points:
-    // their exports go live only when referenced (directly, via
-    // the generated reference module, or by an untracked dynamic
-    // import), so unreferenced exports tree-shake away.
-    for (nodes.items, 0..) |node, index| {
-        const module = switch (node.kind) {
-            .module => |m| m,
-            else => continue,
-        };
-        if (!module.split_point) continue;
-        state.keep_modules[index].store(true, .release);
-        try state.markModule(index);
-        if (!module.client) try state.markAllExports(index);
-    }
-
-    // CSS assets reachable from entries/server entries seed
-    // live like split points: side-effect CSS imports from
-    // non-client bundles have no graph edge to mark them.
-    for (config.bundles) |*bundle| {
-        for (bundle.entry_nodes.items) |entry| {
             for (try collectCssAssets(entry)) |css_node| {
                 state.keep_modules[css_node].store(true, .release);
                 try state.markModule(css_node);
@@ -6534,6 +6519,9 @@ fn shake() BuildError!void {
             }
         }
         for (bundle.server_entries.items) |entry| {
+            state.keep_modules[followReference(entry)].store(true, .release);
+            try state.markModule(entry);
+            try state.markAllExports(entry);
             for (try collectCssAssets(entry)) |css_node| {
                 state.keep_modules[css_node].store(true, .release);
                 try state.markModule(css_node);
@@ -6563,38 +6551,35 @@ fn shake() BuildError!void {
     }
     shake_live_exports = state.live_exports;
     shake_live_all_exports = try alloc().alloc(bool, node_count);
-    for (0..node_count) |i| {
-        shake_live_all_exports[i] = state.live_all_exports[i].load(.acquire);
-    }
 
-    // Decide drops up front so elimination can remove imports of
-    // dropped modules in its own walk.
+    // One node loop: snapshot live-all-exports, decide drops up
+    // front so elimination can remove imports of dropped modules
+    // in its own walk, and collect elimination indices.
+    var indices: std.ArrayList(usize) = .empty;
+    try indices.ensureTotalCapacity(alloc(), nodes.items.len);
     for (nodes.items, 0..) |node, index| {
+        shake_live_all_exports[index] = state.live_all_exports[index].load(.acquire);
         if (node.kind != .module) continue;
-        if (state.keep_modules[index].load(.acquire)) continue;
-        if (!state.live_modules[index].load(.acquire)) {
-            modulePtr(index).?.dropped = true;
-            continue;
+        if (!state.keep_modules[index].load(.acquire)) {
+            if (!state.live_modules[index].load(.acquire)) {
+                modulePtr(index).?.dropped = true;
+            } else if (modulePtr(index).?.tree.?.diagnostics.items.len == 0) {
+                // Parse errors already failed the build with a
+                // location; a module with remaining diagnostics
+                // is kept whole.
+                const no_live_exports = state.liveExportCount(index) == 0 and
+                    !shake_live_all_exports[index];
+                if (no_live_exports and try isSideEffectFree(index)) {
+                    modulePtr(index).?.dropped = true;
+                }
+            }
         }
-        // Parse errors already failed the build with a location;
-        // a module with remaining diagnostics is kept whole.
-        if (modulePtr(index).?.tree.?.diagnostics.items.len > 0) continue;
-        const no_live_exports = state.liveExportCount(index) == 0 and
-            !state.live_all_exports[index].load(.acquire);
-        if (no_live_exports and try isSideEffectFree(index)) {
-            modulePtr(index).?.dropped = true;
-        }
+        if (modulePtr(index).?.dropped) continue;
+        if (!state.live_modules[index].load(.acquire) and !state.keep_modules[index].load(.acquire)) continue;
+        try indices.append(alloc(), index);
     }
 
     {
-        var indices: std.ArrayList(usize) = .empty;
-        try indices.ensureTotalCapacity(alloc(), nodes.items.len);
-        for (nodes.items, 0..) |node, index| {
-            if (node.kind != .module) continue;
-            if (modulePtr(index).?.dropped) continue;
-            if (!state.live_modules[index].load(.acquire) and !state.keep_modules[index].load(.acquire)) continue;
-            try indices.append(alloc(), index);
-        }
         const deferred = try alloc().alloc([]const ImportRef, indices.items.len);
         const Ctx = struct {
             state: *Shake,
@@ -7356,13 +7341,34 @@ fn chunkAll() BuildError!void {
     // Real modules behind "use client-entry" references: their
     // entry chunk is a browser asset, fingerprinted.
     var client_entries = std.AutoHashMap(usize, void).init(alloc());
+    // A dynamic import in any graph (e.g. a server entry
+    // dynamically importing a client component) is a lazy
+    // boundary for every same-file copy, not just the graph
+    // containing the import. Computed once here, not per bundle.
+    var dynamic_files = std.StringHashMap(void).init(alloc());
     for (nodes.items) |node| {
         if (node.kind == .client_entry) {
             try client_entries.put(node.kind.client_entry, {});
         }
+        if (node.kind != .module) continue;
+        for (node.kind.module.imports) |ref| {
+            if (ref.kind != .dynamic) continue;
+            const target = followReference(ref.target);
+            try dynamic_files.put(nodes.items[target].file, {});
+            if (modulePtr(ref.target)) |target_module| {
+                if (target_module.reference_target) |split| {
+                    try dynamic_files.put(nodes.items[split].file, {});
+                }
+            }
+        }
     }
     for (config.bundles, 0..) |_, bundle_index| {
-        try chunkBundle(bundle_index, client_entry_points, client_entries);
+        try chunkBundle(
+            bundle_index,
+            client_entry_points,
+            client_entries,
+            dynamic_files,
+        );
     }
     // Chunk deps from module edges, cross-bundle included.
     for (chunks.items, 0..) |*chunk, chunk_index| {
@@ -7391,6 +7397,7 @@ fn chunkBundle(
     bundle_index: usize,
     client_entry_points: std.AutoHashMap(usize, []const usize),
     client_entries: std.AutoHashMap(usize, void),
+    dynamic_files: std.StringHashMap(void),
 ) BuildError!void {
     var modules: std.ArrayList(usize) = .empty;
     var position = std.AutoHashMap(usize, usize).init(alloc());
@@ -7407,8 +7414,16 @@ fn chunkBundle(
     for (config.bundles[bundle_index].entry_nodes.items) |entry| {
         try entries.put(followReference(entry), {});
     }
+    // One modules scan: split points, dynamic targets, and
+    // client groups. "use client" split points merge into one
+    // chunk per server-entry signature: components used by
+    // exactly the same server-entry graphs share a chunk root.
+    // Server actions, dynamic-import targets (covered by
+    // dynamic_files), entries, and client components no server
+    // entry reaches keep individual roots.
     var split_points = std.AutoHashMap(usize, void).init(alloc());
     var dynamic_targets = std.AutoHashMap(usize, void).init(alloc());
+    var client_group = std.AutoHashMap(usize, []const u8).init(alloc());
     for (modules.items) |index| {
         const module = modulePtr(index).?;
         if (module.split_point) try split_points.put(index, {});
@@ -7417,36 +7432,8 @@ fn chunkBundle(
                 try dynamic_targets.put(followReference(ref.target), {});
             }
         }
-    }
-
-    // "use client" split points merge into one chunk per
-    // server-entry signature: components used by exactly the
-    // same server-entry graphs share a chunk root. Server
-    // actions, dynamic-import targets, entries, and client
-    // components no server entry reaches keep individual roots.
-    // A dynamic import in any graph (e.g. a server entry
-    // dynamically importing a client component) is a lazy
-    // boundary for every same-file copy, not just the graph
-    // containing the import.
-    var dynamic_files = std.StringHashMap(void).init(alloc());
-    for (nodes.items) |node| {
-        if (node.kind != .module) continue;
-        for (node.kind.module.imports) |ref| {
-            if (ref.kind != .dynamic) continue;
-            const target = followReference(ref.target);
-            try dynamic_files.put(nodes.items[target].file, {});
-            if (modulePtr(ref.target)) |target_module| {
-                if (target_module.reference_target) |split| {
-                    try dynamic_files.put(nodes.items[split].file, {});
-                }
-            }
-        }
-    }
-    var client_group = std.AutoHashMap(usize, []const u8).init(alloc());
-    for (modules.items) |index| {
-        const module = modulePtr(index).?;
         if (!module.split_point or !module.client) continue;
-        if (entries.contains(index) or dynamic_targets.contains(index)) continue;
+        if (entries.contains(index)) continue;
         if (dynamic_files.contains(nodes.items[index].file)) continue;
         const ceps = client_entry_points.get(index) orelse continue;
         if (ceps.len == 0) continue;
@@ -7470,10 +7457,8 @@ fn chunkBundle(
     const count = modules.items.len;
     var forward = try alloc().alloc(std.ArrayList(usize), count);
     var reverse = try alloc().alloc(std.ArrayList(usize), count);
-    for (0..count) |i| {
-        forward[i] = .empty;
-        reverse[i] = .empty;
-    }
+    @memset(forward, .empty);
+    @memset(reverse, .empty);
     for (modules.items, 0..) |index, i| {
         const module = modulePtr(index).?;
         for (module.imports) |ref| {
@@ -7491,7 +7476,7 @@ fn chunkBundle(
         for (scc) |pos| scc_of[pos] = i;
     }
     var scc_owners = try alloc().alloc(std.ArrayList(Owner), sccs.len);
-    for (0..sccs.len) |i| scc_owners[i] = .empty;
+    @memset(scc_owners, .empty);
 
     const ChunkBuilder = struct {
         id: []const u8,
@@ -8292,10 +8277,14 @@ fn assignChunkNames(chunk_index: usize) BuildError!void {
                 var defaults: std.ArrayList([]const u8) = .empty;
                 for (module.exports) |ref| {
                     if (ref.type_only) continue;
-                    const local = ref.local orelse continue;
-                    const symbol = semantic.binding(root_scope, local) orelse continue;
-                    const original = module.tree.?.string(semantic.symbols[@backingInt(symbol)].name);
-                    try requests.append(alloc(), .{ .symbol = symbol, .original = original });
+                    if (ref.local) |local| {
+                        const symbol = semantic.binding(root_scope, local) orelse continue;
+                        const original = module.tree.?.string(semantic.symbols[@backingInt(symbol)].name);
+                        try requests.append(alloc(), .{ .symbol = symbol, .original = original });
+                    } else if (ref.name != null and std.mem.eql(u8, ref.name.?, "default")) {
+                        const base = try sanitizedBase(nodes.items[index].file);
+                        try defaults.append(alloc(), try std.fmt.allocPrint(alloc(), "{s}$default", .{base}));
+                    }
                 }
                 // Empty modules: the undefined binding backs
                 // every named import (resolveExportInner
@@ -8309,13 +8298,6 @@ fn assignChunkNames(chunk_index: usize) BuildError!void {
                             .original = "__jundle_empty_undefined",
                         });
                     }
-                }
-                for (module.exports) |ref| {
-                    if (ref.type_only) continue;
-                    if (ref.name == null or !std.mem.eql(u8, ref.name.?, "default")) continue;
-                    if (ref.local != null) continue;
-                    const base = try sanitizedBase(nodes.items[index].file);
-                    try defaults.append(alloc(), try std.fmt.allocPrint(alloc(), "{s}$default", .{base}));
                 }
                 ctx.slots[slot] = .{
                     .requests = requests.items,
@@ -11631,12 +11613,15 @@ fn emitChunk(chunk_index: usize) BuildError!EmitResult {
         .{ bundle.out_dir, chunk.name },
     );
     try files.append(alloc(), .{ .path = out_path, .contents = code.items });
-    const module_sizes = try alloc().alloc(usize, chunk.modules.len);
-    for (0..chunk.modules.len) |i| {
-        // Slots are in reverse module order.
-        const slot = slots[chunk.modules.len - 1 - i];
-        module_sizes[i] = if (slot) |part| part.code.len else 0;
-    }
+    const module_sizes = if (config.sonda) blk: {
+        const sizes = try alloc().alloc(usize, chunk.modules.len);
+        for (0..chunk.modules.len) |i| {
+            // Slots are in reverse module order.
+            const slot = slots[chunk.modules.len - 1 - i];
+            sizes[i] = if (slot) |part| part.code.len else 0;
+        }
+        break :blk sizes;
+    } else &.{};
     return .{
         .map_file = map_file,
         .files = files.items,
