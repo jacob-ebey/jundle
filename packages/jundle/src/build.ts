@@ -438,6 +438,7 @@ async function serializeConfig(config: JundleConfig): Promise<{
     esModuleInterop: tsconfig.esModuleInterop,
     tsconfigPaths: tsconfig.tsconfigPaths,
     mode: resolved.mode,
+    sonda: resolved.sonda,
     clientBundle: resolved.clientBundle,
     serverBundle: resolved.serverBundle,
     treeshake: resolved.treeshake !== false,

@@ -136,6 +136,13 @@ export type JundleConfig = {
   root?: string;
   /** Tree-shaking. On by default in build mode; `false` disables it. */
   treeshake?: boolean | TreeshakeConfig;
+  /**
+   * Include the per-module graph and emitted module sizes in
+   * the build manifest, for `createSondaReport`. Off by
+   * default: serializing it costs time on large graphs. The
+   * CLI `--sonda` flag enables it automatically.
+   */
+  sonda?: boolean;
   output?: OutputConfig;
 };
 

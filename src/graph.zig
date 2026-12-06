@@ -313,6 +313,8 @@ const Config = struct {
     bundles: []Bundle,
     plugins: []const Plugin,
     treeshake: bool,
+    /// Include per-module graph + sizes in the manifest (Sonda).
+    sonda: bool = false,
     module_side_effects: ?bool = null,
     /// tsconfig compilerOptions.esModuleInterop (host-read).
     es_module_interop: bool = false,
@@ -673,6 +675,7 @@ fn parseConfig(root: Json) BuildError!Config {
         .bundles = bundles.items,
         .plugins = plugins.items,
         .treeshake = jsonBool(jsonGet(root, "treeshake"), true),
+        .sonda = jsonBool(jsonGet(root, "sonda"), false),
         .es_module_interop = jsonBool(jsonGet(root, "esModuleInterop"), false),
         .tsconfig_paths = tsconfig_paths,
         .cache_dir_listings = jsonBool(jsonGet(root, "internalCacheDirListings"), true),
@@ -12447,7 +12450,7 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
                 try jsonEscape(writer, nodes.items[module_index].key);
             }
             try writer.writeAll("],\"moduleSizes\":[");
-            for (emit_results[chunk_index].module_sizes, 0..) |size, i| {
+            for (if (config.sonda) emit_results[chunk_index].module_sizes else &.{}, 0..) |size, i| {
                 if (i > 0) try writer.writeByte(',');
                 try writer.print("{d}", .{size});
             }
@@ -12473,7 +12476,7 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
         }
         try writer.writeAll("],\"modules\":[");
         var first_module = true;
-        for (nodes.items) |node| {
+        for (if (config.sonda) nodes.items else &.{}) |node| {
             if (node.bundle == null or node.bundle.? != bundle_idx) continue;
             const module = switch (node.kind) {
                 .module => |m| m,

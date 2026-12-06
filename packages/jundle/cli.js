@@ -37,8 +37,11 @@ if (
 const configUrl = pathToFileURL(path.resolve(values.config)).href;
 const { default: loaded } = await import(configUrl);
 const resolved = typeof loaded === "function" ? await loaded() : await loaded;
-const config =
-  values.mode === undefined ? resolved : { ...resolved, mode: values.mode };
+const config = {
+  ...resolved,
+  ...(values.mode === undefined ? {} : { mode: values.mode }),
+  ...(values.sonda === undefined ? {} : { sonda: true }),
+};
 
 const result = await build(config);
 logBuildResult(result, config);
