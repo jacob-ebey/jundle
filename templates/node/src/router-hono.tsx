@@ -30,4 +30,13 @@ const app = new Hono()
 app.all("/", async (c) => c.render(<Home />));
 app.all("/about", async (c) => c.render(<About />));
 
+if (process.env.NODE_ENV === "development") {
+  app.get("/.well-known/appspecific/com.chrome.devtools.json", () =>
+    Response.json({
+      root: process.cwd(),
+      uuid: crypto.randomUUID(),
+    }),
+  );
+}
+
 export default app;

@@ -43,6 +43,15 @@ const router = createRouter({
 router.route("ANY", "/", async (c) => c.render(<Home />));
 router.route("ANY", "/about", async (c) => c.render(<About />));
 
+if (process.env.NODE_ENV === "development") {
+  router.get("/.well-known/appspecific/com.chrome.devtools.json", () =>
+    Response.json({
+      root: process.cwd(),
+      uuid: crypto.randomUUID(),
+    }),
+  );
+}
+
 export type AppContext = RouterContext<typeof router>;
 
 declare module "remix" {
