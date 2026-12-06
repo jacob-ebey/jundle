@@ -10187,7 +10187,24 @@ fn expandPlaceholders(index: usize, tree: *ast.Tree) BuildError!void {
                                 },
                                 .client_module_preload => |target| blk: {
                                     const file = nodes.items[target].file;
-                                    const client_chunk = clientChunkForFile(file) orelse
+                                    const client_chunk = clientChunkForFile(file) orelse {
+                                        // A nested "use client"
+                                        // dependency (not a split
+                                        // point referenced from the
+                                        // server) may resolve to a
+                                        // different file in the
+                                        // client bundle (package
+                                        // `module` vs `main`); its
+                                        // chunk rides the parent
+                                        // component's preload
+                                        // closure, so there is
+                                        // nothing extra to preload.
+                                        const target_module = modulePtr(target);
+                                        if (target_module == null or
+                                            !target_module.?.split_point)
+                                        {
+                                            break :blk &.{};
+                                        }
                                         return failAt(
                                             nodes.items[index].file,
                                             module.source,
@@ -10195,6 +10212,7 @@ fn expandPlaceholders(index: usize, tree: *ast.Tree) BuildError!void {
                                             "Client module {s} has no chunk in client bundle \"{s}\" for preloading",
                                             .{ file, config.client_bundle },
                                         );
+                                    };
                                     break :blk try staticClosureIds(&.{client_chunk}, true);
                                 },
                                 else => &.{},

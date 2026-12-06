@@ -73,8 +73,9 @@ test("defineProperty value, live getter, and require re-export", async (t) => {
       'import { depFoo, depBump } from "./reexport.cjs";\n' +
       'import * as marked from "./marked.cjs";\n' +
       'import { foo as propsFoo, bar as propsBar } from "./props.cjs";\n' +
+      'import * as tagged from "./tagged.cjs";\n' +
       "export { foo, bump, depFoo, depBump };\n" +
-      "export const out = [value, cls, Object.keys(marked).sort(), marked.foo, propsFoo, propsBar];\n",
+      "export const out = [value, cls, Object.keys(marked).sort(), marked.foo, propsFoo, propsBar, tagged.answer, Object.keys(tagged)];\n",
     "src/value.cjs":
       'Object.defineProperty(exports, "value", { value: 42 });\n' +
       'Object.defineProperty(module.exports, "class", { enumerable: true, value: 1 });\n',
@@ -92,6 +93,9 @@ test("defineProperty value, live getter, and require re-export", async (t) => {
       'Object.defineProperty(module.exports, "__esModule", { value: true });\n' +
       'Object.defineProperty(exports, "__es" + "Module", { value: true });\n' +
       "exports.__esModule = true;\nexports.foo = 3;\n",
+    "src/tagged.cjs":
+      'Object.defineProperty(exports, Symbol.toStringTag, { value: "Module" });\n' +
+      "exports.answer = 42;\n",
     "src/props.cjs":
       "let x = 2;\n" +
       "Object.defineProperties(exports, { foo: { value: 1 }, bar: { get() { return x; } } });\n",
@@ -100,7 +104,7 @@ test("defineProperty value, live getter, and require re-export", async (t) => {
   const result = await buildMain(root);
   const entry = await importEntry(root, result);
 
-  assert.deepEqual(entry.out, [42, 1, ["foo"], 3, 1, 2]);
+  assert.deepEqual(entry.out, [42, 1, ["foo"], 3, 1, 2, 42, ["answer"]]);
   assert.equal(entry.foo, 1);
   entry.bump();
   assert.equal(entry.foo, 2);

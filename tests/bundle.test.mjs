@@ -285,7 +285,17 @@ test("RSC client and server references are registered", async (t) => {
       'import { serverReferenceExports } from "jundle:ssr-manifest";\n' +
       "export const page = () => [Counter, greet];\n" +
       "export const serverManifest = { loaders: serverFunctions, referenceExports, serverReferenceExports };\n",
-    "src/counter.js": '"use client";\nexport function Counter() { return "counter"; }\n',
+    "src/counter.js":
+      '"use client";\nimport { Boundary } from "boundary-lib";\n' +
+      "export function Counter() { return Boundary; }\n",
+    // The package resolves to different files per platform:
+    // browser takes `module`, node (SSR) takes `main`.
+    "node_modules/boundary-lib/package.json":
+      '{"name":"boundary-lib","main":"./index.cjs","module":"./index.js"}',
+    "node_modules/boundary-lib/index.cjs":
+      '"use client";\nexports.Boundary = function Boundary() { return "boundary"; };\n',
+    "node_modules/boundary-lib/index.js":
+      '"use client";\nexport function Boundary() { return "boundary"; }\n',
     "src/actions.js": '"use server";\nexport async function greet() { return "hi"; }\n',
     "node_modules/react/package.json":
       '{"name":"react","type":"module","exports":{".":"./index.js","./jsx-runtime":"./jsx-runtime.js"}}',

@@ -20,7 +20,10 @@
 //! value descriptor, a getter returning a top-level binding (a live
 //! export), or a getter returning `requireBinding.prop` (the
 //! TypeScript re-export pattern, including the `exports.foo = void 0`
-//! prelude). Reserved words are valid export names but not bindable
+//! prelude). The Rollup-style
+//! `Object.defineProperty(exports, Symbol.toStringTag, ...)` marker
+//! is dropped: an ESM namespace already carries that tag. Reserved
+//! words are valid export names but not bindable
 //! locals, so they are declared on generated locals and exported as
 //! `export { __cjs_export_N as class }`.
 //!
@@ -154,7 +157,7 @@ const Op = struct {
     applied: bool = false,
 };
 
-const DefineKind = enum { value, getter_local, getter_require, getter_import, marker, no_value, dead };
+const DefineKind = enum { value, getter_local, getter_require, getter_import, marker, tag, no_value, dead };
 
 const DefineInfo = struct {
     call: NodeIndex,
@@ -1862,6 +1865,20 @@ const Ctx = struct {
         return prop != null and std.mem.eql(u8, prop.?, "Object");
     }
 
+    fn isSymbolToStringTag(self: *Ctx, node: NodeIndex) bool {
+        if (self.top_level_names.contains("Symbol")) return false;
+        const member = switch (self.tree.data(self.unwrap(node))) {
+            .member_expression => |m| m,
+            else => return false,
+        };
+        if (member.optional or !self.isIdent(member.object, "Symbol")) return false;
+        const prop = if (member.computed)
+            self.constString(member.property) catch null
+        else
+            self.keyName(member.property);
+        return prop != null and std.mem.eql(u8, prop.?, "toStringTag");
+    }
+
     fn objectMethodName(self: *Ctx, callee: NodeIndex) ?[]const u8 {
         const member = switch (self.tree.data(self.unwrap(callee))) {
             .member_expression => |m| m,
@@ -2351,6 +2368,20 @@ const Ctx = struct {
             return self.failUnsupported(call, "unsupported CommonJS export pattern: Object.defineProperty on the exports object needs a static name and a descriptor object literal", .{});
         }
         const name = (try self.constString(args[1])) orelse {
+            if (self.isSymbolToStringTag(args[1])) {
+                // ESM namespaces already have Symbol.toStringTag
+                // "Module"; evaluate the descriptor for side
+                // effects and drop the definition.
+                return .{
+                    .call = call,
+                    .identity = identity,
+                    .target = target,
+                    .name = "",
+                    .kind = .tag,
+                    .side_before = args[2..],
+                    .simple_top = simple_top,
+                };
+            }
             return self.failUnsupported(call, "unsupported CommonJS export pattern: Object.defineProperty(exports, <computed>, ...) has a dynamic export name; use a static string name", .{});
         };
         return self.parseDefineDescriptor(call, target, identity, name, args[2], args[3..], simple_top);
@@ -3792,7 +3823,7 @@ const Ctx = struct {
                 try out.append(self.alloc, try self.expressionStatement(side, stmt));
             }
             switch (entry.kind) {
-                .marker => {},
+                .marker, .tag => {},
                 .value, .no_value => {
                     const value = if (entry.kind == .no_value) try self.voidZero(stmt) else entry.value_node;
                     if (std.mem.eql(u8, entry.name, "default") and identity.kind == .value) {
@@ -4468,7 +4499,7 @@ const Ctx = struct {
         const identity = self.identities.items[info.identity];
         try expressions.appendSlice(self.alloc, info.side_before);
         switch (info.kind) {
-            .marker, .no_value, .dead => {},
+            .marker, .tag, .no_value, .dead => {},
             .value => {
                 if (std.mem.eql(u8, info.name, "default") and identity.kind == .value) {
                     const target = try self.memberNode(
