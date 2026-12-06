@@ -400,6 +400,15 @@ async function serializeConfig(config: JundleConfig): Promise<{
       "treeshake.moduleSideEffects function is not supported by the Zig core yet.",
     );
   }
+  if (
+    resolved.mode !== undefined &&
+    resolved.mode !== "development" &&
+    resolved.mode !== "production"
+  ) {
+    throw new Error(
+      `Invalid mode ${JSON.stringify(resolved.mode)}: expected "development" or "production".`,
+    );
+  }
   const root = canonicalPath(resolved.root ?? process.cwd());
   const tsconfig = readTsConfig(root);
   const threads = envNonNegativeInt("JUNDLE_THREADS");
@@ -428,6 +437,7 @@ async function serializeConfig(config: JundleConfig): Promise<{
     internalOpenConcurrency: openConcurrency,
     esModuleInterop: tsconfig.esModuleInterop,
     tsconfigPaths: tsconfig.tsconfigPaths,
+    mode: resolved.mode,
     clientBundle: resolved.clientBundle,
     serverBundle: resolved.serverBundle,
     treeshake: resolved.treeshake !== false,
@@ -458,7 +468,7 @@ async function serializeConfig(config: JundleConfig): Promise<{
       define: bundle.define,
       outDir: bundle.outDir,
       sourceMaps: bundle.sourceMaps,
-      minify: bundle.minify ?? true,
+      minify: bundle.minify,
     })),
     pluginHooks: {
       resolve: plugins.some((p) => !["jundle:cjs-to-esm", "jundle:react"].includes(p.name) && p.resolve),

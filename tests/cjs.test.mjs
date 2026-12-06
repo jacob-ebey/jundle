@@ -312,3 +312,22 @@ test("shadowed exports parameter is not converted", async (t) => {
 
   assert.deepEqual(entry.out, [1, 99]);
 });
+
+test("computed module member read falls back like React development builds", async (t) => {
+  const root = makeProject(t, {
+    "src/index.js": 'import { read } from "./lib.cjs";\nexport const out = read();\n',
+    "src/lib.cjs":
+      "exports.read = () => {\n" +
+      "  try {\n" +
+      '    return module[("req" + Math.random()).slice(0, 7)].call(module, "timers");\n' +
+      "  } catch {\n" +
+      '    return "fallback";\n' +
+      "  }\n" +
+      "};\n",
+  });
+
+  const result = await buildMain(root);
+  const entry = await importEntry(root, result);
+
+  assert.equal(entry.out, "fallback");
+});

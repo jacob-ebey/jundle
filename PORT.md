@@ -21,8 +21,11 @@ Config resolution:
   `serverBundle` default `"node"`.
 - Platform per bundle: explicit, else bundle name `browser`→browser,
   `cloudflare`→cloudflare, `node`→node, else neutral.
-- Define per bundle: `{"process.env.NODE_ENV": "\"production\"", ...bundle.define}`
+- Root `mode`: `"development"` or `"production"` (default
+  `"production"`; CLI `--mode` overrides the config value).
+- Define per bundle: `{"process.env.NODE_ENV": "\"<mode>\"", ...bundle.define}`
   on **all** platforms.
+- Minify per bundle: `bundle.minify ?? (mode == "production")`.
 - Source maps per bundle: `bundle.sourceMaps ?? (platform=="browser" ? false : output.sourceMaps ?? true)`.
 - `outDir` per bundle resolved against root; output dir default `dist`.
 - Treeshake: `false` disables; object enables with optional

@@ -4,6 +4,7 @@
 // build returns). Run with `pnpm test` from the repo root, which
 // builds the native core and host first.
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -168,6 +169,79 @@ test("define replaces process.env.NODE_ENV with production by default", async (t
 
   // Assert
   assert.equal(entry.mode, "production");
+});
+
+test("mode defines NODE_ENV and a bundle define overrides it", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js": "export const mode = process.env.NODE_ENV;\n",
+  });
+
+  // Act
+  const dev = await buildMain(root, { mode: "development" });
+  const devEntry = await importEntry(root, dev);
+  const overridden = await build({
+    root,
+    mode: "development",
+    output: { dir: "dist-override" },
+    bundles: {
+      main: {
+        entries: ["./src/index.js"],
+        platform: "node",
+        define: { "process.env.NODE_ENV": '"staging"' },
+      },
+    },
+  });
+  const overriddenEntry = await importEntry(root, overridden);
+
+  // Assert
+  assert.equal(devEntry.mode, "development");
+  assert.equal(overriddenEntry.mode, "staging");
+  await assert.rejects(buildMain(root, { mode: "staging" }), {
+    message: /mode.*development.*production/,
+  });
+});
+
+test("CLI --mode overrides the config mode", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js":
+      "const someLongVariableName = process.env.NODE_ENV;\n" +
+      "export const mode = someLongVariableName;\n",
+    "jundle.config.js":
+      "export default {\n" +
+      '  mode: "production",\n' +
+      '  bundles: { main: { entries: ["./src/index.js"], platform: "node" } },\n' +
+      "};\n",
+  });
+  const cli = new URL("../packages/jundle/cli.js", import.meta.url).pathname;
+  const readOutput = () =>
+    fs
+      .readdirSync(path.join(root, "dist/main"))
+      .filter((file) => file.endsWith(".js"))
+      .map((file) => fs.readFileSync(path.join(root, "dist/main", file), "utf8"))
+      .join("");
+
+  // Act
+  const dev = spawnSync(process.execPath, [cli, "-c", "jundle.config.js", "--mode", "development"], {
+    cwd: root,
+    encoding: "utf8",
+  });
+  const devCode = readOutput();
+  fs.rmSync(path.join(root, "dist"), { recursive: true, force: true });
+  const prod = spawnSync(process.execPath, [cli, "-c", "jundle.config.js", "--mode=production"], {
+    cwd: root,
+    encoding: "utf8",
+  });
+  const prodCode = readOutput();
+
+  // Assert
+  assert.equal(dev.status, 0, dev.stderr);
+  assert.ok(devCode.includes('"development"'));
+  assert.ok(devCode.includes("someLongVariableName"));
+  assert.equal(prod.status, 0, prod.stderr);
+  assert.ok(prodCode.includes('"production"'));
+  assert.ok(!prodCode.includes("someLongVariableName"));
 });
 
 test("define does not replace a shadowed local binding", async (t) => {

@@ -68,9 +68,8 @@ export type BundleConfig = {
   /**
    * Inline define replacements for this bundle, e.g.
    * `{ "process.env.NODE_ENV": '"production"' }`. Values are
-   * expressions. When the platform is not "node",
-   * `process.env.NODE_ENV` defaults to `"production"` unless
-   * provided here.
+   * expressions. `process.env.NODE_ENV` defaults to the root
+   * `mode` unless provided here.
    */
   define?: Record<string, string>;
   /** Output directory for this bundle's chunks. Overrides `output.dir`. */
@@ -82,10 +81,10 @@ export type BundleConfig = {
   sourceMaps?: boolean | "inline";
   /**
    * Minify this bundle's output: identifier mangling, safe
-   * compress transforms, and CSS minification. On by default
-   * in build mode; set `false` to preserve readable names.
-   * Export, facade, global, and property names are never
-   * renamed either way.
+   * compress transforms, and CSS minification. Defaults to
+   * on in production mode and off in development mode; set
+   * explicitly to override the mode default. Export, facade,
+   * global, and property names are never renamed either way.
    */
   minify?: boolean;
 };
@@ -117,6 +116,14 @@ export type OutputConfig = {
 };
 
 export type JundleConfig = {
+  /**
+   * Build mode. Defines `process.env.NODE_ENV` as the mode
+   * (unless a bundle `define` overrides it) and sets the
+   * per-bundle `minify` default: on for production, off for
+   * development. Defaults to `"production"`. The CLI
+   * `--mode` flag overrides this value.
+   */
+  mode?: "development" | "production";
   bundles?: Record<string, BundleConfig>;
   clientBundle?: string;
   /** The bundle whose root graph is the server context. Defaults to "node". */

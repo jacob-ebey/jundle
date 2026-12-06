@@ -25,11 +25,12 @@ function makeProject(t, files) {
 }
 
 let buildCounter = 0;
-async function buildAndImport(root, { minify, bundles } = {}) {
+async function buildAndImport(root, { minify, mode, bundles } = {}) {
   buildCounter += 1;
   const outDir = `dist-${buildCounter}`;
   const result = await build({
     root,
+    ...(mode === undefined ? {} : { mode }),
     outputDir: outDir,
     bundles: bundles ?? {
       main: {
@@ -79,6 +80,27 @@ test("minify is on by default and shortens identifiers", async (t) => {
   assert.ok(!minCode.includes("someLongVariableName"));
   assert.ok(plainCode.includes("someLongVariableName"));
   assert.equal(minified.mod.out, 42);
+});
+
+test("development mode disables minify by default", async (t) => {
+  const root = makeProject(t, {
+    "src/index.js": `
+      const someLongVariableName = 40;
+      export const out = someLongVariableName + 2;
+    `,
+  });
+  const jsOnly = (files) =>
+    Object.entries(files)
+      .filter(([name]) => name.endsWith(".js"))
+      .map(([, contents]) => contents)
+      .join("");
+
+  const dev = await buildAndImport(root, { mode: "development" });
+  const devMinified = await buildAndImport(root, { mode: "development", minify: true });
+
+  assert.ok(jsOnly(dev.files).includes("someLongVariableName"));
+  assert.ok(!jsOnly(devMinified.files).includes("someLongVariableName"));
+  assert.equal(dev.mod.out, 42);
 });
 
 test("closures and shadowing survive mangling", async (t) => {

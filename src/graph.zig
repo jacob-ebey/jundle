@@ -285,7 +285,8 @@ const Bundle = struct {
     out_dir: []const u8,
     source_maps: enum { off, on, inline_ },
     /// Identifier mangling + safe compress + CSS minify.
-    /// On by default; bundle config `minify: false` opts out.
+    /// Defaults on in production mode, off in development;
+    /// bundle config `minify` overrides the mode default.
     minify: bool = true,
     // Graph state (insertion-ordered, deduped by node index).
     entry_nodes: std.ArrayList(usize) = .empty,
@@ -297,7 +298,12 @@ const Plugin = struct {
     server_dom: []const u8 = "react-server-dom-jundle",
 };
 
+const Mode = enum { development, production };
+
 const Config = struct {
+    /// Root build mode: defines NODE_ENV and the per-bundle
+    /// minify default. Defaults to production.
+    mode: Mode = .production,
     /// Canonical absolute project root (host-computed), for the
     /// native resolver. Module ids are root-relative.
     root: []const u8 = "",
@@ -532,6 +538,11 @@ fn defaultOpenConcurrency() usize {
 }
 
 fn parseConfig(root: Json) BuildError!Config {
+    const mode: Mode = if (jsonString(jsonGet(root, "mode"))) |m|
+        std.meta.stringToEnum(Mode, m) orelse
+            return fail("Invalid mode \"{s}\": expected \"development\" or \"production\".", .{m})
+    else
+        .production;
     const output = jsonGet(root, "output");
     const output_dir = jsonString(jsonGet(output orelse .null, "dir")) orelse "dist";
     const output_maps = jsonGet(output orelse .null, "sourceMaps");
@@ -569,7 +580,10 @@ fn parseConfig(root: Json) BuildError!Config {
         }
 
         var define = transforms.DefineMap.init(alloc());
-        try define.put("process.env.NODE_ENV", "\"production\"");
+        try define.put(
+            "process.env.NODE_ENV",
+            if (mode == .development) "\"development\"" else "\"production\"",
+        );
         if (jsonGet(raw, "define")) |define_raw| {
             if (define_raw == .object) {
                 var it = define_raw.object.iterator();
@@ -605,7 +619,7 @@ fn parseConfig(root: Json) BuildError!Config {
             .out_dir = jsonString(jsonGet(raw, "outDir")) orelse
                 try std.fmt.allocPrint(alloc(), "{s}/{s}", .{ output_dir, name }),
             .source_maps = source_maps,
-            .minify = jsonBool(jsonGet(raw, "minify"), true),
+            .minify = jsonBool(jsonGet(raw, "minify"), mode == .production),
         });
     }
 
@@ -651,6 +665,7 @@ fn parseConfig(root: Json) BuildError!Config {
     }
 
     return .{
+        .mode = mode,
         .root = jsonString(jsonGet(root, "root")) orelse "",
         .node_path = node_path.items,
         .client_bundle = jsonString(jsonGet(root, "clientBundle")) orelse "browser",

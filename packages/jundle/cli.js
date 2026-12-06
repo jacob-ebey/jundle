@@ -13,11 +13,28 @@ const { values } = parseArgs({
       short: "c",
       default: "jundle.config.ts",
     },
+    mode: {
+      type: "string",
+    },
   },
 });
 
+if (
+  values.mode !== undefined &&
+  values.mode !== "development" &&
+  values.mode !== "production"
+) {
+  console.error(
+    `Invalid --mode ${JSON.stringify(values.mode)}: expected "development" or "production".`,
+  );
+  process.exit(1);
+}
+
 const configUrl = pathToFileURL(path.resolve(values.config)).href;
-const { default: config } = await import(configUrl);
+const { default: loaded } = await import(configUrl);
+const resolved = typeof loaded === "function" ? await loaded() : await loaded;
+const config =
+  values.mode === undefined ? resolved : { ...resolved, mode: values.mode };
 
 const result = await build(config);
 logBuildResult(result, config);

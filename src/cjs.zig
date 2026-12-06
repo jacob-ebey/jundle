@@ -132,6 +132,7 @@ const OpKind = enum {
     star,
     create_binding,
     typeof_bare,
+    module_member,
 };
 
 const Op = struct {
@@ -1764,6 +1765,40 @@ const Ctx = struct {
             return;
         }
         if (self.isIdent(member.object, "module")) {
+            // Computed reads (`module[requireString]`, React's
+            // development-build require probe) resolve against
+            // the bare-module snapshot `{ exports: ... }`, so
+            // the probe misses and its fallback runs. Static
+            // members (module.filename, module.require) and
+            // writes stay detailed errors.
+            const parent_is_write = blk: {
+                if (frame.parent == .null) break :blk false;
+                break :blk switch (self.tree.data(frame.parent)) {
+                    .assignment_expression => |a| self.unwrap(a.left) == node,
+                    .update_expression => |u| self.unwrap(u.argument) == node,
+                    .unary_expression => |u| u.operator == .delete and
+                        self.unwrap(u.argument) == node,
+                    else => false,
+                };
+            };
+            if (member.computed and !parent_is_write) {
+                if (mode == .ops) {
+                    const op_idx = try self.addOp(.{
+                        .kind = .module_member,
+                        .node = node,
+                        .parent = frame.parent,
+                        .name = "module",
+                        .identity = self.alias_module,
+                        .target = .module,
+                        .top_stmt = frame.context.top_stmt,
+                        .deferred = frame.context.deferred,
+                        .conditional = frame.context.conditional,
+                    });
+                    try self.op_by_node.put(@backingInt(node), op_idx);
+                }
+                try self.pushNode(stack, member.property, node, frame.context);
+                return;
+            }
             if (mode == .ops) {
                 const prop_name = if (member.computed)
                     (try self.constString(member.property)) orelse "<computed>"
@@ -4317,7 +4352,7 @@ const Ctx = struct {
                 }
                 try self.setSequence(op.node, expressions.items);
             },
-            .bare => {
+            .bare, .module_member => {
                 const representation = try self.representationNode(op.identity, op.node);
                 if (op.name != null and std.mem.eql(u8, op.name.?, "module")) {
                     const prop = try self.tree.addNode(.{ .object_property = .{
@@ -4331,7 +4366,18 @@ const Ctx = struct {
                     const object = try self.tree.addNode(.{ .object_expression = .{
                         .properties = try self.tree.addExtra(&.{prop}),
                     } }, self.tree.span(op.node));
-                    self.tree.setData(op.node, self.tree.data(object));
+                    if (op.kind == .module_member) {
+                        const member = self.tree.data(op.node).member_expression;
+                        const access = try self.tree.addNode(.{ .member_expression = .{
+                            .object = object,
+                            .property = member.property,
+                            .computed = member.computed,
+                            .optional = member.optional,
+                        } }, self.tree.span(op.node));
+                        self.tree.setData(op.node, self.tree.data(access));
+                    } else {
+                        self.tree.setData(op.node, self.tree.data(object));
+                    }
                 } else {
                     self.tree.setData(op.node, self.tree.data(representation));
                 }
