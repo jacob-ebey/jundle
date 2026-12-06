@@ -15,9 +15,11 @@ export const Counter = ({
   const [count_, action, pending] = useActionState(countReducer, initialCount);
   const [count, setOptimisticCount] = useOptimistic(count_);
 
-  const handleOptimistic = (event: React.SubmitEvent) => {
+  const handleSubmit = (event: React.SubmitEvent) => {
     startTransition(() => {
-      const parsed = parseCounterForm(new FormData(event.target));
+      const parsed = parseCounterForm(
+        new FormData(event.target, event.submitter),
+      );
       setOptimisticCount(parsed.intent === "decrement" ? count - 1 : count + 1);
     });
   };
@@ -25,7 +27,7 @@ export const Counter = ({
   return (
     <form
       action={action}
-      onSubmit={handleOptimistic}
+      onSubmit={handleSubmit}
       className="border-blue-400 -mx-4 mt-4 rounded-sm border border-dashed p-4"
     >
       <div>
@@ -34,6 +36,17 @@ export const Counter = ({
       </div>
       <button
         type="submit"
+        name="intent"
+        value="decrement"
+        className="rounded-xs bg-black px-2 py-0.5 text-sm text-white"
+      >
+        Decrement
+      </button>
+      &nbsp;
+      <button
+        type="submit"
+        name="intent"
+        value="increment"
         className="rounded-xs bg-black px-2 py-0.5 text-sm text-white"
       >
         Increment

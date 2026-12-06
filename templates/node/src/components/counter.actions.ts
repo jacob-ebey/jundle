@@ -2,7 +2,7 @@
 
 import { parseCounterForm } from "./counter.shared.ts";
 
-const delay = 1000;
+const delay = 300;
 
 export async function countReducer(count: number, formData: FormData) {
   const parsed = parseCounterForm(formData);
