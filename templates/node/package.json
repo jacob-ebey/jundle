@@ -15,7 +15,7 @@
     }
   },
   "scripts": {
-    "build": "jundle && tsc",
+    "build": "jundle --sonda ./dist/report.json && tsc",
     "start:hono": "node --enable-source-maps server-hono.ts",
     "start:remix": "node --enable-source-maps server-remix.ts"
   },
