@@ -6,7 +6,7 @@ import {
   createTemporaryReferenceSet as RSDCCreateTemporaryReferenceSet,
   encodeReply as RSDCEncodeReply,
   registerServerReference as RSDCRegisterServerReference,
-  // @ts-expect-error
+  // @ts-ignore
 } from "react-server-dom-webpack/client.node";
 
 import { createServerConsumerManifest } from "./client-manifest.ts";

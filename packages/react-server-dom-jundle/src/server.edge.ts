@@ -9,7 +9,7 @@ import {
   registerClientReference as RSDSRegisterClientReference,
   registerServerReference as RSDSRegisterServerReference,
   renderToReadableStream as RSDSRenderToReadableStream,
-  // @ts-expect-error
+  // @ts-ignore
 } from "react-server-dom-webpack/server.edge";
 
 import {

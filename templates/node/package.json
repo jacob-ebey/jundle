@@ -9,11 +9,11 @@
     }
   },
   "scripts": {
-    "build": "jundle"
+    "build": "jundle && tsc"
   },
   "dependencies": {
-    "hono": "catalog:",
-    "@hono/node-server": "catalog:"
+    "@hono/node-server": "catalog:",
+    "hono": "catalog:"
   },
   "devDependencies": {
     "@tsconfig/node-ts": "catalog:",
