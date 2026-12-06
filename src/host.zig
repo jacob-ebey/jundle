@@ -958,7 +958,7 @@ const SharedDirShard = struct {
     mutex: spin.RwMutex = .init,
     map: ?std.HashMap(
         []const u8,
-        std.Io.Dir,
+        ?std.Io.Dir,
         SharedDirContext,
         std.hash_map.default_max_load_percentage,
     ) = null,
@@ -983,7 +983,7 @@ fn sharedDirGet(abs_dir: []const u8) ?std.Io.Dir {
     shard.mutex.lockRead();
     defer shard.mutex.unlockRead();
     const map = &(shard.map orelse return null);
-    return map.get(abs_dir);
+    return map.get(abs_dir) orelse null;
 }
 
 /// Shared handle for an absolute directory, opening and
@@ -1027,51 +1027,76 @@ fn countDirOpenUncached(origin: DirOpenOrigin) void {
 }
 
 fn sharedDirPut(
-    allocator: std.mem.Allocator,
     abs_dir: []const u8,
     handle: std.Io.Dir,
     origin: DirOpenOrigin,
 ) DirHandle {
-    // Dupe the key before locking; close a duplicate handle
-    // after unlocking. No allocation or syscall under the
-    // write lock beyond the map insert itself.
-    const key = allocator.dupe(u8, abs_dir) catch null;
     var duplicate: ?std.Io.Dir = null;
     const shard = sharedDirShard(abs_dir);
     const result: DirHandle = blk: {
         shard.mutex.lock();
         defer shard.mutex.unlock();
-        if (shard.map == null) {
-            shard.map = std.HashMap(
-                []const u8,
-                std.Io.Dir,
-                SharedDirContext,
-                std.hash_map.default_max_load_percentage,
-            ).init(bump.allocator());
-            // Presize so inserts do not rehash under the lock.
-            shard.map.?.ensureTotalCapacity(64) catch {};
-        }
         const map = &shard.map.?;
-        if (map.get(abs_dir)) |existing| {
-            countDirOpenDuplicate(origin);
-            duplicate = handle;
-            break :blk .{ .handle = existing, .shared = true };
+        if (map.getPtr(abs_dir)) |slot| {
+            if (slot.*) |existing| {
+                countDirOpenDuplicate(origin);
+                duplicate = handle;
+                break :blk .{ .handle = existing, .shared = true };
+            }
+            slot.* = handle;
+            break :blk .{ .handle = handle, .shared = true };
         }
-        if (map.count() >= shared_dir_cap / 32 or key == null) {
-            countDirOpenUncached(origin);
-            break :blk .{ .handle = handle, .shared = false };
-        }
-        map.put(key.?, handle) catch {
-            countDirOpenUncached(origin);
-            break :blk .{ .handle = handle, .shared = false };
-        };
-        break :blk .{ .handle = handle, .shared = true };
+        countDirOpenUncached(origin);
+        break :blk .{ .handle = handle, .shared = false };
     };
     if (duplicate) |dup| {
         profile.count(.dir_close);
         closeDir(dup);
     }
     return result;
+}
+
+/// Claim the single-flight open for `abs_dir`. Returns the
+/// existing handle, or null with `claimed` set (caller opens,
+/// then sharedDirPut / sharedDirAbandon), or null unclaimed
+/// when another thread's open is in flight or past the cap.
+fn sharedDirClaim(
+    allocator: std.mem.Allocator,
+    abs_dir: []const u8,
+    claimed: *bool,
+) ?std.Io.Dir {
+    claimed.* = false;
+    const key = allocator.dupe(u8, abs_dir) catch return null;
+    const shard = sharedDirShard(abs_dir);
+    shard.mutex.lock();
+    defer shard.mutex.unlock();
+    if (shard.map == null) {
+        shard.map = std.HashMap(
+            []const u8,
+            ?std.Io.Dir,
+            SharedDirContext,
+            std.hash_map.default_max_load_percentage,
+        ).init(bump.allocator());
+        shard.map.?.ensureTotalCapacity(64) catch {};
+    }
+    const map = &shard.map.?;
+    if (map.get(abs_dir)) |existing| return existing;
+    if (map.contains(abs_dir)) return null;
+    if (map.count() >= shared_dir_cap / 32) return null;
+    map.put(key, null) catch return null;
+    claimed.* = true;
+    return null;
+}
+
+fn sharedDirAbandon(abs_dir: []const u8) void {
+    const shard = sharedDirShard(abs_dir);
+    shard.mutex.lock();
+    defer shard.mutex.unlock();
+    if (shard.map) |*map| {
+        if (map.getPtr(abs_dir)) |slot| {
+            if (slot.* == null) _ = map.remove(abs_dir);
+        }
+    }
 }
 
 /// Shared directory open, double-checked insert: no lock
@@ -1101,13 +1126,42 @@ fn sharedDirOpen(
         .shared => .dir_cache_shared_miss,
         .load => .dir_cache_load_shared_miss,
     });
+    var claimed = false;
+    if (sharedDirClaim(allocator, abs_dir, &claimed)) |handle| {
+        return .{ .handle = handle, .shared = true };
+    }
+    if (!claimed) {
+        // Another thread is opening this directory (or the
+        // cache is at cap): wait for its handle rather than
+        // duplicating the open. The opener always publishes
+        // or abandons; the bound is a safety net, after
+        // which we open uncached.
+        var spins: usize = 0;
+        while (spins < 100_000) : (spins += 1) {
+            std.Thread.yield() catch {};
+            if (sharedDirGet(abs_dir)) |handle| {
+                return .{ .handle = handle, .shared = true };
+            }
+            if (sharedDirClaim(allocator, abs_dir, &claimed)) |handle| {
+                return .{ .handle = handle, .shared = true };
+            }
+            if (claimed) break;
+        }
+    }
     profile.count(.dir_open);
     profile.count(switch (origin) {
         .shared => .dir_open_shared,
         .load => .dir_open_load,
     });
-    const opened = openDirAbsolute(abs_dir) catch return null;
-    return sharedDirPut(allocator, abs_dir, opened, origin);
+    const opened = openDirAbsolute(abs_dir) catch {
+        if (claimed) sharedDirAbandon(abs_dir);
+        return null;
+    };
+    if (!claimed) {
+        countDirOpenUncached(origin);
+        return .{ .handle = opened, .shared = false };
+    }
+    return sharedDirPut(abs_dir, opened, origin);
 }
 
 /// Lexically clean an absolute path in place into `buf`:
@@ -1176,8 +1230,10 @@ pub fn resetDirCache() void {
         if (shard.map) |*map| {
             var it = map.valueIterator();
             while (it.next()) |handle| {
-                profile.count(.dir_close);
-                closeDir(handle.*);
+                if (handle.*) |dir| {
+                    profile.count(.dir_close);
+                    closeDir(dir);
+                }
             }
             shard.map = null;
         }
