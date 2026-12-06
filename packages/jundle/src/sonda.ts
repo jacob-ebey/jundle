@@ -1,4 +1,8 @@
-import type { BuildResult } from "./types.ts";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { brotliCompressSync, gzipSync } from "node:zlib";
+
+import type { BuildResult, JundleConfig } from "./types.ts";
 
 /**
  * Sonda JSON report (https://sonda.dev), as consumed by the
@@ -50,8 +54,16 @@ export type SondaConnection = {
  * `asset` resources under their bundle/sub-graph. Static and
  * dynamic chunk dependencies become connections, as do entry
  * points.
+ *
+ * Browser-platform bundles (from `config`, falling back to a
+ * bundle named "browser") also get gzip/brotli sizes: the
+ * emitted files are read from disk and compressed, with each
+ * module's share allocated proportionally to its emitted size.
  */
-export function createSondaReport(result: BuildResult): SondaReport {
+export function createSondaReport(
+  result: BuildResult,
+  config: JundleConfig = {},
+): SondaReport {
   const resources: SondaResource[] = [];
   const connections: SondaConnection[] = [];
   const dependencies = new Map<string, Set<string>>();
@@ -89,6 +101,28 @@ export function createSondaReport(result: BuildResult): SondaReport {
     paths.add(path);
   };
 
+  let compressed = false;
+  const compressedSizes = (
+    bundleName: string,
+    bundle: { outDir: string },
+    file: string,
+  ): { gzip: number; brotli: number } => {
+    const platform =
+      config.bundles?.[bundleName]?.platform ??
+      (bundleName === "browser" ? "browser" : undefined);
+    if (platform !== "browser") return { gzip: 0, brotli: 0 };
+    try {
+      const contents = readFileSync(join(config.root ?? ".", bundle.outDir, file));
+      compressed = true;
+      return {
+        gzip: gzipSync(contents).length,
+        brotli: brotliCompressSync(contents).length,
+      };
+    } catch {
+      return { gzip: 0, brotli: 0 };
+    }
+  };
+
   for (const [bundleName, bundle] of Object.entries(result.manifest.bundles)) {
     for (const chunk of bundle.chunks) {
       const bySubgraph = new Map<string, { file: string; size: number }[]>();
@@ -100,16 +134,23 @@ export function createSondaReport(result: BuildResult): SondaReport {
         noteDependency(file);
       });
       const assetNames: string[] = [];
+      const chunkTotal = [...bySubgraph.values()]
+        .flat()
+        .reduce((sum, m) => sum + m.size, 0);
+      const chunkCompressed = compressedSizes(bundleName, bundle, chunk.file);
+      const share = (size: number, total: number): number =>
+        chunkTotal > 0 ? Math.round((total * size) / chunkTotal) : 0;
       for (const [subgraph, modules] of bySubgraph) {
         const assetName = `${bundleName}/${subgraph}/${chunk.file}`;
         assetNames.push(assetName);
+        const subgraphSize = modules.reduce((sum, m) => sum + m.size, 0);
         resources.push({
           kind: "asset",
           name: assetName,
           type: typeOf(chunk.file),
-          uncompressed: modules.reduce((sum, m) => sum + m.size, 0),
-          gzip: 0,
-          brotli: 0,
+          uncompressed: subgraphSize,
+          gzip: share(subgraphSize, chunkCompressed.gzip),
+          brotli: share(subgraphSize, chunkCompressed.brotli),
         });
         for (const module of modules) {
           resources.push({
@@ -118,8 +159,8 @@ export function createSondaReport(result: BuildResult): SondaReport {
             type: typeOf(module.file),
             format: typeOf(module.file) === "script" ? "esm" : "other",
             uncompressed: module.size,
-            gzip: 0,
-            brotli: 0,
+            gzip: share(module.size, chunkCompressed.gzip),
+            brotli: share(module.size, chunkCompressed.brotli),
             parent: assetName,
           });
         }
@@ -136,13 +177,14 @@ export function createSondaReport(result: BuildResult): SondaReport {
     }
     for (const asset of bundle.cssAssets ?? []) {
       const { subgraph } = parseKey(asset.id);
+      const assetCompressed = compressedSizes(bundleName, bundle, asset.file);
       resources.push({
         kind: "asset",
         name: `${bundleName}/${subgraph}/${asset.file}`,
         type: "style",
         uncompressed: asset.size ?? 0,
-        gzip: 0,
-        brotli: 0,
+        gzip: assetCompressed.gzip,
+        brotli: assetCompressed.brotli,
       });
       for (const moduleKey of asset.modules) noteDependency(parseKey(moduleKey).file);
     }
@@ -174,8 +216,8 @@ export function createSondaReport(result: BuildResult): SondaReport {
       generatedAt: new Date().toISOString(),
       integration: "unknown",
       sources: false,
-      gzip: false,
-      brotli: false,
+      gzip: compressed,
+      brotli: compressed,
     },
     resources: resources.sort((a, b) => a.name.localeCompare(b.name)),
     connections,

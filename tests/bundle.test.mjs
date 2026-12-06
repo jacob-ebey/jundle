@@ -414,10 +414,11 @@ test("createSondaReport groups bundles, sub-graphs, chunks, and modules", () => 
 test("CLI --sonda writes a Sonda JSON report to the given filepath", async (t) => {
   // Arrange
   const root = makeProject(t, {
-    "src/index.js": "export const out = 1;\n",
+    "src/index.js":
+      "export const out = " + JSON.stringify("x".repeat(500)) + ";\n",
     "jundle.config.js":
       "export default {\n" +
-      '  bundles: { main: { entries: ["./src/index.js"], platform: "node" } },\n' +
+      '  bundles: { main: { entries: ["./src/index.js"], platform: "browser" } },\n' +
       "};\n",
   });
   const cli = new URL("../packages/jundle/cli.js", import.meta.url).pathname;
@@ -434,12 +435,13 @@ test("CLI --sonda writes a Sonda JSON report to the given filepath", async (t) =
   const report = JSON.parse(
     fs.readFileSync(path.join(root, "reports/sonda.json"), "utf8"),
   );
-  assert.ok(report.metadata);
-  assert.ok(
-    report.resources.some(
-      (r) => r.kind === "asset" && r.name.startsWith("main/root/"),
-    ),
+  assert.equal(report.metadata.gzip, true);
+  assert.equal(report.metadata.brotli, true);
+  const asset = report.resources.find(
+    (r) => r.kind === "asset" && r.name.startsWith("main/root/"),
   );
+  assert.ok(asset.gzip > 0 && asset.gzip < asset.uncompressed);
+  assert.ok(asset.brotli > 0 && asset.brotli < asset.uncompressed);
   assert.ok(
     report.resources.some(
       (r) => r.kind === "chunk" && r.name === "src/index.js",

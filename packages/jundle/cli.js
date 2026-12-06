@@ -45,5 +45,5 @@ logBuildResult(result, config);
 if (values.sonda !== undefined) {
   const sondaPath = path.resolve(values.sonda);
   fs.mkdirSync(path.dirname(sondaPath), { recursive: true });
-  fs.writeFileSync(sondaPath, JSON.stringify(createSondaReport(result), null, 2) + "\n");
+  fs.writeFileSync(sondaPath, JSON.stringify(createSondaReport(result, config), null, 2) + "\n");
 }
