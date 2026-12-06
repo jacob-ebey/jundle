@@ -7116,13 +7116,21 @@ const ReferenceTarget = struct {
 // joins that chunk, several go to a shared chunk keyed by the
 // sorted owner set, none is an unreachable chunk. Client-entry-
 // point associations are tagged owners, never real owners.
-// Chunk ids are identity keys; names are identity-based, with
-// entry chunks unhashed and client-entry chunks fingerprinted.
+// Chunk ids are identity keys. Entry chunks are unhashed;
+// client-entry, split-point, and shared chunks carry a content
+// hash in their filename, computed after emission (see
+// finalizeChunkNames) so any content change invalidates the
+// name. Until then their name is a placeholder token.
 // ---------------------------------------------------------------------
 
 const Chunk = struct {
     id: []const u8,
+    /// Final filename; a placeholder token until
+    /// finalizeChunkNames runs for hashed chunks.
     name: []const u8,
+    /// Filename stem the content hash is appended to.
+    base_name: []const u8 = "",
+    hashed: bool = false,
     bundle: usize,
     modules: []const usize,
     static_deps: []const usize = &.{},
@@ -7450,7 +7458,8 @@ fn chunkBundle(
 
     var used_names = std.StringHashMap(void).init(alloc());
     for (builders.items) |builder| {
-        var name: []const u8 = undefined;
+        var base_name: []const u8 = undefined;
+        var hashed = true;
         if (builder.is_entry) {
             var entry_index = builder.modules.items[0];
             for (builder.modules.items) |index| {
@@ -7460,24 +7469,27 @@ fn chunkBundle(
                 }
             }
             const file = nodes.items[entry_index].file;
-            name = if (client_entries.contains(entry_index))
-                try std.fmt.allocPrint(
-                    alloc(),
-                    "{s}-{s}.js",
-                    .{ try replaceExt(file, ""), shortHash(builder.id) },
-                )
-            else
-                try replaceExt(file, ".js");
+            base_name = try replaceExt(file, "");
+            // Only client-entry chunks are browser assets;
+            // other entries keep a stable name.
+            hashed = client_entries.contains(entry_index);
         } else if (std.mem.startsWith(u8, builder.id, "shared:")) {
-            name = try std.fmt.allocPrint(alloc(), "shared-{s}.js", .{shortHash(builder.id)});
+            base_name = "shared";
         } else {
             const file = nodes.items[builder.modules.items[0]].file;
-            name = try std.fmt.allocPrint(
-                alloc(),
-                "{s}-{s}.js",
-                .{ try replaceExt(file, ""), shortHash(builder.id) },
-            );
+            base_name = try replaceExt(file, "");
         }
+        // Hashed chunks emit under a placeholder token naming
+        // the chunk identity; finalizeChunkNames swaps in
+        // "<base>-<content hash>.js" once contents are known.
+        var name = if (hashed)
+            try std.fmt.allocPrint(
+                alloc(),
+                "__jundle_chunk_{d}_{s}__.js",
+                .{ bundle_index, shortHash(builder.id) },
+            )
+        else
+            try std.fmt.allocPrint(alloc(), "{s}.js", .{base_name});
         var unique = name;
         var n: usize = 2;
         while (used_names.contains(unique)) {
@@ -7501,6 +7513,8 @@ fn chunkBundle(
         try chunks.append(alloc(), .{
             .id = builder.id,
             .name = unique,
+            .base_name = base_name,
+            .hashed = hashed,
             .bundle = bundle_index,
             .modules = builder.modules.items,
             .is_entry = builder.is_entry,
@@ -11090,7 +11104,7 @@ fn sourceMapJson(chunk_name: []const u8, map: MergedMap) BuildError![]const u8 {
 const EmitFile = struct { path: []const u8, contents: []const u8 };
 const EmitResult = struct {
     map_file: ?[]const u8 = null,
-    files: []const EmitFile = &.{},
+    files: []EmitFile = &.{},
 };
 
 fn emitChunk(chunk_index: usize) BuildError!EmitResult {
@@ -11317,6 +11331,203 @@ fn emitChunk(chunk_index: usize) BuildError!EmitResult {
     );
     try files.append(alloc(), .{ .path = out_path, .contents = code.items });
     return .{ .map_file = map_file, .files = files.items };
+}
+
+/// Replace hashed chunks' placeholder names with content-hash
+/// names. A chunk's hash covers its emitted contents (JS and
+/// source map, placeholders intact) plus the final names of the
+/// hashed chunks it references, so a change anywhere in its
+/// reference closure renames it — a cached copy can never be
+/// paired with newer dependencies. Reference cycles (dynamic
+/// imports, RSC references) hash as one SCC: every member's
+/// name covers every member's contents.
+fn finalizeChunkNames(results: []EmitResult) BuildError!void {
+    const count = chunks.items.len;
+    var token_index = std.StringHashMap(usize).init(alloc());
+    for (chunks.items, 0..) |chunk, i| {
+        if (chunk.hashed) try token_index.put(chunk.name, i);
+    }
+    if (token_index.count() == 0) return;
+
+    // Reference edges from placeholder tokens in emitted
+    // contents (specifiers, preloads, RSC reference ids,
+    // manifest dynamic imports — whatever emission produced).
+    const forward = try alloc().alloc(std.ArrayList(usize), count);
+    const reverse = try alloc().alloc(std.ArrayList(usize), count);
+    for (0..count) |i| {
+        forward[i] = .empty;
+        reverse[i] = .empty;
+    }
+    for (results, 0..) |result, i| {
+        for (result.files) |file| {
+            var rest = file.contents;
+            while (std.mem.indexOf(u8, rest, "__jundle_chunk_")) |at| {
+                rest = rest[at..];
+                const end = std.mem.indexOf(u8, rest, "__.js") orelse break;
+                const token = rest[0 .. end + "__.js".len];
+                if (token_index.get(token)) |target| {
+                    if (target != i) {
+                        try addUniqueUsize(&forward[i], target);
+                        try addUniqueUsize(&reverse[target], i);
+                    }
+                }
+                rest = rest[end + "__.js".len ..];
+            }
+        }
+    }
+
+    // SCCs importers-first; hash dependencies first.
+    const sccs = try kosaraju(count, forward, reverse);
+    const final_names = try alloc().alloc(?[]const u8, count);
+    @memset(final_names, null);
+    var used_names = std.StringHashMap(void).init(alloc());
+    for (chunks.items) |chunk| {
+        if (!chunk.hashed) try used_names.put(chunk.name, {});
+    }
+    var scc_index = sccs.len;
+    while (scc_index > 0) {
+        scc_index -= 1;
+        const scc = sccs[scc_index];
+        // External references: final names already computed.
+        var external: std.ArrayList([]const u8) = .empty;
+        for (scc) |member| {
+            for (forward[member].items) |target| {
+                if (final_names[target]) |name| {
+                    var exists = false;
+                    for (external.items) |existing| {
+                        if (std.mem.eql(u8, existing, name)) exists = true;
+                    }
+                    if (!exists) try external.append(alloc(), name);
+                }
+            }
+        }
+        std.mem.sort([]const u8, external.items, {}, struct {
+            fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.order(u8, a, b) == .lt;
+            }
+        }.lessThan);
+
+        // SCC hash: every member's contents plus external names.
+        var scc_hash = std.crypto.hash.sha2.Sha256.init(.{});
+        const members = try alloc().dupe(usize, scc);
+        std.mem.sort(usize, members, {}, std.sort.asc(usize));
+        for (members) |member| {
+            if (!chunks.items[member].hashed) continue;
+            for (results[member].files) |file| {
+                scc_hash.update(file.contents);
+                scc_hash.update(&.{0});
+            }
+        }
+        for (external.items) |name| {
+            scc_hash.update(name);
+            scc_hash.update(&.{0});
+        }
+        var scc_digest: [32]u8 = undefined;
+        scc_hash.final(&scc_digest);
+
+        for (members) |member| {
+            const chunk = &chunks.items[member];
+            if (!chunk.hashed) continue;
+            var hash = std.crypto.hash.sha2.Sha256.init(.{});
+            for (results[member].files) |file| {
+                hash.update(file.contents);
+                hash.update(&.{0});
+            }
+            hash.update(&scc_digest);
+            var digest: [32]u8 = undefined;
+            hash.final(&digest);
+            const hex = try std.fmt.allocPrint(alloc(), "{x}", .{digest});
+            var name = try std.fmt.allocPrint(
+                alloc(),
+                "{s}-{s}.js",
+                .{ chunk.base_name, hex[0..8] },
+            );
+            var n: usize = 2;
+            while (used_names.contains(name)) {
+                name = try std.fmt.allocPrint(
+                    alloc(),
+                    "{s}-{s}-{d}.js",
+                    .{ chunk.base_name, hex[0..8], n },
+                );
+                n += 1;
+            }
+            try used_names.put(name, {});
+            final_names[member] = name;
+        }
+    }
+
+    // Substitute placeholders everywhere they were emitted:
+    // file contents (including inside inline source maps),
+    // file paths, map filenames, and chunk names for the
+    // manifest.
+    for (results) |*result| {
+        for (result.files) |*file| {
+            file.contents = try substituteChunkNames(file.contents, &token_index, final_names);
+            file.path = try substituteChunkNames(file.path, &token_index, final_names);
+        }
+        if (result.map_file) |map_file| {
+            result.map_file = try substituteChunkNames(map_file, &token_index, final_names);
+        }
+    }
+    for (chunks.items, 0..) |*chunk, i| {
+        if (final_names[i]) |name| chunk.name = name;
+    }
+}
+
+fn substituteChunkNames(
+    text: []const u8,
+    token_index: *std.StringHashMap(usize),
+    final_names: []const ?[]const u8,
+) BuildError![]const u8 {
+    // Inline source maps carry the placeholder base64-encoded;
+    // decode, substitute, re-encode.
+    const marker = "sourceMappingURL=data:application/json;base64,";
+    if (std.mem.indexOf(u8, text, marker)) |at| {
+        const start = at + marker.len;
+        var end = start;
+        while (end < text.len and text[end] != '\n') end += 1;
+        const encoded = text[start..end];
+        const decoded_len = std.base64.standard.Decoder.calcSizeForSlice(encoded) catch
+            return substitutePlain(text, token_index, final_names);
+        const decoded = try alloc().alloc(u8, decoded_len);
+        std.base64.standard.Decoder.decode(decoded, encoded) catch
+            return substitutePlain(text, token_index, final_names);
+        const substituted = try substitutePlain(decoded, token_index, final_names);
+        const re_encoded = try alloc().alloc(
+            u8,
+            std.base64.standard.Encoder.calcSize(substituted.len),
+        );
+        _ = std.base64.standard.Encoder.encode(re_encoded, substituted);
+        const spliced = try std.fmt.allocPrint(
+            alloc(),
+            "{s}{s}{s}",
+            .{ text[0..start], re_encoded, text[end..] },
+        );
+        return substitutePlain(spliced, token_index, final_names);
+    }
+    return substitutePlain(text, token_index, final_names);
+}
+
+fn substitutePlain(
+    text: []const u8,
+    token_index: *std.StringHashMap(usize),
+    final_names: []const ?[]const u8,
+) BuildError![]const u8 {
+    if (std.mem.indexOf(u8, text, "__jundle_chunk_") == null) return text;
+    var out: std.ArrayList(u8) = .empty;
+    var rest = text;
+    while (std.mem.indexOf(u8, rest, "__jundle_chunk_")) |at| {
+        const tail = rest[at..];
+        const end = std.mem.indexOf(u8, tail, "__.js") orelse break;
+        const token = tail[0 .. end + "__.js".len];
+        const target = token_index.get(token) orelse break;
+        const name = final_names[target] orelse break;
+        try out.appendSlice(alloc(), rest[0..at]);
+        try out.appendSlice(alloc(), name);
+        rest = tail[end + "__.js".len ..];
+    }
+    try out.appendSlice(alloc(), rest);
+    return out.items;
 }
 
 // ---------------------------------------------------------------------
@@ -11855,6 +12066,7 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
             }
         };
         try parallelFor(chunks.items.len, Ctx{ .results = emit_results }, Ctx.run);
+        try finalizeChunkNames(emit_results);
         // Native writes in parallel (disjoint paths).
         var flat: std.ArrayList(EmitFile) = .empty;
         for (emit_results) |result| {

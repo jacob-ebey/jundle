@@ -226,6 +226,30 @@ test("ambient module declarations erase like other type-only syntax", async (t) 
   assert.equal(entry.out, 42);
 });
 
+test("hashed chunk filenames change when referenced content changes", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js":
+      'import { value } from "./lib.js";\nexport { value };\nexport const load = () => import("./lazy.js");\n',
+    "src/lazy.js": 'import { value } from "./lib.js";\nexport { value };\n',
+    "src/lib.js": 'export const value = "one";\n',
+  });
+  const lazyFile = (result) =>
+    result.manifest.bundles.main.chunks.find((chunk) =>
+      chunk.modules.some((module) => module.endsWith("src/lazy.js")),
+    ).file;
+
+  // Act
+  const first = lazyFile(await buildMain(root));
+  const repeat = lazyFile(await buildMain(root));
+  fs.writeFileSync(path.join(root, "src/lib.js"), 'export const value = "two";\n');
+  const changed = lazyFile(await buildMain(root));
+
+  // Assert
+  assert.equal(repeat, first);
+  assert.notEqual(changed, first);
+});
+
 test("JSX compiles to the automatic runtime", async (t) => {
   // Arrange
   const root = makeProject(t, {
