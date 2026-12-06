@@ -1,16 +1,16 @@
 import "server-only";
 
+import {
+  ReactSecurityPolicy,
+  reactActions,
+  reactRenderer,
+} from "#framework/remix.ts";
 import { createRouter, type RouterContext } from "remix/router";
 import { cop } from "remix/middleware/cop";
 
 import "./browser.tsx";
 import "./styles.css";
 
-import {
-  reactActions,
-  ReactSecurityPolicy,
-  reactRenderer,
-} from "./framework/remix.ts";
 import { About } from "./routes/about.tsx";
 import { Home } from "./routes/home.tsx";
 

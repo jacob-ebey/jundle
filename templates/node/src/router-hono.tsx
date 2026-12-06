@@ -2,11 +2,11 @@ import "server-only";
 
 import { Hono } from "hono";
 import { csrf } from "hono/csrf";
+import { reactActions, reactRenderer } from "#framework/hono.ts";
 
 import "./browser.tsx";
 import "./styles.css";
 
-import { reactActions, reactRenderer } from "./framework/hono.ts";
 import { About } from "./routes/about.tsx";
 import { Home } from "./routes/home.tsx";
 

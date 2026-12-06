@@ -59,7 +59,7 @@ export function installRouter(
             }),
           );
 
-          await payloadPromise;
+          await payloadPromise.catch(() => {});
 
           if (hydrated.endAsyncTask(task)) {
             startTransition(() => hydrated.setPayloadPromise(payloadPromise));

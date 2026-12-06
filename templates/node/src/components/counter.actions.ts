@@ -11,5 +11,6 @@ export async function countReducer(count: number, formData: FormData) {
     `${parsed.intent} from ${count} to ${newCount} with ${delay}md delay`,
   );
   await new Promise((r) => setTimeout(r, delay));
+  if (count === 6) throw new Error("no count greater than 6");
   return newCount;
 }

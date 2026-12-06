@@ -3,8 +3,10 @@
   "private": true,
   "type": "module",
   "imports": {
-    "#components/*.actions": "./src/components/*.actions.ts",
-    "#components/*": "./src/components/*.tsx",
+    "#components/*.ts": "./src/components/*.ts",
+    "#components/*.tsx": "./src/components/*.tsx",
+    "#framework/*.ts": "./src/framework/*.ts",
+    "#framework/*.tsx": "./src/framework/*.tsx",
     "#router-hono": {
       "types": "./src/router-hono.tsx",
       "default": "./dist/node/router-hono.js"
@@ -34,6 +36,7 @@
     "navigation-api-types": "^0.6.1",
     "react": "catalog:",
     "react-dom": "catalog:",
+    "react-error-boundary": "^6.1.6",
     "react-server-dom-jundle": "catalog:",
     "rsc-html-stream": "catalog:",
     "server-only": "catalog:",
