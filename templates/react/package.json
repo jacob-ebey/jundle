@@ -23,6 +23,7 @@
   "dependencies": {
     "@hono/node-server": "catalog:",
     "hono": "catalog:",
+    "hono-compress": "^1.0.2",
     "remix": "catalog:"
   },
   "devDependencies": {

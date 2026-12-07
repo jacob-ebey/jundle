@@ -4,6 +4,7 @@ packages:
   - templates/*
 allowBuilds:
   esbuild: false
+  hono-compress: false
 catalog:
   "@hono/node-server": ^2.1.11
   "@iconify-icons/material-symbols": "^2.0.5"

@@ -1,7 +1,7 @@
 import { Suspense } from "react";
 import { ErrorBoundary } from "@jundle/rsc/error-boundary";
 
-import favicon from "./favicon.png" with { type: "url", bundle: "browser" };
+import favicon from "./favicon.png" with { type: "url" };
 
 export function Document({ children }: { children?: React.ReactNode }) {
   return (

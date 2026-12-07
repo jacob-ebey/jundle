@@ -2,8 +2,9 @@
 
 import { Counter } from "#components/counter.tsx";
 import { countReducer } from "#components/counter.actions.ts";
+import { Suspense } from "react";
 
-export async function Home() {
+export function Home() {
   return (
     <main className="m-6 font-mono">
       <title>Jundle Template</title>
@@ -13,6 +14,15 @@ export async function Home() {
       <a href="/about" className="mt-4 inline-block underline">
         About page
       </a>
+      <hr className="my-4" />
+      <Suspense fallback={<p>Loading...</p>}>
+        <SlowContent />
+      </Suspense>
     </main>
   );
+}
+
+async function SlowContent() {
+  await new Promise((r) => setTimeout(r, 2000));
+  return <p>This was delayed by 2 seconds.</p>;
 }
