@@ -14,12 +14,12 @@ type CounterProps = {
 export function Counter({ countReducer, initialCount }: CounterProps) {
   return (
     <ErrorBoundary fallback={<p>Oops, did the counter go above 6?</p>}>
-      <CounterImp countReducer={countReducer} initialCount={initialCount} />
+      <CounterForm countReducer={countReducer} initialCount={initialCount} />
     </ErrorBoundary>
   );
 }
 
-function CounterImp({ countReducer, initialCount }: CounterProps) {
+function CounterForm({ countReducer, initialCount }: CounterProps) {
   const [count_, action, pending] = useActionState(countReducer, initialCount);
   const [count, setOptimisticCount] = useOptimistic(count_);
 
