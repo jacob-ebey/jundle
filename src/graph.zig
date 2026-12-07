@@ -4248,7 +4248,9 @@ fn buildParsedModule(
     // React asset transforms (PORT.md §6). Style preinit
     // runs on BOTH server and client transforms: components
     // render in both places and both need their styles.
-    if (reactPlugin() != null) {
+    if (is_server_entry and hasPlugin("@jundle/vue")) {
+        try assetTransform(index, bundle, env, file, .vue_server_entry);
+    } else if (reactPlugin() != null) {
         if (is_server_entry) {
             try assetTransform(index, bundle, env, file, .server_entry);
         } else if (is_client and
@@ -4784,7 +4786,7 @@ const Component = struct {
     call_arg: ?[]const u8, // props identifier or "{value, nonce}" reconstruction
 };
 
-fn collectComponents(tree: *ast.Tree) BuildError!struct {
+fn collectComponents(tree: *ast.Tree, any_name: bool) BuildError!struct {
     components: []Component,
     local_names: std.StringHashMap(void),
 } {
@@ -4803,7 +4805,7 @@ fn collectComponents(tree: *ast.Tree) BuildError!struct {
             .function => |func| {
                 if (func.id == .null or func.body == .null) continue;
                 const name = nodeName(tree, func.id);
-                if (name.len == 0 or !(name[0] >= 'A' and name[0] <= 'Z')) continue;
+                if (name.len == 0 or (!any_name and !(name[0] >= 'A' and name[0] <= 'Z'))) continue;
                 try local_names.put(name, {});
                 try components.append(alloc(), .{
                     .body = func.body,
@@ -4814,7 +4816,7 @@ fn collectComponents(tree: *ast.Tree) BuildError!struct {
                 for (tree.extra(var_decl.declarators)) |declarator_node| {
                     const declarator = tree.data(declarator_node).variable_declarator;
                     const name = nodeName(tree, declarator.id);
-                    if (name.len == 0 or !(name[0] >= 'A' and name[0] <= 'Z')) continue;
+                    if (name.len == 0 or (!any_name and !(name[0] >= 'A' and name[0] <= 'Z'))) continue;
                     if (declarator.init == .null) continue;
                     switch (tree.data(declarator.init)) {
                         .arrow_function_expression => |arrow| {
@@ -4920,13 +4922,13 @@ fn assetTransform(
     bundle: usize,
     env: ?[]const u8,
     file: []const u8,
-    kind: enum { server_entry, client, client_bundle },
+    kind: enum { server_entry, client, client_bundle, vue_server_entry },
 ) BuildError!void {
     _ = bundle;
     _ = env;
     const tree = modulePtr(index).?.tree.?;
-    const plugin = reactPlugin().?;
-    const collected = try collectComponents(tree);
+    const plugin = reactPlugin();
+    const collected = try collectComponents(tree, kind == .vue_server_entry);
 
     // Uncollected capital export (client only).
     var uncollected = false;
@@ -4965,7 +4967,7 @@ fn assetTransform(
             );
             try writer.print(
                 "import {{ getNonceRef as __jundle_getNonceRef_{s} }} from {s};\n",
-                .{ suffix, try jsonStringLiteral(try std.fmt.allocPrint(alloc(), "{s}/server", .{plugin.server_dom})) },
+                .{ suffix, try jsonStringLiteral(try std.fmt.allocPrint(alloc(), "{s}/server", .{plugin.?.server_dom})) },
             );
             try writer.print("function {s}() {{\n", .{helper});
             try writer.print("  const ref = __jundle_getNonceRef_{s}();\n", .{suffix});
@@ -4991,6 +4993,22 @@ fn assetTransform(
                 },
             );
         },
+        .vue_server_entry => {
+            try writer.print(
+                "import {{ registerAssets as __jundle_registerAssets_{s} }} from \"@jundle/vue/server\";\n",
+                .{suffix},
+            );
+            try writer.print("function {s}() {{\n", .{helper});
+            try writer.print(
+                "  __jundle_registerAssets_{s}({{ scripts: [{s}], preloads: [{s}], styles: [{s}] }});\n}}\n",
+                .{
+                    suffix,
+                    try jsonStringLiteral(try std.fmt.allocPrint(alloc(), "jundle:client-entries:{s}", .{key})),
+                    try jsonStringLiteral(try std.fmt.allocPrint(alloc(), "jundle:client-entry-deps:{s}", .{key})),
+                    try jsonStringLiteral(try std.fmt.allocPrint(alloc(), "jundle:css-assets:{s}", .{key})),
+                },
+            );
+        },
         .client, .client_bundle => {
             try writer.print(
                 "import {{ preloadModule as __jundle_preloadModule_{s}, preinit as __jundle_preinitStyle_{s} }} from \"react-dom\";\n",
@@ -4999,7 +5017,7 @@ fn assetTransform(
             if (collected.components.len > 0) {
                 try writer.print(
                     "import {{ useNonce as __jundle_useNonce_{s} }} from {s};\n",
-                    .{ suffix, try jsonStringLiteral(try std.fmt.allocPrint(alloc(), "{s}/client", .{plugin.server_dom})) },
+                    .{ suffix, try jsonStringLiteral(try std.fmt.allocPrint(alloc(), "{s}/client", .{plugin.?.server_dom})) },
                 );
                 try writer.print("function {s}(props) {{\n", .{helper});
                 try writer.print(

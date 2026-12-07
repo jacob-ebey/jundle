@@ -134,7 +134,30 @@ function compileSfc(
     parts.push(`__sfc_main.__scopeId = "data-v-${scopeId}";`);
   }
   parts.push("export default __sfc_main;");
-  return parts.join("\n");
+  return dedupeImports(parts.join("\n"));
+}
+
+/**
+ * Script, render, and ssrRender code each import their helpers
+ * from "vue"; merge duplicate named imports per source so the
+ * module declares each binding once.
+ */
+function dedupeImports(code: string): string {
+  const bySource = new Map<string, Set<string>>();
+  const pattern = /^import\s*\{([^}]*)\}\s*from\s*(["'][^"']+["']);?$/gm;
+  const stripped = code.replace(pattern, (_match, names: string, source: string) => {
+    const set = bySource.get(source) ?? new Set<string>();
+    for (const name of names.split(",")) {
+      const trimmed = name.trim();
+      if (trimmed) set.add(trimmed);
+    }
+    bySource.set(source, set);
+    return "";
+  });
+  const imports = [...bySource].map(
+    ([source, names]) => `import { ${[...names].join(", ")} } from ${source};`,
+  );
+  return [...imports, stripped].join("\n");
 }
 
 /**
