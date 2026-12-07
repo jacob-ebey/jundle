@@ -90,7 +90,7 @@ export async function callAction(request: Request): Promise<CallActionResult | u
         bodyPromise.then((body) => decodeReply(body, { temporaryReferences })),
       ]);
       const action = func(...args);
-      await action.catch(() => {});
+      await Promise.resolve(action).catch(() => {});
       return { action, temporaryReferences };
     } catch (reason) {
       return { action: Promise.reject(reason) };
