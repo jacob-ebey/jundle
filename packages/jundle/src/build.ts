@@ -708,9 +708,11 @@ export async function build(
           if (pluginResult) {
             return JSON.stringify({
               content:
-                typeof pluginResult.content === "string"
-                  ? pluginResult.content
-                  : Buffer.from(pluginResult.content).toString(),
+                args.moduleType === "url"
+                  ? Buffer.from(pluginResult.content as never).toString("base64")
+                  : typeof pluginResult.content === "string"
+                    ? pluginResult.content
+                    : Buffer.from(pluginResult.content).toString(),
               moduleType: pluginResult.moduleType,
             });
           }
@@ -726,7 +728,10 @@ export async function build(
           environment: string | null;
           bundleName: string;
         };
-        const source = payload.slice(nl + 1);
+        const source =
+          args.moduleType === "url"
+            ? Buffer.from(payload.slice(nl + 1), "base64")
+            : payload.slice(nl + 1);
         const plugin = userPlugins.find((p) => p.name === args.plugin);
         if (!plugin) return null;
         try {
@@ -738,7 +743,7 @@ export async function build(
               ) => string | null | Promise<string | null>;
             }
           ).transformSource;
-          if (transformSource) {
+          if (transformSource && typeof source === "string") {
             const pluginResult = await transformSource(args.id, source);
             return pluginResult != null && pluginResult !== source
               ? `${args.moduleType}\n${pluginResult}`
@@ -746,7 +751,7 @@ export async function build(
           }
           const pluginResult = await plugin.transform?.(
             args.moduleType as never,
-            source,
+            source as never,
             coreIdToHook(root, args.id, virtualIds),
             args.environment ?? undefined,
             args.bundleName,
@@ -761,9 +766,11 @@ export async function build(
             );
           }
           const content =
-            typeof pluginResult.content === "string"
-              ? pluginResult.content
-              : Buffer.from(pluginResult.content).toString();
+            args.moduleType === "url"
+              ? Buffer.from(pluginResult.content as never).toString("base64")
+              : typeof pluginResult.content === "string"
+                ? pluginResult.content
+                : Buffer.from(pluginResult.content).toString();
           return `${pluginResult.moduleType ?? args.moduleType}\n${content}`;
         } catch (error) {
           throw new Error(

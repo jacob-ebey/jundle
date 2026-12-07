@@ -712,6 +712,70 @@ test("url imports emit the asset into the named bundle", async (t) => {
   assert.deepEqual([...emitted], [0x89, 0x50, 0x4e, 0x47, 0x00, 0xff]);
 });
 
+test("url imports run asset transformation plugins", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js":
+      'import imgUrl from "./img.png" with { type: "url", bundle: "main" };\n' +
+      "export const out = imgUrl;\n",
+    "src/img.png": Buffer.from([1, 2, 3]),
+  });
+
+  // Act
+  const result = await buildMain(root, {
+    plugins: [
+      {
+        name: "invert",
+        transform(moduleType, content) {
+          if (moduleType !== "url") return null;
+          return {
+            content: Uint8Array.from(content, (byte) => 255 - byte),
+            moduleType: "url",
+          };
+        },
+      },
+    ],
+  });
+  const entry = await importEntry(root, result);
+
+  // Assert
+  const asset = result.manifest.bundles.main.assets[0];
+  assert.equal("/" + asset.file, entry.out);
+  const emitted = fs.readFileSync(
+    path.join(root, result.manifest.bundles.main.outDir, asset.file),
+  );
+  assert.deepEqual([...emitted], [254, 253, 252]);
+});
+
+test("css url imports point at the transformed CSS asset", async (t) => {
+  // Arrange: the stylesheet is also imported normally, so
+  // exactly one transformed asset should exist.
+  const root = makeProject(t, {
+    "src/index.js":
+      'import cssUrl from "./styles.css" with { type: "url", bundle: "browser" };\n' +
+      "export const out = cssUrl;\n",
+    "src/browser.js": 'import "./styles.css";\nexport const boot = true;\n',
+    "src/styles.css": ".box { color: red; }\n",
+  });
+
+  // Act
+  const result = await build({
+    root,
+    clientBundle: "browser",
+    bundles: {
+      main: { entries: ["./src/index.js"], platform: "node" },
+      browser: { entries: ["./src/browser.js"], platform: "browser" },
+    },
+  });
+  const entry = await importEntry(root, result);
+
+  // Assert
+  const browser = result.manifest.bundles.browser;
+  assert.equal(browser.cssAssets.length, 1);
+  assert.equal(entry.out, "/" + browser.cssAssets[0].file);
+  assert.equal(browser.assets.length, 0);
+});
+
 test("url imports require a known bundle attribute", async (t) => {
   // Arrange
   const missing = makeProject(t, {

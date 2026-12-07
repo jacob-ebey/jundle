@@ -198,7 +198,10 @@ export type JundlePlugin = {
   load?(id: string, moduleType: ModuleType | undefined): Promise<LoadResult | null | undefined>;
   /**
    * Transform a module. Content arrives as source text (CSS
-   * modules arrive as CSS text with moduleType "css"); return
+   * modules arrive as CSS text with moduleType "css"; url
+   * asset imports arrive as raw bytes with moduleType "url"
+   * and bundleName naming the target bundle — return the
+   * transformed bytes with moduleType "url"); return
    * source text or a SourceFile. Returning moduleType "css"
    * continues to CSS extraction/scoping; returning "module"
    * takes over the module entirely. A returned SourceFile may
@@ -259,6 +262,7 @@ export type ModuleType =
   | "addon"
   | "text"
   | "css"
+  | "url"
   | "external";
 
 export type ResolveResult = {

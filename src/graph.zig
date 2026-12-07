@@ -883,6 +883,11 @@ const UrlAsset = struct {
     contents: []const u8,
 };
 var url_assets: std.ArrayList(UrlAsset) = .empty;
+/// CSS nodes referenced by url imports: their transformed
+/// asset is the url target (no duplicate raw copy), so shake
+/// keeps them and generateCssAssets emits them into their
+/// bundle even when it is not the client bundle.
+var url_css_targets: std.ArrayList(usize) = .empty;
 /// Sharded string cache with a thread-local front cache:
 /// 128 independently spinlocked maps behind a direct-mapped
 /// TLS cache, so repeat lookups on one worker (the common
@@ -2340,6 +2345,74 @@ fn pluginTransform(
     return .{ .module_type = result_type, .source = result[nl + 1 ..] };
 }
 
+/// One plugin transform hook over url asset bytes. Bytes
+/// cross the RPC as base64 (the payload is text); the host
+/// decodes to Uint8Array for the hook and encodes its
+/// Uint8Array/string result back.
+fn pluginTransformUrl(
+    plugin: Plugin,
+    bundle: usize,
+    env: ?[]const u8,
+    file: []const u8,
+    bytes: []const u8,
+) BuildError!?[]const u8 {
+    var payload: std.ArrayList(u8) = .empty;
+    const writer = bufWriter(&payload);
+    try writer.writeAll("{\"plugin\":");
+    try jsonEscape(writer, plugin.name);
+    try writer.writeAll(",\"id\":");
+    try jsonEscape(writer, file);
+    try writer.writeAll(",\"moduleType\":\"url\",\"environment\":");
+    if (env) |e| try jsonEscape(writer, e) else try writer.writeAll("null");
+    try writer.writeAll(",\"bundleName\":");
+    try jsonEscape(writer, config.bundles[bundle].name);
+    try writer.writeAll("}\n");
+    const encoded = try alloc().alloc(
+        u8,
+        std.base64.standard.Encoder.calcSize(bytes.len),
+    );
+    _ = std.base64.standard.Encoder.encode(encoded, bytes);
+    try writer.writeAll(encoded);
+    const result = (try hostPlugin("transform", payload.items)) orelse return null;
+    const nl = std.mem.indexOfScalar(u8, result, '\n') orelse
+        return fail("plugin transform hook returned malformed result for {s}", .{file});
+    if (!std.mem.eql(u8, result[0..nl], "url")) {
+        return fail(
+            "plugin transform hook for url asset {s} must return moduleType \"url\", got \"{s}\".",
+            .{ file, result[0..nl] },
+        );
+    }
+    const body = result[nl + 1 ..];
+    const decoded_len = std.base64.standard.Decoder.calcSizeForSlice(body) catch
+        return fail("plugin transform hook returned invalid asset bytes for {s}", .{file});
+    const decoded = try alloc().alloc(u8, decoded_len);
+    std.base64.standard.Decoder.decode(decoded, body) catch
+        return fail("plugin transform hook returned invalid asset bytes for {s}", .{file});
+    return decoded;
+}
+
+/// Plugin load fallback for a url asset the native loader
+/// missed (virtual ids): hooks see moduleType "url" and
+/// return bytes, base64 across the RPC.
+fn pluginLoadUrl(file: []const u8) BuildError!?[]const u8 {
+    if (!config.plugin_hooks.load) return null;
+    var payload: std.ArrayList(u8) = .empty;
+    const writer = bufWriter(&payload);
+    try writer.writeAll("{\"id\":");
+    try jsonEscape(writer, file);
+    try writer.writeAll(",\"moduleType\":\"url\"}");
+    const result = (try hostPlugin("load", payload.items)) orelse return null;
+    const parsed = std.json.parseFromSlice(Json, alloc(), result, .{}) catch
+        return fail("plugin load hook returned invalid JSON", .{});
+    const content = jsonString(jsonGet(parsed.value, "content")) orelse return null;
+    const decoded_len = std.base64.standard.Decoder.calcSizeForSlice(content) catch
+        return fail("plugin load hook returned invalid asset bytes for {s}", .{file});
+    const decoded = try alloc().alloc(u8, decoded_len);
+    std.base64.standard.Decoder.decode(decoded, content) catch
+        return fail("plugin load hook returned invalid asset bytes for {s}", .{file});
+    return decoded;
+}
+
 /// Run plugins[start..] over CSS text. Hooks see moduleType
 /// "css" and the raw stylesheet; returning "css" continues
 /// to extraction, returning another type hands the module
@@ -2713,17 +2786,59 @@ fn loadAndTransform(
                         "the bundle attribute must name a configured bundle.",
                     .{ target_name, file },
                 );
-            const contents = host.loadFileBytes(alloc(), config.root, file) orelse {
-                if (host.takeError()) |message| return fail("{s}", .{message});
-                return fail("Failed to load url asset \"{s}\".", .{file});
+            const url_value = if (module_type == .css) blk: {
+                // A CSS url import is the transformed CSS
+                // asset itself: load the CSS module into the
+                // target bundle (plugin transforms, scoping,
+                // @import inlining, minification all apply)
+                // and point at its generated asset file. The
+                // filename is known only after CSS generation,
+                // so the module carries a placeholder that
+                // emission substitutes.
+                const css_index = try loadAndTransform(
+                    target_bundle,
+                    null,
+                    file,
+                    .css,
+                    chain,
+                    null,
+                );
+                var known = false;
+                for (url_css_targets.items) |existing| {
+                    if (existing == css_index) known = true;
+                }
+                if (!known) try url_css_targets.append(alloc(), css_index);
+                break :blk try std.fmt.allocPrint(
+                    alloc(),
+                    "__jundle_url_css_{d}__",
+                    .{css_index},
+                );
+            } else blk: {
+                var contents = host.loadFileBytes(alloc(), config.root, file);
+                if (contents == null) {
+                    _ = host.takeError();
+                    contents = try pluginLoadUrl(file);
+                }
+                var bytes = contents orelse
+                    return fail("Failed to load url asset \"{s}\".", .{file});
+                // Image/asset transformation plugins: hooks
+                // see the raw bytes (Uint8Array) with
+                // moduleType "url" and the target bundle name.
+                for (config.plugins) |plugin| {
+                    if (std.mem.eql(u8, plugin.name, "jundle:cjs-to-esm") or
+                        std.mem.eql(u8, plugin.name, "jundle:react")) continue;
+                    if (!config.plugin_hooks.transform) continue;
+                    if (try pluginTransformUrl(plugin, target_bundle, env, file, bytes)) |transformed| {
+                        bytes = transformed;
+                    }
+                }
+                const asset_file = try registerUrlAsset(target_bundle, file, bytes);
+                break :blk try std.fmt.allocPrint(alloc(), "/{s}", .{asset_file});
             };
-            const asset_file = try registerUrlAsset(target_bundle, file, contents);
             const source = try std.fmt.allocPrint(
                 alloc(),
                 "export default {s};\n",
-                .{try jsonStringLiteral(
-                    try std.fmt.allocPrint(alloc(), "/{s}", .{asset_file}),
-                )},
+                .{try jsonStringLiteral(url_value)},
             );
             const prepared = try prepareModule(bundle, env, file, variant, source, .module);
             if (modulePtr(index)) |module| {
@@ -6660,6 +6775,12 @@ fn shake() BuildError!void {
                 try state.markAllExports(css_node);
             }
         }
+    }
+
+    for (url_css_targets.items) |css_node| {
+        state.keep_modules[css_node].store(true, .release);
+        try state.markModule(css_node);
+        try state.markAllExports(css_node);
     }
 
     {
@@ -11775,6 +11896,13 @@ fn finalizeChunkNames(results: []EmitResult) BuildError!void {
     for (chunks.items, 0..) |chunk, i| {
         if (chunk.hashed) try token_index.put(chunk.name, i);
     }
+    // Url CSS placeholders substitute regardless of hashed
+    // chunks (an unhashed entry may carry one).
+    for (results) |*result| {
+        for (result.files) |*file| {
+            file.contents = try substitutePlain(file.contents, &token_index, &.{});
+        }
+    }
     if (token_index.count() == 0) return;
 
     // Reference edges from placeholder tokens in emitted
@@ -11941,9 +12069,28 @@ fn substitutePlain(
     token_index: *std.StringHashMap(usize),
     final_names: []const ?[]const u8,
 ) BuildError![]const u8 {
-    if (std.mem.indexOf(u8, text, "__jundle_chunk_") == null) return text;
+    var result = text;
+    if (std.mem.indexOf(u8, result, "__jundle_url_css_") != null) {
+        var out: std.ArrayList(u8) = .empty;
+        var rest = result;
+        while (std.mem.indexOf(u8, rest, "__jundle_url_css_")) |at| {
+            const tail = rest[at + "__jundle_url_css_".len ..];
+            const end = std.mem.indexOf(u8, tail, "__") orelse break;
+            const css_index = std.fmt.parseInt(usize, tail[0..end], 10) catch break;
+            const css = modulePtr(css_index).?.css orelse break;
+            const asset_file = css.asset_file orelse break;
+            try out.appendSlice(alloc(), rest[0..at]);
+            try out.append(alloc(), '/');
+            try out.appendSlice(alloc(), asset_file);
+            rest = tail[end + 2 ..];
+        }
+        try out.appendSlice(alloc(), rest);
+        result = out.items;
+    }
+    if (final_names.len == 0) return result;
+    if (std.mem.indexOf(u8, result, "__jundle_chunk_") == null) return result;
     var out: std.ArrayList(u8) = .empty;
-    var rest = text;
+    var rest = result;
     while (std.mem.indexOf(u8, rest, "__jundle_chunk_")) |at| {
         const tail = rest[at..];
         const end = std.mem.indexOf(u8, tail, "__.js") orelse break;
@@ -12220,7 +12367,13 @@ fn generateCssAssets() BuildError!void {
         const module = modulePtr(index) orelse continue;
         const css = module.css orelse continue;
         if (module.dropped) continue;
-        if (client_bundle != null and node.bundle != client_bundle) continue;
+        if (client_bundle != null and node.bundle != client_bundle) {
+            var url_target = false;
+            for (url_css_targets.items) |target| {
+                if (target == index) url_target = true;
+            }
+            if (!url_target) continue;
+        }
         var external_imports: std.ArrayList([]const u8) = .empty;
         var asset_modules: std.ArrayList([]const u8) = .empty;
         const rendered = try renderCss(index, &external_imports, &asset_modules);
@@ -12369,6 +12522,7 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
     client_entry_imports = std.AutoHashMap(usize, std.ArrayList(usize)).init(alloc());
     css_imports = std.AutoHashMap(usize, std.ArrayList(CssImport)).init(alloc());
     url_assets = .empty;
+    url_css_targets = .empty;
     css_asset_contents = .empty;
     load_cache.reset();
     resolve_cache.reset();
