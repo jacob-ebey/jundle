@@ -51,7 +51,9 @@ export type SondaConnection = {
  * sub-graphs becomes one asset per sub-graph, partitioning its
  * modules), and each source module in it becomes a `chunk`
  * resource sized by its emitted byte size. CSS assets become
- * `asset` resources under their bundle/sub-graph. Static and
+ * `asset` resources under their bundle/sub-graph, and
+ * fingerprinted url-import assets become `asset` resources
+ * under `<bundle>/root/`. Static and
  * dynamic chunk dependencies become connections, as do entry
  * points. Input files become `filesystem` resources (deduped
  * by path across bundles/sub-graphs) with import connections
@@ -221,6 +223,18 @@ export function createSondaReport(result: BuildResult, config: JundleConfig = {}
         brotli: assetCompressed.brotli,
       });
       for (const moduleKey of asset.modules) noteDependency(parseKey(moduleKey).file);
+    }
+    for (const asset of bundle.assets ?? []) {
+      const assetCompressed = compressedSizes(bundleName, bundle, asset.file);
+      resources.push({
+        kind: "asset",
+        name: `${bundleName}/root/${asset.file}`,
+        type: typeOf(asset.file),
+        uncompressed: asset.size ?? 0,
+        gzip: assetCompressed.gzip,
+        brotli: assetCompressed.brotli,
+      });
+      noteDependency(asset.source);
     }
   }
 

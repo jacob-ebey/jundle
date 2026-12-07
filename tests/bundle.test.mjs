@@ -328,7 +328,7 @@ test("createSondaReport groups bundles, sub-graphs, chunks, and modules", () => 
             },
           ],
           cssAssets: [],
-          assets: [],
+          assets: [{ file: "img-abc.png", source: "src/img.png", size: 12345 }],
           cssAssetsByEntry: {},
           cssAssetsByServerEntry: {},
           clientChunksByServerEntry: {},
@@ -415,6 +415,7 @@ test("createSondaReport groups bundles, sub-graphs, chunks, and modules", () => 
     report.resources.filter((r) => r.kind === "asset").map((r) => [r.name, r.uncompressed]),
     [
       ["browser/root/browser.js", 120],
+      ["browser/root/img-abc.png", 12345],
       ["node/react-client/shared-abc.js", 200],
       ["node/root/shared-abc.js", 1300],
       ["node/root/styles-abc.css", 50],
