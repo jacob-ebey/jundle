@@ -53,7 +53,7 @@ export function installRouter(hydrated: Hydrated, { optOut }: RouterOptions = {}
             }),
           );
 
-          await payloadPromise.catch(() => {});
+          await payloadPromise;
 
           if (hydrated.endAsyncTask(task)) {
             startTransition(() => hydrated.setPayloadPromise(payloadPromise));
