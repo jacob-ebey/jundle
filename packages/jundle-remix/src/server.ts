@@ -29,15 +29,49 @@ export function registerAssets(assets: Partial<RemixAssets>): void {
   for (const style of assets.styles ?? []) store.styles.add(style);
 }
 
-/** Assets registered so far in this render. */
-export function getAssets(): RemixAssets {
-  const store = storage.getStore();
-  return {
-    scripts: [...(store?.scripts ?? [])],
-    preloads: [...(store?.preloads ?? [])],
-    styles: [...(store?.styles ?? [])],
-  };
-}
+export type ScriptEntry = {
+  href: string;
+  preloads: string[];
+  importMap: { imports: Record<string, string> };
+};
+
+/**
+ * Pass to the Remix render middleware: `render({ assets })`.
+ * The plugin rewrites `clientEntry(import.meta.url, ...)` to a
+ * `file:` entry ID naming the built client chunk, so the
+ * renderer resolves it through `getScriptEntry` and emits
+ * modulepreload tags for the chunk (and its deps) in the
+ * document head — flattening the load waterfall instead of
+ * discovering client chunks after the browser entry runs.
+ *
+ * Calling `assets()` returns the assets registered for this
+ * render (browser entry scripts, preloads, styles) for the
+ * document shell to emit.
+ */
+export const assets: {
+  (): RemixAssets;
+  getScriptEntry(filePath: string): Promise<ScriptEntry>;
+} = Object.assign(
+  (): RemixAssets => {
+    const store = storage.getStore();
+    return {
+      scripts: [...(store?.scripts ?? [])],
+      preloads: [...(store?.preloads ?? [])],
+      styles: [...(store?.styles ?? [])],
+    };
+  },
+  {
+    async getScriptEntry(filePath: string): Promise<ScriptEntry> {
+      const href = filePath.replace(/^file:/, "");
+      const { preloads } = assets();
+      return {
+        href,
+        preloads: [href, ...preloads.filter((p) => p !== href)],
+        importMap: { imports: {} },
+      };
+    },
+  },
+);
 
 /** Run a render, collecting the assets its server-entry registered. */
 export async function withAssets<T>(

@@ -17,10 +17,11 @@ export type RemixOptions = {
  *   (core emits the React automatic runtime import; the
  *   plugin aliases it).
  * - `clientEntry(import.meta.url, ...)` becomes
- *   `clientEntry(new URL("./<file>", import.meta.url).pathname, ...)`,
- *   so the entry ID is the built client chunk's URL and the
- *   browser runtime loads it directly — no asset server
- *   resolution needed.
+ *   `clientEntry("file:" + new URL("./<file>", import.meta.url).pathname, ...)`,
+ *   so the entry ID names the built client chunk and the
+ *   render middleware resolves it through the `assets`
+ *   function from `@jundle/remix/server`, emitting
+ *   modulepreload tags that flatten the load waterfall.
  */
 export function remix(options: RemixOptions = {}): JundlePlugin {
   return {
@@ -43,7 +44,7 @@ export function remix(options: RemixOptions = {}): JundlePlugin {
       const file = id.split("?")[0].split("/").at(-1);
       const transformed = content.replace(
         /clientEntry\(\s*import\.meta\.url\s*,/g,
-        `clientEntry(new URL("./${file}", import.meta.url).pathname,`,
+        `clientEntry("file:" + new URL("./${file}", import.meta.url).pathname,`,
       );
       if (transformed === content) return null;
       return { content: transformed, moduleType: "module" };

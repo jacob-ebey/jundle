@@ -5,6 +5,8 @@ import { asyncContext } from "remix/middleware/async-context";
 import { render } from "remix/middleware/render";
 import { staticFiles } from "remix/middleware/static";
 
+import { assets } from "@jundle/remix/server";
+
 // The client entry and global styles: the Remix plugin
 // auto-injects the assets this server-entry reaches
 // (scripts, preloads, and styles) into the render.
@@ -27,7 +29,7 @@ const controller = createController(routes, {
 });
 
 export const router = createRouter({
-  middleware: [staticFiles("./dist/browser"), asyncContext(), render()],
+  middleware: [staticFiles("./dist/browser"), asyncContext(), render({ assets })],
 });
 
 if (import.meta.env.DEV) {
