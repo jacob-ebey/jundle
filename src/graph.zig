@@ -296,7 +296,7 @@ const Bundle = struct {
 const Plugin = struct {
     name: []const u8,
     server_dom: []const u8 = "react-server-dom-jundle",
-    /// @jundle/vue injectAssets option; defaults true.
+    /// Framework plugin injectAssets option; defaults true.
     inject_assets: bool = true,
 };
 
@@ -372,11 +372,18 @@ fn hasPlugin(name: []const u8) bool {
     return false;
 }
 
-fn vueInjectsAssets() bool {
+/// Framework plugin (@jundle/vue, @jundle/svelte) whose
+/// server-entry asset injection is enabled, if any.
+fn frameworkAssetPlugin() ?[]const u8 {
     for (config.plugins) |plugin| {
-        if (std.mem.eql(u8, plugin.name, "@jundle/vue")) return plugin.inject_assets;
+        if ((std.mem.eql(u8, plugin.name, "@jundle/vue") or
+            std.mem.eql(u8, plugin.name, "@jundle/svelte")) and
+            plugin.inject_assets)
+        {
+            return plugin.name;
+        }
     }
-    return false;
+    return null;
 }
 
 fn reactPlugin() ?Plugin {
@@ -4258,8 +4265,8 @@ fn buildParsedModule(
     // React asset transforms (PORT.md §6). Style preinit
     // runs on BOTH server and client transforms: components
     // render in both places and both need their styles.
-    if (is_server_entry and vueInjectsAssets()) {
-        try assetTransform(index, bundle, env, file, .vue_server_entry);
+    if (is_server_entry and frameworkAssetPlugin() != null) {
+        try assetTransform(index, bundle, env, file, .framework_server_entry);
     } else if (reactPlugin() != null) {
         if (is_server_entry) {
             try assetTransform(index, bundle, env, file, .server_entry);
@@ -4932,13 +4939,13 @@ fn assetTransform(
     bundle: usize,
     env: ?[]const u8,
     file: []const u8,
-    kind: enum { server_entry, client, client_bundle, vue_server_entry },
+    kind: enum { server_entry, client, client_bundle, framework_server_entry },
 ) BuildError!void {
     _ = bundle;
     _ = env;
     const tree = modulePtr(index).?.tree.?;
     const plugin = reactPlugin();
-    const collected = try collectComponents(tree, kind == .vue_server_entry);
+    const collected = try collectComponents(tree, kind == .framework_server_entry);
 
     // Uncollected capital export (client only).
     var uncollected = false;
@@ -5003,10 +5010,10 @@ fn assetTransform(
                 },
             );
         },
-        .vue_server_entry => {
+        .framework_server_entry => {
             try writer.print(
-                "import {{ registerAssets as __jundle_registerAssets_{s} }} from \"@jundle/vue/server\";\n",
-                .{suffix},
+                "import {{ registerAssets as __jundle_registerAssets_{s} }} from \"{s}/server\";\n",
+                .{ suffix, frameworkAssetPlugin().? },
             );
             try writer.print("function {s}() {{\n", .{helper});
             try writer.print(

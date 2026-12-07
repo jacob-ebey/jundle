@@ -10,7 +10,11 @@ import {
 import type { JundlePlugin } from "jundle";
 
 export type VueOptions = {
-  /** Production mode for the SFC compiler (hashed CSS vars, no dev warnings). */
+  /**
+   * Production mode for the SFC compiler (hashed CSS vars, no
+   * dev warnings). Defaults to the jundle `mode` (development
+   * mode compiles non-production); set explicitly to override.
+   */
   isProd?: boolean;
   /**
    * Inject required assets (client entry scripts, preloads,
@@ -193,7 +197,7 @@ function dedupeImports(code: string): string {
  * minification apply. Custom blocks are ignored.
  */
 export function vue(options: VueOptions = {}): JundlePlugin {
-  const isProd = options.isProd ?? process.env.NODE_ENV === "production";
+  let isProd = options.isProd ?? true;
   const styles = new Map<string, string>();
   // Graph context -> SSR or not, learned in the config hook
   // from the client/server bundles' resolution contexts.
@@ -218,6 +222,9 @@ export function vue(options: VueOptions = {}): JundlePlugin {
       return null;
     },
     config(userConfig) {
+      if (options.isProd === undefined) {
+        isProd = userConfig.mode !== "development";
+      }
       const vueAliases = {
         vue$: "vue/dist/vue.runtime.esm-bundler.js",
         "@vue/runtime-dom$": "@vue/runtime-dom/dist/runtime-dom.esm-bundler.js",
