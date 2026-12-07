@@ -904,6 +904,45 @@ test("solid injectAssets false skips the server-entry assets transform", async (
   assert.equal(globalThis.__solidAssets.length, 0);
 });
 
+test("remix injectAssets false skips the server-entry assets transform", async (t) => {
+  // Arrange
+  const files = {
+    "src/render.js":
+      '"use server-entry";\nimport "./browser.js";\nexport const router = {};\n',
+    "src/browser.js": '"use client-entry";\nexport const boot = true;\n',
+    "node_modules/@jundle/remix/package.json":
+      '{"name":"@jundle/remix","type":"module","exports":{".":"./index.js","./server":"./server.js"}}',
+    "node_modules/@jundle/remix/index.js": "export {};\n",
+    "node_modules/@jundle/remix/server.js":
+      "export function registerAssets(assets) { (globalThis.__remixAssets ??= []).push(assets); }\n",
+  };
+  const config = (root, injectAssets) => ({
+    root,
+    clientBundle: "browser",
+    serverBundle: "node",
+    bundles: {
+      browser: {},
+      node: { entries: ["./src/render.js"] },
+    },
+    plugins: [{ name: "@jundle/remix", options: { injectAssets } }],
+  });
+
+  // Act
+  globalThis.__remixAssets = [];
+  const onRoot = makeProject(t, files);
+  const on = await build(config(onRoot, true));
+  await importEntry(onRoot, on, "node");
+  const offRoot = makeProject(t, files);
+  const off = await build(config(offRoot, false));
+  await importEntry(offRoot, off, "node");
+
+  // Assert: a router-exporting server entry registers
+  // assets at load only when enabled.
+  assert.equal(globalThis.__remixAssets.length, 1);
+  assert.match(globalThis.__remixAssets[0].scripts[0], /^\/browser-.*\.js$/);
+  assert.equal(globalThis.__remixAssets.length, 1);
+});
+
 test("css url imports point at the transformed CSS asset", async (t) => {
   // Arrange: the stylesheet is also imported normally, so
   // exactly one transformed asset should exist.

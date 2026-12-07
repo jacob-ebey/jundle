@@ -378,7 +378,8 @@ fn frameworkAssetPlugin() ?[]const u8 {
     for (config.plugins) |plugin| {
         if ((std.mem.eql(u8, plugin.name, "@jundle/vue") or
             std.mem.eql(u8, plugin.name, "@jundle/svelte") or
-            std.mem.eql(u8, plugin.name, "@jundle/solid")) and
+            std.mem.eql(u8, plugin.name, "@jundle/solid") or
+            std.mem.eql(u8, plugin.name, "@jundle/remix")) and
             plugin.inject_assets)
         {
             return plugin.name;
@@ -3416,6 +3417,19 @@ fn prepareModule(
         }
     }
 
+    // Plugin transforms may introduce import.meta.glob /
+    // new URL asset references (e.g. the Remix plugin's
+    // clientEntry rewrite); expand those too.
+    if (try expandMetaTransforms(bundle, file, source, tree)) |expanded| {
+        source = expanded;
+        tree.* = parseTree(source, .{
+            .lang = if (css_out != null) .js else .fromPath(file),
+            .source_type = .module,
+            .preserve_parens = false,
+        }) catch |err| return oom(err);
+        try checkParseDiagnostics(file, source, tree);
+    }
+
     // JSX + namespace desugar + semantic
     // analysis run here, on discovery workers, instead of on
     // the sequential DFS in buildParsedModule/linkModule; the
@@ -4973,6 +4987,10 @@ fn assetTransform(
     // Client-bundle modules importing CSS get a top-level
     // style helper even without a collected component.
     if (kind == .client_bundle and collected.components.len == 0) uncollected = true;
+    // Framework server entries may export a router instead of
+    // a render function (Remix); register assets at load.
+    if (kind == .framework_server_entry and collected.components.len == 0)
+        uncollected = true;
     if (collected.components.len == 0 and !uncollected) return;
     // Helper injection rewrites the tree: cached semantic
     // model/records no longer describe it.
@@ -5037,6 +5055,7 @@ fn assetTransform(
                     try jsonStringLiteral(try std.fmt.allocPrint(alloc(), "jundle:css-assets:{s}", .{key})),
                 },
             );
+            if (uncollected) try writer.print("{s}();\n", .{helper});
         },
         .client, .client_bundle => {
             try writer.print(
