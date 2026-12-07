@@ -3230,7 +3230,47 @@ fn prepareModule(
     {
         const start = profile.begin();
         defer profile.end(.define, start);
-        _ = transforms.applyDefines(tree, config.bundles[bundle].define) catch |err| return oom(err);
+        var define = config.bundles[bundle].define;
+        if (std.mem.indexOf(u8, source, "import.meta.env") != null and
+            !define.contains("import.meta.env.CONTEXT"))
+        {
+            // CONTEXT is per-graph: the resolution context of
+            // the graph this module is built for.
+            define = define.clone() catch |err| return oom(err);
+            const context = contextFor(bundle, env);
+            const context_value = if (context) |ctx|
+                try jsonStringLiteral(ctx)
+            else
+                "undefined";
+            define.put("import.meta.env.CONTEXT", context_value) catch |err|
+                return oom(err);
+            const bundle_value = try jsonStringLiteral(config.bundles[bundle].name);
+            if (!define.contains("import.meta.env.BUNDLE")) {
+                define.put("import.meta.env.BUNDLE", bundle_value) catch |err|
+                    return oom(err);
+            }
+            if (!define.contains("import.meta.env")) unreachable;
+            const mode = config.bundles[bundle].define.get("import.meta.env.MODE").?;
+            const dev = config.bundles[bundle].define.get("import.meta.env.DEV").?;
+            const prod = config.bundles[bundle].define.get("import.meta.env.PROD").?;
+            const env_object = try std.fmt.allocPrint(
+                alloc(),
+                "({{ MODE: {s}, DEV: {s}, PROD: {s}, CONTEXT: {s}, BUNDLE: {s} }})",
+                .{ mode, dev, prod, context_value, bundle_value },
+            );
+            // Only override the env object when the user did
+            // not define it themselves: the bundle define map
+            // always contains our default, so check whether it
+            // still matches the mode-derived shape.
+            const existing = define.get("import.meta.env").?;
+            if (std.mem.indexOf(u8, existing, "CONTEXT") == null and
+                std.mem.startsWith(u8, existing, "({ MODE:"))
+            {
+                define.put("import.meta.env", env_object) catch |err|
+                    return oom(err);
+            }
+        }
+        _ = transforms.applyDefines(tree, define) catch |err| return oom(err);
     }
 
     // Plugin pipeline in order. Built-ins run in Zig; unknown

@@ -26,6 +26,10 @@ interface ImportMetaEnv {
   readonly MODE: "development" | "production";
   readonly DEV: boolean;
   readonly PROD: boolean;
+  /** Resolution context of the graph this module is built for. */
+  readonly CONTEXT: string | undefined;
+  /** Name of the bundle this module is built for. */
+  readonly BUNDLE: string;
   [key: string]: unknown;
 }
 

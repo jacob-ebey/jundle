@@ -836,6 +836,39 @@ test("import.meta.env reflects the build mode", async (t) => {
   assert.deepEqual(dev.out, ["development", true, false]);
 });
 
+test("import.meta.env.CONTEXT is the graph resolution context", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js":
+      'import { ctx as altCtx } from "./alt.js" with { env: "alt" };\n' +
+      "export const out = [import.meta.env.CONTEXT, altCtx, import.meta.env, import.meta.env.BUNDLE];\n",
+    "src/alt.js": "export const ctx = import.meta.env.CONTEXT;\n",
+  });
+
+  // Act
+  const result = await build({
+    root,
+    bundles: {
+      main: {
+        entries: ["./src/index.js"],
+        platform: "node",
+        graph: {
+          resolution: { context: "react-server" },
+          environments: { alt: { context: "react-client" } },
+        },
+      },
+    },
+  });
+  const entry = await importEntry(root, result);
+
+  // Assert
+  assert.equal(entry.out[0], "react-server");
+  assert.equal(entry.out[1], "react-client");
+  assert.equal(entry.out[2].CONTEXT, "react-server");
+  assert.equal(entry.out[2].BUNDLE, "main");
+  assert.equal(entry.out[3], "main");
+});
+
 test("import.meta.glob expands lazy and eager patterns", async (t) => {
   // Arrange
   const root = makeProject(t, {
