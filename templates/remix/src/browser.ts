@@ -4,7 +4,7 @@ import { run } from "remix/component";
 
 const app = run({
   async loadModule(moduleUrl, exportName) {
-    const mod = await import(/* @vite-ignore */ moduleUrl);
+    const mod = await import(moduleUrl);
     const Component = mod[exportName];
     if (typeof Component !== "function") {
       throw new Error(`Unknown component: ${moduleUrl}#${exportName}`);
