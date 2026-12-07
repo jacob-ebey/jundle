@@ -907,8 +907,7 @@ test("solid injectAssets false skips the server-entry assets transform", async (
 test("remix injectAssets false skips the server-entry assets transform", async (t) => {
   // Arrange
   const files = {
-    "src/render.js":
-      '"use server-entry";\nimport "./browser.js";\nexport const router = {};\n',
+    "src/render.js": '"use server-entry";\nimport "./browser.js";\nexport const router = {};\n',
     "src/browser.js": '"use client-entry";\nexport const boot = true;\n',
     "node_modules/@jundle/remix/package.json":
       '{"name":"@jundle/remix","type":"module","exports":{".":"./index.js","./server":"./server.js"}}',

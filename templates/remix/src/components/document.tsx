@@ -1,9 +1,7 @@
 import { getAssets } from "@jundle/remix/server";
 import type { Handle, RemixNode } from "remix/component";
 
-export function Document(
-  handle: Handle<{ title: string; children?: RemixNode }>,
-) {
+export function Document(handle: Handle<{ title: string; children?: RemixNode }>) {
   return () => {
     const { title, children } = handle.props;
     const assets = getAssets();

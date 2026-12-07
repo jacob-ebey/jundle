@@ -3,13 +3,9 @@
   "private": true,
   "type": "module",
   "imports": {
-    "#router-hono": {
-      "types": "./src/router-hono.ts",
-      "default": "./dist/node/router-hono.js"
-    },
-    "#router-remix": {
-      "types": "./src/router-remix.ts",
-      "default": "./dist/node/router-remix.js"
+    "#router": {
+      "types": "./src/router.tsx",
+      "default": "./dist/node/router.js"
     }
   },
   "scripts": {

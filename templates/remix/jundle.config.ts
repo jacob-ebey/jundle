@@ -12,7 +12,7 @@ export default defineConfig({
     },
     node: {
       platform: "node",
-      entries: ["./src/render.tsx"],
+      entries: ["./src/router.tsx"],
       graph: {
         resolution: {
           externals: ["remix", "..."],
