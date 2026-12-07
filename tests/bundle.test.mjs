@@ -761,8 +761,7 @@ test("url imports default to the client bundle", async (t) => {
   // Arrange
   const root = makeProject(t, {
     "src/index.js":
-      'import imgUrl from "./img.png" with { type: "url" };\n' +
-      "export const out = imgUrl;\n",
+      'import imgUrl from "./img.png" with { type: "url" };\n' + "export const out = imgUrl;\n",
     "src/browser.js": "export const boot = true;\n",
     "src/img.png": "png",
   });
@@ -849,9 +848,7 @@ test("import.meta.glob expands lazy and eager patterns", async (t) => {
   assert.deepEqual(Object.keys(entry.negated), ["./pages/a.js"]);
   assert.equal(entry.alt["./pages/a.js"].default, "a");
   assert.ok(
-    result.manifest.bundles.main.chunks.some((c) =>
-      c.modules.includes("main:alt::src/pages/a.js"),
-    ),
+    result.manifest.bundles.main.chunks.some((c) => c.modules.includes("main:alt::src/pages/a.js")),
   );
 });
 
@@ -869,7 +866,7 @@ test("glob caseSensitive false matches differently-cased files", async (t) => {
   });
   const nonLiteral = makeProject(t, {
     "src/index.js":
-      "const flag = true;\nexport const out = import.meta.glob(\"./pages/*.js\", { eager: flag });\n",
+      'const flag = true;\nexport const out = import.meta.glob("./pages/*.js", { eager: flag });\n',
     "src/pages/a.js": 'export default "a";\n',
   });
 

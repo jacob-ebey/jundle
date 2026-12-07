@@ -1,4 +1,4 @@
 {
   "$schema": "./node_modules/oxfmt/configuration_schema.json",
-  "ignorePatterns": ["benches/react-10000/src"]
+  "ignorePatterns": ["benches/react-10000/src", "packages/jundle/types.d.ts"]
 }

@@ -15,9 +15,8 @@ const router = createRouter({
   middleware: [
     (c, next) => {
       const nonce = crypto.randomUUID();
-      const isDev = process.env.NODE_ENV === "development";
       const csp = [
-        `script-src 'self' 'nonce-${nonce}'${isDev ? " 'unsafe-eval'" : ""}`,
+        `script-src 'self' 'nonce-${nonce}'${import.meta.env.DEV ? " 'unsafe-eval'" : ""}`,
         `style-src 'self' 'nonce-${nonce}' https://fonts.googleapis.com`,
         `font-src 'self' https://fonts.gstatic.com`,
       ].join("; ");
@@ -37,7 +36,7 @@ const router = createRouter({
 router.route("ANY", "/", async (c) => c.render(<Home />));
 router.route("ANY", "/about", async (c) => c.render(<About />));
 
-if (process.env.NODE_ENV === "development") {
+if (import.meta.env.DEV) {
   router.get("/.well-known/appspecific/com.chrome.devtools.json", () =>
     Response.json({
       root: process.cwd(),
