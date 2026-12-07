@@ -1,0 +1,12 @@
+<script setup lang="ts">
+import Counter from "../components/counter.vue";
+</script>
+
+<template>
+  <main class="m-6 font-mono">
+    <h1 class="text-4xl font-bold tracking-tight">About Jundle</h1>
+    <p>The multi-graph bundler</p>
+    <Counter :initial-count="0" />
+    <a href="/" class="mt-4 inline-block underline">Return home</a>
+  </main>
+</template>
