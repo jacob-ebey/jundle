@@ -1,8 +1,8 @@
 "use server-entry";
 
-import { assetTags, withAssets } from "@jundle/vue/server";
+import { assetTags, streamWithAssets } from "@jundle/vue/server";
 import { createMemoryHistory } from "vue-router";
-import { renderToString } from "vue/server-renderer";
+import { renderToWebStream } from "vue/server-renderer";
 
 import { createApp } from "./main.ts";
 
@@ -19,16 +19,24 @@ export async function render(url: string): Promise<Response> {
 
   const nonce = crypto.randomUUID();
   const title = (router.currentRoute.value.meta.title as string) ?? "Jundle Template";
-  const { result: body, assets } = await withAssets(() => renderToString(app));
-  const html =
-    `<!doctype html><html lang="en"><head>` +
-    `<meta charset="utf8">` +
-    `<meta name="viewport" content="width=device-width, initial-scale=1.0">` +
-    `<title>${title}</title>` +
-    // Assets before content: no flash of unstyled content.
-    assetTags(assets, nonce) +
-    `</head><body><div id="app">${body}</div></body></html>`;
-  return new Response(html, {
+  const stream = streamWithAssets(
+    {
+      nonce,
+      // Assets before content: no flash of unstyled content.
+      // Assets registered after the head is emitted flush
+      // above the next content chunk instead.
+      head: (assets) =>
+        `<!doctype html><html lang="en"><head>` +
+        `<meta charset="utf8">` +
+        `<meta name="viewport" content="width=device-width, initial-scale=1.0">` +
+        `<title>${title}</title>` +
+        assetTags(assets, nonce) +
+        `</head><body><div id="app">`,
+      tail: `</div></body></html>`,
+    },
+    () => renderToWebStream(app),
+  );
+  return new Response(stream, {
     headers: {
       "content-type": "text/html; charset=utf-8",
       "content-security-policy": cspHeader(nonce),

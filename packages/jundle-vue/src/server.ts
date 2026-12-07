@@ -65,3 +65,65 @@ export function assetTags(assets: VueAssets, nonce?: string): string {
     ),
   ].join("");
 }
+
+/**
+ * Stream a document around a render stream, injecting asset
+ * tags as they register: assets known by the first content
+ * chunk go in the head; assets registered after the head has
+ * been emitted are flushed above the next content chunk, so
+ * they still arrive before the content that needs them.
+ */
+export function streamWithAssets(
+  options: {
+    head: (assets: VueAssets) => string;
+    tail?: string;
+    nonce?: string;
+  },
+  render: () => ReadableStream<Uint8Array>,
+): ReadableStream<Uint8Array> {
+  const store = storage.getStore() ?? {
+    scripts: new Set<string>(),
+    preloads: new Set<string>(),
+    styles: new Set<string>(),
+  };
+  const encoder = new TextEncoder();
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  let headEmitted = false;
+
+  const takeAssets = (): VueAssets => {
+    const assets = {
+      scripts: [...store.scripts],
+      preloads: [...store.preloads],
+      styles: [...store.styles],
+    };
+    store.scripts.clear();
+    store.preloads.clear();
+    store.styles.clear();
+    return assets;
+  };
+
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      await storage.run(store, async () => {
+        reader ??= render().getReader();
+        const { done, value } = await reader.read();
+        if (!headEmitted) {
+          headEmitted = true;
+          controller.enqueue(encoder.encode(options.head(takeAssets())));
+        } else {
+          const late = assetTags(takeAssets(), options.nonce);
+          if (late) controller.enqueue(encoder.encode(late));
+        }
+        if (done) {
+          if (options.tail) controller.enqueue(encoder.encode(options.tail));
+          controller.close();
+        } else if (value) {
+          controller.enqueue(value);
+        }
+      });
+    },
+    async cancel(reason) {
+      await reader?.cancel(reason);
+    },
+  });
+}
