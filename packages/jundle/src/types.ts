@@ -140,7 +140,7 @@ export type JundleConfig = {
    * Include the per-module graph and emitted module sizes in
    * the build manifest, for `createSondaReport`. Off by
    * default: serializing it costs time on large graphs. The
-   * CLI `--sonda` flag enables it automatically.
+   * CLI `--report` flag enables it automatically.
    */
   sonda?: boolean;
   output?: OutputConfig;
