@@ -653,6 +653,32 @@ test("JSX compiles to the automatic runtime", async (t) => {
   });
 });
 
+test("JSX text keeps spaces adjacent to expressions", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js": 'export { el } from "./view.jsx";\n',
+    "src/view.jsx":
+      "export const el = (\n" +
+      "  <div>\n" +
+      "    Count: {42} items\n" +
+      "  </div>\n" +
+      ");\n",
+    "node_modules/react/package.json":
+      '{"name":"react","type":"module","exports":{"./jsx-runtime":"./jsx-runtime.js"}}',
+    "node_modules/react/jsx-runtime.js":
+      "export function jsx(type, props) { return { type, props }; }\n" +
+      "export const jsxs = jsx;\n" +
+      'export const Fragment = "fragment";\n',
+  });
+
+  // Act
+  const result = await buildMain(root);
+  const entry = await importEntry(root, result);
+
+  // Assert
+  assert.deepEqual(entry.el.props.children, ["Count: ", 42, " items"]);
+});
+
 test("RSC client and server references are registered", async (t) => {
   // Arrange: stub runtime packages so the test needs no real React.
   const root = makeProject(t, {

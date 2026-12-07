@@ -1400,12 +1400,13 @@ const JsxVisitor = struct {
     }
 };
 
-/// JSX text normalization, matching estree-util-build-jsx: tabs to
-/// spaces, whitespace around line breaks dropped, line breaks
-/// collapsed and finally turned into single spaces.
+/// JSX text normalization, matching Babel's
+/// cleanJSXElementLiteralChild: tabs to spaces; leading
+/// spaces trimmed on every line but the first, trailing
+/// spaces on every line but the last (so a space adjacent
+/// to an expression on the same line survives); non-empty
+/// lines joined with a single space.
 fn normalizeJsxText(allocator: Allocator, text: []const u8) Allocator.Error![]const u8 {
-    // Split into lines, trim each, drop empty leading/trailing
-    // lines, join with a space. Interior empty lines collapse.
     var lines: std.ArrayList([]const u8) = .empty;
     var it = std.mem.splitAny(u8, text, "\n\r");
     while (it.next()) |line| {
@@ -1413,30 +1414,20 @@ fn normalizeJsxText(allocator: Allocator, text: []const u8) Allocator.Error![]co
         for (spaced) |*c| {
             if (c.* == '\t') c.* = ' ';
         }
-        try lines.append(allocator, std.mem.trim(u8, spaced, " "));
+        try lines.append(allocator, spaced);
     }
-    // A lone line keeps its interior spacing and its edges: JSX
-    // text on one line is not trimmed by the reference transform
-    // unless it contains a line break. The split above cannot tell
-    // "no line break" from one line, so handle it up front.
-    if (std.mem.indexOfAny(u8, text, "\n\r") == null) {
-        const spaced = try allocator.dupe(u8, text);
-        for (spaced) |*c| {
-            if (c.* == '\t') c.* = ' ';
-        }
-        return spaced;
+    var last_non_empty: usize = 0;
+    for (lines.items, 0..) |line, i| {
+        if (std.mem.trim(u8, line, " ").len > 0) last_non_empty = i;
     }
-    var start: usize = 0;
-    var end: usize = lines.items.len;
-    while (start < end and lines.items[start].len == 0) start += 1;
-    while (end > start and lines.items[end - 1].len == 0) end -= 1;
     var out: std.ArrayList(u8) = .empty;
-    var first = true;
-    for (lines.items[start..end]) |line| {
+    for (lines.items, 0..) |raw, i| {
+        var line = raw;
+        if (i != 0) line = std.mem.trimStart(u8, line, " ");
+        if (i != lines.items.len - 1) line = std.mem.trimEnd(u8, line, " ");
         if (line.len == 0) continue;
-        if (!first) try out.append(allocator, ' ');
-        first = false;
         try out.appendSlice(allocator, line);
+        if (i != last_non_empty) try out.append(allocator, ' ');
     }
     return out.items;
 }
