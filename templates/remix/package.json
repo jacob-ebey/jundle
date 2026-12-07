@@ -1,0 +1,37 @@
+{
+  "name": "template-remix",
+  "private": true,
+  "type": "module",
+  "imports": {
+    "#router-hono": {
+      "types": "./src/router-hono.ts",
+      "default": "./dist/node/router-hono.js"
+    },
+    "#router-remix": {
+      "types": "./src/router-remix.ts",
+      "default": "./dist/node/router-remix.js"
+    }
+  },
+  "scripts": {
+    "analyze": "jundle analyze dist/report.json",
+    "build": "jundle --report dist/report.json && tsc --runExternalCode",
+    "start": "node server.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@hono/node-server": "catalog:",
+    "hono": "catalog:",
+    "hono-compress": "^1.0.2",
+    "remix": "catalog:"
+  },
+  "devDependencies": {
+    "@jundle/remix": "workspace:*",
+    "@jundle/tailwindcss": "workspace:*",
+    "@tsconfig/node-ts": "catalog:",
+    "@tsconfig/node26": "catalog:",
+    "@types/node": "catalog:",
+    "jundle": "workspace:*",
+    "remix": "catalog:",
+    "typescript": "catalog:"
+  }
+}

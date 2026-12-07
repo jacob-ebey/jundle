@@ -1,0 +1,25 @@
+{
+  "extends": [
+    "@tsconfig/node26/tsconfig.json",
+    "@tsconfig/node-ts/tsconfig.json"
+  ],
+  "compilerOptions": {
+    "lib": [
+      "DOM",
+      "DOM.Iterable",
+      "ES2024"
+    ],
+    "types": [
+      "jundle/types",
+      "node"
+    ],
+    "jsx": "react-jsx",
+    "jsxImportSource": "remix/component",
+    "noEmit": true,
+    "skipLibCheck": true
+  },
+  "exclude": [
+    "dist",
+    "server.ts"
+  ]
+}
