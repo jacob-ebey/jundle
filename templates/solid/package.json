@@ -1,0 +1,39 @@
+{
+  "name": "template-solid",
+  "private": true,
+  "type": "module",
+  "imports": {
+    "#router-hono": {
+      "types": "./src/router-hono.ts",
+      "default": "./dist/node/router-hono.js"
+    },
+    "#router-remix": {
+      "types": "./src/router-remix.ts",
+      "default": "./dist/node/router-remix.js"
+    }
+  },
+  "scripts": {
+    "analyze": "jundle analyze dist/report.json",
+    "build": "jundle --report dist/report.json && tsc --runExternalCode",
+    "start:hono": "node --enable-source-maps server-hono.ts",
+    "start:remix": "node --enable-source-maps server-remix.ts"
+  },
+  "dependencies": {
+    "@hono/node-server": "catalog:",
+    "hono": "catalog:",
+    "hono-compress": "^1.0.2",
+    "remix": "catalog:"
+  },
+  "devDependencies": {
+    "@jundle/solid": "workspace:*",
+    "@jundle/tailwindcss": "workspace:*",
+    "@solidjs/router": "catalog:",
+    "@solidjs/web": "catalog:",
+    "@tsconfig/node-ts": "catalog:",
+    "@tsconfig/node26": "catalog:",
+    "@types/node": "catalog:",
+    "jundle": "workspace:*",
+    "solid-js": "catalog:",
+    "typescript": "catalog:"
+  }
+}
