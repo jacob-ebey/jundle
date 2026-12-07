@@ -1,9 +1,10 @@
 "use server-entry";
 
-import { assetTags, createAssetsTransformStream } from "@jundle/vue/server";
+import { createAssetsTransformStream } from "@jundle/vue/server";
 import { createMemoryHistory } from "vue-router";
 import { renderToWebStream } from "vue/server-renderer";
 
+import Document from "./components/document.vue";
 import { createApp } from "./main.ts";
 
 // The client entry and global styles: the Vue plugin
@@ -13,27 +14,16 @@ import "./browser.ts";
 import "./styles.css";
 
 export async function render(url: string): Promise<Response> {
-  const { app, router } = createApp(createMemoryHistory());
+  const { app, router } = createApp(createMemoryHistory(), Document);
   await router.push(url);
   await router.isReady();
 
   const nonce = crypto.randomUUID();
-  const title = (router.currentRoute.value.meta.title as string) ?? "Jundle Template";
+  // The document shell is a Vue component; assets inject
+  // into its head, or above the next content chunk once the
+  // head has been emitted.
   const stream = renderToWebStream(app).pipeThrough(
-    createAssetsTransformStream({
-      nonce,
-      // Assets before content: no flash of unstyled content.
-      // Assets registered after the head is emitted flush
-      // above the next content chunk instead.
-      head: (assets) =>
-        `<!doctype html><html lang="en"><head>` +
-        `<meta charset="utf8">` +
-        `<meta name="viewport" content="width=device-width, initial-scale=1.0">` +
-        `<title>${title}</title>` +
-        assetTags(assets, nonce) +
-        `</head><body><div id="app">`,
-      tail: `</div></body></html>`,
-    }),
+    createAssetsTransformStream({ nonce }),
   );
   return new Response(stream, {
     headers: {

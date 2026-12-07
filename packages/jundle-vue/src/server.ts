@@ -67,27 +67,27 @@ export function assetTags(assets: VueAssets, nonce?: string): string {
 }
 
 /**
- * Transform a render stream into a document stream, injecting
- * asset tags as they register: assets known by the first
- * content chunk go in the head; assets registered after the
- * head has been emitted are flushed above the next content
- * chunk, so they still arrive before the content that needs
- * them.
+ * Transform a document render stream, injecting asset tags
+ * as they register: assets known when the document head is
+ * emitted go before `</head>`; assets registered after that
+ * are flushed above the next content chunk, so they still
+ * arrive before the content that needs them.
  */
 export function createAssetsTransformStream(options: {
-  head: (assets: VueAssets) => string;
-  tail?: string;
   nonce?: string;
-}): TransformStream<Uint8Array, Uint8Array> {
+} = {}): TransformStream<Uint8Array, Uint8Array> {
   const store = storage.getStore() ?? {
     scripts: new Set<string>(),
     preloads: new Set<string>(),
     styles: new Set<string>(),
   };
   const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
   let headEmitted = false;
+  let started = false;
+  let held = "";
 
-  const takeAssets = (): VueAssets => {
+  const takeTags = (): string => {
     const assets = {
       scripts: [...store.scripts],
       preloads: [...store.preloads],
@@ -96,29 +96,39 @@ export function createAssetsTransformStream(options: {
     store.scripts.clear();
     store.preloads.clear();
     store.styles.clear();
-    return assets;
+    return assetTags(assets, options.nonce);
   };
 
   return new TransformStream<Uint8Array, Uint8Array>({
     transform(chunk, controller) {
-      if (!headEmitted) {
-        headEmitted = true;
-        controller.enqueue(encoder.encode(options.head(takeAssets())));
-      } else {
-        const late = assetTags(takeAssets(), options.nonce);
-        if (late) controller.enqueue(encoder.encode(late));
+      let text = held + decoder.decode(chunk, { stream: true });
+      held = "";
+      if (!started) {
+        started = true;
+        if (text.startsWith("<html")) text = "<!doctype html>" + text;
       }
-      controller.enqueue(chunk);
+      if (!headEmitted) {
+        const headEnd = text.indexOf("</head>");
+        if (headEnd === -1) {
+          // Hold a possible partial "</head>" for the next chunk.
+          const partial = "</head>".length - 1;
+          held = text.slice(-partial);
+          text = text.slice(0, -partial);
+          if (text) controller.enqueue(encoder.encode(text));
+          return;
+        }
+        headEmitted = true;
+        text = text.slice(0, headEnd) + takeTags() + text.slice(headEnd);
+      } else {
+        const late = takeTags();
+        if (late) text = late + text;
+      }
+      if (text) controller.enqueue(encoder.encode(text));
     },
     flush(controller) {
-      if (!headEmitted) {
-        headEmitted = true;
-        controller.enqueue(encoder.encode(options.head(takeAssets())));
-      } else {
-        const late = assetTags(takeAssets(), options.nonce);
-        if (late) controller.enqueue(encoder.encode(late));
-      }
-      if (options.tail) controller.enqueue(encoder.encode(options.tail));
+      const late = takeTags();
+      const text = late + held + decoder.decode();
+      if (text) controller.enqueue(encoder.encode(text));
     },
   });
 }
