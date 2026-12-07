@@ -94,7 +94,7 @@ const profile = @import("profile.zig");
 const Allocator = std.mem.Allocator;
 const Json = std.json.Value;
 
-pub const ModuleType = enum { module, commonjs, json, wasm, addon, text, css, external, empty };
+pub const ModuleType = enum { module, commonjs, json, wasm, addon, text, css, external, empty, unknown };
 
 pub const Alias = struct {
     from: []const u8,
@@ -2687,12 +2687,19 @@ pub const Resolver = struct {
         if (std.mem.eql(u8, ext, "cjs") or std.mem.eql(u8, ext, "cts")) {
             return .commonjs;
         }
+        if (std.mem.eql(u8, ext, "mjs") or std.mem.eql(u8, ext, "mts") or
+            std.mem.eql(u8, ext, "ts") or std.mem.eql(u8, ext, "tsx"))
+        {
+            return .module;
+        }
         if (std.mem.eql(u8, ext, "json")) return .json;
         if (std.mem.eql(u8, ext, "css")) return .css;
         if (std.mem.eql(u8, ext, "wasm")) return .wasm;
         if (std.mem.eql(u8, ext, "node")) return .addon;
-        // `.mjs`/`.mts` and everything else.
-        return .module;
+        // Any other extension is unknown: a plugin transform
+        // must claim it pre-parse (e.g. Vue SFCs), or the
+        // build errors. No extension returned .module above.
+        return .unknown;
     }
 
     /// Nearest package.json "type" for a `.js`/`.jsx` file in

@@ -755,6 +755,32 @@ test("url imports run asset transformation plugins", async (t) => {
   assert.deepEqual([...emitted], [254, 253, 252]);
 });
 
+test("unknown-extension modules are transformed by plugins pre-parse", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js": 'import { value } from "./data.foo";\nexport const out = value;\n',
+    "src/data.foo": "value = 41 + 1\n",
+  });
+  const plugin = {
+    name: "foo",
+    transform(moduleType, content, id) {
+      if (moduleType !== "unknown" || !id.endsWith(".foo")) return null;
+      return {
+        content: `export const ${String(content).trim()};\n`,
+        moduleType: "module",
+      };
+    },
+  };
+
+  // Act
+  const result = await buildMain(root, { plugins: [plugin] });
+  const entry = await importEntry(root, result);
+
+  // Assert
+  assert.equal(entry.out, 42);
+  await assert.rejects(buildMain(root), /no plugin handled the "\.foo" module type/);
+});
+
 test("css url imports point at the transformed CSS asset", async (t) => {
   // Arrange: the stylesheet is also imported normally, so
   // exactly one transformed asset should exist.

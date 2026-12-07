@@ -1713,7 +1713,7 @@ fn jsonStringLiteral(s: []const u8) BuildError![]const u8 {
     return out.items;
 }
 
-const ModuleType = enum { module, commonjs, json, wasm, addon, text, css, external, empty, url };
+const ModuleType = enum { module, commonjs, json, wasm, addon, text, css, external, empty, url, unknown };
 
 const Resolved = struct {
     external: bool,
@@ -2432,16 +2432,20 @@ fn pluginLoadUrl(file: []const u8) BuildError!?[]const u8 {
     return decoded;
 }
 
-/// Run plugins[start..] over CSS text. Hooks see moduleType
-/// "css" and the raw stylesheet; returning "css" continues
-/// to extraction, returning another type hands the module
-/// back to the JS pipeline at the next plugin.
-fn cssPluginPipeline(
+/// Run plugins[start..] over raw (pre-parse) text of the
+/// given type: CSS stylesheets and unknown-extension modules
+/// (e.g. Vue SFCs). Hooks see that moduleType and the raw
+/// source; returning the same type continues to the next
+/// plugin (and, for CSS, to extraction), returning another
+/// type hands the module to the normal pipeline at the next
+/// plugin.
+fn rawPluginPipeline(
     bundle: usize,
     env: ?[]const u8,
     file: []const u8,
     start: usize,
     source_in: []const u8,
+    initial_type: ModuleType,
 ) BuildError!struct { source: []const u8, effective_type: ModuleType, next: usize } {
     var source = source_in;
     var i = start;
@@ -2450,14 +2454,14 @@ fn cssPluginPipeline(
         if (std.mem.eql(u8, plugin.name, "jundle:cjs-to-esm") or
             std.mem.eql(u8, plugin.name, "jundle:react")) continue;
         if (!config.plugin_hooks.transform) continue;
-        if (try pluginTransform(plugin, bundle, env, file, .css, source)) |result| {
+        if (try pluginTransform(plugin, bundle, env, file, initial_type, source)) |result| {
             source = result.source;
-            if (result.module_type != .css) {
+            if (result.module_type != initial_type) {
                 return .{ .source = source, .effective_type = result.module_type, .next = i + 1 };
             }
         }
     }
-    return .{ .source = source, .effective_type = .css, .next = config.plugins.len };
+    return .{ .source = source, .effective_type = initial_type, .next = config.plugins.len };
 }
 
 const reserved_words = [_][]const u8{
@@ -3191,19 +3195,45 @@ fn prepareModule(
             );
         }
         effective_type = .module;
-    } else if (effective_type == .css) {
-        // CSS: plugins transform the stylesheet text first;
-        // core scoping/extraction runs on the final CSS, so
-        // class exports always match the emitted asset.
-        const piped = try cssPluginPipeline(bundle, env, file, 0, source);
+    } else if (effective_type == .css or effective_type == .unknown) {
+        // CSS / unknown-extension modules: plugins transform
+        // the raw text first, pre-parse. For CSS, core
+        // scoping/extraction runs on the final stylesheet, so
+        // class exports always match the emitted asset. An
+        // unknown module no plugin claims is an error.
+        const piped = try rawPluginPipeline(bundle, env, file, 0, source, effective_type);
         source = piped.source;
         effective_type = piped.effective_type;
         plugin_start = piped.next;
+        if (effective_type == .unknown) {
+            return fail(
+                "{s}:1:1: no plugin handled the \"{s}\" module type of \"{s}\": " ++
+                    "jundle does not know how to parse this extension. " ++
+                    "Add a plugin whose transform hook handles moduleType \"unknown\" " ++
+                    "for this file and returns a known module type (e.g. \"module\").",
+                .{ file, std.fs.path.extension(file), file },
+            );
+        }
         if (effective_type == .css) {
-            const made = try makeCssModule(file, source);
-            css_out = made.css;
-            source = made.js_source;
-            effective_type = .module;
+            // A plugin may hand an unknown module off as CSS;
+            // remaining plugins still see the stylesheet.
+            const css_piped = try rawPluginPipeline(
+                bundle,
+                env,
+                file,
+                plugin_start,
+                source,
+                .css,
+            );
+            source = css_piped.source;
+            effective_type = css_piped.effective_type;
+            plugin_start = css_piped.next;
+            if (effective_type == .css) {
+                const made = try makeCssModule(file, source);
+                css_out = made.css;
+                source = made.js_source;
+                effective_type = .module;
+            }
         }
     }
 
@@ -3313,12 +3343,13 @@ fn prepareModule(
                 if (effective_type == .css) {
                     // A JS module transformed into CSS: remaining
                     // plugins see CSS, then extraction takes over.
-                    const piped = try cssPluginPipeline(
+                    const piped = try rawPluginPipeline(
                         bundle,
                         env,
                         file,
                         plugin_index + 1,
                         source,
+                        .css,
                     );
                     source = piped.source;
                     effective_type = piped.effective_type;
