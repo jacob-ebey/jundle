@@ -1,16 +1,11 @@
 "use client-entry";
 
-import { createSSRApp } from "vue";
+import { createWebHistory } from "vue-router";
 
-import About from "./routes/about.vue";
-import Home from "./routes/home.vue";
+import { createApp } from "./main.ts";
 
-const routes: Record<string, unknown> = {
-  "/": Home,
-  "/about": About,
-};
+const { app, router } = createApp(createWebHistory());
 
-const page = routes[location.pathname] ?? Home;
-
-// Hydrate the server-rendered markup in #app.
-createSSRApp(page as never).mount("#app");
+router.isReady().then(() => {
+  app.mount("#app");
+});

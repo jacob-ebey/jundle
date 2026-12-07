@@ -1,5 +1,7 @@
-import { createSSRApp, type Component } from "vue";
+import { createMemoryHistory } from "vue-router";
 import { renderToString } from "vue/server-renderer";
+
+import { createApp } from "./main.ts";
 
 // Asset URLs for the built client entry and stylesheet. The
 // url imports emit both into the client bundle and evaluate
@@ -8,9 +10,13 @@ import { renderToString } from "vue/server-renderer";
 import browserUrl from "./browser.ts" with { type: "url" };
 import stylesUrl from "./styles.css" with { type: "url" };
 
-export async function renderPage(page: Component, title: string): Promise<Response> {
+export async function render(url: string): Promise<Response> {
+  const { app, router } = createApp(createMemoryHistory());
+  await router.push(url);
+  await router.isReady();
+
   const nonce = crypto.randomUUID();
-  const app = createSSRApp(page);
+  const title = (router.currentRoute.value.meta.title as string) ?? "Jundle Template";
   const body = await renderToString(app);
   const html =
     `<!doctype html><html lang="en"><head>` +

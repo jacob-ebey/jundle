@@ -1,14 +1,11 @@
 import { Hono } from "hono";
 import { csrf } from "hono/csrf";
 
-import { renderPage } from "./render.ts";
-import About from "./routes/about.vue";
-import Home from "./routes/home.vue";
+import { render } from "./render.ts";
 
 const app = new Hono().use(csrf());
 
-app.get("/", () => renderPage(Home, "Jundle Template"));
-app.get("/about", () => renderPage(About, "About | Jundle Template"));
+app.get("*", (c) => render(new URL(c.req.url).pathname));
 
 if (import.meta.env.DEV) {
   app.get("/.well-known/appspecific/com.chrome.devtools.json", () =>

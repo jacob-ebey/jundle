@@ -7,6 +7,6 @@ import Counter from "../components/counter.vue";
     <h1 class="text-4xl font-bold tracking-tight">Jundle Vue</h1>
     <p>Hello world!</p>
     <Counter :initial-count="0" />
-    <a href="/about" class="mt-4 inline-block underline">About page</a>
+    <RouterLink to="/about" class="mt-4 inline-block underline">About page</RouterLink>
   </main>
 </template>
