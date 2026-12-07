@@ -3,11 +3,6 @@ declare module "*" with { type: "text" } {
   export default text;
 }
 
-declare module "*" with { type: "json" } {
-  const data: unknown;
-  export default data;
-}
-
 declare module "*" with { type: "url" } {
   const url: string;
   export default url;
