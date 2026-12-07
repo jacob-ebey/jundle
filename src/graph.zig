@@ -2573,20 +2573,25 @@ fn stringLiteralValue(tree: *ast.Tree, index: NodeIndex) ?[]const u8 {
 
 /// Glob match: `**` crosses `/`, `*`/`?` don't, `{a,b}`
 /// alternates, `[...]` character classes.
-fn globMatch(pattern: []const u8, path: []const u8) bool {
+fn globCharEq(a: u8, b: u8, case_sensitive: bool) bool {
+    if (case_sensitive) return a == b;
+    return std.ascii.toLower(a) == std.ascii.toLower(b);
+}
+
+fn globMatch(pattern: []const u8, path: []const u8, case_sensitive: bool) bool {
     if (pattern.len == 0) return path.len == 0;
     if (std.mem.startsWith(u8, pattern, "**/")) {
-        if (globMatch(pattern[3..], path)) return true;
+        if (globMatch(pattern[3..], path, case_sensitive)) return true;
         var i: usize = 0;
         while (i < path.len) : (i += 1) {
-            if (path[i] == '/' and globMatch(pattern[3..], path[i + 1 ..])) return true;
+            if (path[i] == '/' and globMatch(pattern[3..], path[i + 1 ..], case_sensitive)) return true;
         }
         return false;
     }
     if (std.mem.startsWith(u8, pattern, "**")) {
         var i: usize = 0;
         while (i <= path.len) : (i += 1) {
-            if (globMatch(pattern[2..], path[i..])) return true;
+            if (globMatch(pattern[2..], path[i..], case_sensitive)) return true;
         }
         return false;
     }
@@ -2595,18 +2600,18 @@ fn globMatch(pattern: []const u8, path: []const u8) bool {
             var i: usize = 0;
             while (i <= path.len) : (i += 1) {
                 if (i > 0 and path[i - 1] == '/') break;
-                if (globMatch(pattern[1..], path[i..])) return true;
+                if (globMatch(pattern[1..], path[i..], case_sensitive)) return true;
             }
             return false;
         },
         '?' => {
             if (path.len == 0 or path[0] == '/') return false;
-            return globMatch(pattern[1..], path[1..]);
+            return globMatch(pattern[1..], path[1..], case_sensitive);
         },
         '{' => {
             const close = std.mem.indexOfScalar(u8, pattern, '}') orelse {
                 if (path.len == 0 or path[0] != '{') return false;
-                return globMatch(pattern[1..], path[1..]);
+                return globMatch(pattern[1..], path[1..], case_sensitive);
             };
             var it = std.mem.splitScalar(u8, pattern[1..close], ',');
             while (it.next()) |alt| {
@@ -2615,7 +2620,7 @@ fn globMatch(pattern: []const u8, path: []const u8) bool {
                     u8,
                     &.{ alt, pattern[close + 1 ..] },
                 ) catch return false;
-                if (globMatch(joined, path)) return true;
+                if (globMatch(joined, path, case_sensitive)) return true;
             }
             return false;
         },
@@ -2632,16 +2637,20 @@ fn globMatch(pattern: []const u8, path: []const u8) bool {
             var i: usize = 0;
             while (i < inner.len) : (i += 1) {
                 if (i + 2 < inner.len and inner[i + 1] == '-') {
-                    if (path[0] >= inner[i] and path[0] <= inner[i + 2]) matched = true;
+                    const c = if (case_sensitive) path[0] else std.ascii.toLower(path[0]);
+                    const lo = if (case_sensitive) inner[i] else std.ascii.toLower(inner[i]);
+                    const hi = if (case_sensitive) inner[i + 2] else std.ascii.toLower(inner[i + 2]);
+                    if (c >= lo and c <= hi) matched = true;
                     i += 2;
-                } else if (inner[i] == path[0]) matched = true;
+                } else if (globCharEq(inner[i], path[0], case_sensitive)) matched = true;
             }
             if (matched == negate) return false;
-            return globMatch(pattern[close + 1 ..], path[1..]);
+            return globMatch(pattern[close + 1 ..], path[1..], case_sensitive);
         },
         else => {
-            if (path.len == 0 or path[0] != pattern[0]) return false;
-            return globMatch(pattern[1..], path[1..]);
+            if (path.len == 0 or !globCharEq(path[0], pattern[0], case_sensitive))
+                return false;
+            return globMatch(pattern[1..], path[1..], case_sensitive);
         },
     }
 }
@@ -2690,6 +2699,7 @@ const GlobOptions = struct {
     /// Per-import environment, same as the `env` import
     /// attribute on each expanded import.
     env: ?[]const u8 = null,
+    case_sensitive: bool = true,
 };
 
 fn expandGlob(
@@ -2752,25 +2762,63 @@ fn expandGlob(
         for (tree.extra(obj.properties)) |prop_node| {
             const prop = switch (tree.data(prop_node)) {
                 .object_property => |p| p,
-                else => continue,
+                else => return failAt(
+                    file,
+                    source,
+                    tree.span(prop_node),
+                    "import.meta.glob options must be plain properties.",
+                    .{},
+                ),
             };
-            if (prop.computed) continue;
+            if (prop.computed) {
+                return failAt(
+                    file,
+                    source,
+                    tree.span(prop.key),
+                    "import.meta.glob option names must not be computed.",
+                    .{},
+                );
+            }
             const key = nodeName(tree, prop.key);
-            const bool_value = tree.data(prop.value) == .boolean_literal and
-                tree.data(prop.value).boolean_literal.value;
-            if (std.mem.eql(u8, key, "eager")) {
-                options.eager = bool_value;
-            } else if (std.mem.eql(u8, key, "exhaustive")) {
-                options.exhaustive = bool_value;
-            } else if (std.mem.eql(u8, key, "import")) {
-                options.import_name = stringLiteralValue(tree, prop.value);
-            } else if (std.mem.eql(u8, key, "as")) {
-                options.as = stringLiteralValue(tree, prop.value);
-            } else if (std.mem.eql(u8, key, "base")) {
-                options.base = stringLiteralValue(tree, prop.value);
-            } else if (std.mem.eql(u8, key, "env")) {
-                options.env = stringLiteralValue(tree, prop.value);
-            } else if (std.mem.eql(u8, key, "query")) {
+            const bool_keys = [_][]const u8{ "eager", "exhaustive", "caseSensitive" };
+            const string_keys = [_][]const u8{ "import", "as", "base", "env" };
+            var handled = false;
+            for (bool_keys) |bool_key| {
+                if (!std.mem.eql(u8, key, bool_key)) continue;
+                handled = true;
+                if (tree.data(prop.value) != .boolean_literal) {
+                    return failAt(
+                        file,
+                        source,
+                        tree.span(prop.value),
+                        "import.meta.glob option \"{s}\" must be a boolean literal.",
+                        .{key},
+                    );
+                }
+                const value = tree.data(prop.value).boolean_literal.value;
+                if (std.mem.eql(u8, key, "eager")) options.eager = value;
+                if (std.mem.eql(u8, key, "exhaustive")) options.exhaustive = value;
+                if (std.mem.eql(u8, key, "caseSensitive"))
+                    options.case_sensitive = value;
+            }
+            for (string_keys) |string_key| {
+                if (!std.mem.eql(u8, key, string_key)) continue;
+                handled = true;
+                const value = stringLiteralValue(tree, prop.value) orelse
+                    return failAt(
+                        file,
+                        source,
+                        tree.span(prop.value),
+                        "import.meta.glob option \"{s}\" must be a string literal.",
+                        .{key},
+                    );
+                if (std.mem.eql(u8, key, "import")) options.import_name = value;
+                if (std.mem.eql(u8, key, "as")) options.as = value;
+                if (std.mem.eql(u8, key, "base")) options.base = value;
+                if (std.mem.eql(u8, key, "env")) options.env = value;
+            }
+            if (std.mem.eql(u8, key, "query")) {
+                handled = true;
                 if (stringLiteralValue(tree, prop.value)) |q| {
                     options.query = q;
                 } else if (tree.data(prop.value) == .object_expression) {
@@ -2779,7 +2827,25 @@ fn expandGlob(
                         const qkey = nodeName(tree, tree.data(qp).object_property.key);
                         options.query = try std.fmt.allocPrint(alloc(), "?{s}", .{qkey});
                     }
+                } else {
+                    return failAt(
+                        file,
+                        source,
+                        tree.span(prop.value),
+                        "import.meta.glob option \"query\" must be a string or object literal.",
+                        .{},
+                    );
                 }
+            }
+            if (!handled) {
+                return failAt(
+                    file,
+                    source,
+                    tree.span(prop.key),
+                    "unknown import.meta.glob option \"{s}\": supported options are " ++
+                        "eager, import, query, as, base, exhaustive, caseSensitive, env.",
+                    .{key},
+                );
             }
         }
     }
@@ -2819,6 +2885,10 @@ fn expandGlob(
         else
             "";
         if (std.mem.startsWith(u8, walk_rel, "./")) walk_rel = walk_rel[2..];
+        // Case-insensitive matching cannot trust the literal
+        // static prefix as a directory name; walk from the
+        // pattern directory instead.
+        if (!options.case_sensitive) walk_rel = "";
         const walk_root_rel = if (pat_dir.len == 0)
             walk_rel
         else if (walk_rel.len == 0)
@@ -2841,7 +2911,7 @@ fn expandGlob(
                 try std.fmt.allocPrint(alloc(), "./{s}", .{rel_to_pat_dir})
             else
                 rel_to_pat_dir;
-            if (!globMatch(pat, candidate)) continue;
+            if (!globMatch(pat, candidate, options.case_sensitive)) continue;
             const root_rel = if (pat_dir.len == 0)
                 rel_to_pat_dir
             else

@@ -855,6 +855,37 @@ test("import.meta.glob expands lazy and eager patterns", async (t) => {
   );
 });
 
+test("glob caseSensitive false matches differently-cased files", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js":
+      'export const insensitive = import.meta.glob("./PAGES/*.JS", { eager: true, caseSensitive: false });\n' +
+      'export const sensitive = import.meta.glob("./PAGES/*.JS", { eager: true });\n',
+    "src/pages/a.js": 'export default "a";\n',
+  });
+  const bad = makeProject(t, {
+    "src/index.js": 'export const out = import.meta.glob("./pages/*.js", { eagr: true });\n',
+    "src/pages/a.js": 'export default "a";\n',
+  });
+  const nonLiteral = makeProject(t, {
+    "src/index.js":
+      "const flag = true;\nexport const out = import.meta.glob(\"./pages/*.js\", { eager: flag });\n",
+    "src/pages/a.js": 'export default "a";\n',
+  });
+
+  // Act
+  const entry = await importEntry(root, await buildMain(root));
+
+  // Assert
+  assert.deepEqual(Object.keys(entry.insensitive), ["./pages/a.js"]);
+  assert.deepEqual(Object.keys(entry.sensitive), []);
+  await assert.rejects(buildMain(bad), /unknown import\.meta\.glob option "eagr"/);
+  await assert.rejects(
+    buildMain(nonLiteral),
+    /import\.meta\.glob option "eager" must be a boolean literal/,
+  );
+});
+
 test("new URL asset references build images, css, and js chunks", async (t) => {
   // Arrange
   const root = makeProject(t, {
