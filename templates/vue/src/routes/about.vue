@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import Counter from "../components/counter.vue";
+import SecondsPassed from "../components/seconds-passed.vue";
 </script>
 
 <template>
@@ -7,6 +8,9 @@ import Counter from "../components/counter.vue";
     <h1 class="text-4xl font-bold tracking-tight">About Jundle</h1>
     <p>The multi-graph bundler</p>
     <Counter :initial-count="0" />
-    <RouterLink to="/" class="mt-4 inline-block underline">Return home</RouterLink>
+    <RouterLink to="/" class="mt-4 inline-block underline">
+      Return home&nbsp;
+      <SecondsPassed />
+    </RouterLink>
   </main>
 </template>
