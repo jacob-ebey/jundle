@@ -1,11 +1,10 @@
 "use server-entry";
 
+import { assets } from "@jundle/remix/server";
 import { createController, createRouter, type RouterContext } from "remix/router";
 import { asyncContext } from "remix/middleware/async-context";
 import { render } from "remix/middleware/render";
 import { staticFiles } from "remix/middleware/static";
-
-import { assets } from "@jundle/remix/server";
 
 // The client entry and global styles: the Remix plugin
 // auto-injects the assets this server-entry reaches
