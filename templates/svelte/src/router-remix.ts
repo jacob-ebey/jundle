@@ -1,7 +1,7 @@
 import { createRouter, type RouterContext } from "remix/router";
 import { cop } from "remix/middleware/cop";
 
-import { renderPage as render } from "./render.ts";
+import { render } from "./render.ts";
 
 const router = createRouter({
   middleware: [cop()],

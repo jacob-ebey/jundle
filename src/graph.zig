@@ -10769,6 +10769,17 @@ fn facadeHas(chunk_index: usize, name: []const u8) bool {
     return false;
 }
 
+/// A facade entry with no binding is provided by a kept
+/// re-export declaration. An entry with a binding is already
+/// provided by the facade export itself; keeping a re-export
+/// of the same name would duplicate the export.
+fn facadeNeedsProvided(chunk_index: usize, name: []const u8) bool {
+    for (facades.items[chunk_index].items) |entry| {
+        if (std.mem.eql(u8, entry.name, name)) return entry.binding == null;
+    }
+    return false;
+}
+
 /// Provide a module export from a chunk. Internal cross-chunk
 /// imports use the defining binding's wide name (several modules
 /// in one chunk can export the same original name); original
@@ -11942,7 +11953,7 @@ fn rewriteDeclarations(chunk_index: usize, index: usize) BuildError!void {
                 }
                 var needed = false;
                 for (provided.items) |name| {
-                    if (facadeHas(chunk_index, name)) needed = true;
+                    if (facadeNeedsProvided(chunk_index, name)) needed = true;
                 }
                 if (!needed) continue;
                 if (is_all) {
@@ -11952,7 +11963,7 @@ fn rewriteDeclarations(chunk_index: usize, index: usize) BuildError!void {
                     // the target chunk's wide-name facade entries.
                     var specifiers: std.ArrayList(NodeIndex) = .empty;
                     for (provided.items) |name| {
-                        if (!facadeHas(chunk_index, name)) continue;
+                        if (!facadeNeedsProvided(chunk_index, name)) continue;
                         const wide = try chunk_names[target_chunk].wideForModuleExport(
                             target,
                             name,
@@ -11983,11 +11994,17 @@ fn rewriteDeclarations(chunk_index: usize, index: usize) BuildError!void {
                     relativeChunkPath(chunk_index, target_chunk),
                 );
                 decl.attributes = .empty;
+                var kept_specifiers: std.ArrayList(NodeIndex) = .empty;
                 for (tree.extra(decl.specifiers)) |spec_node| {
                     var spec = switch (tree.data(spec_node)) {
                         .export_specifier => |s| s,
                         else => continue,
                     };
+                    if (!facadeNeedsProvided(
+                        chunk_index,
+                        nodeName(tree, spec.exported),
+                    )) continue;
+                    try kept_specifiers.append(alloc(), spec_node);
                     const imported_name = nodeName(tree, spec.local);
                     if (try chunk_names[target_chunk].wideForModuleExport(
                         target,
@@ -11997,6 +12014,8 @@ fn rewriteDeclarations(chunk_index: usize, index: usize) BuildError!void {
                         tree.setData(spec_node, .{ .export_specifier = spec });
                     }
                 }
+                if (kept_specifiers.items.len == 0) continue;
+                decl.specifiers = try tree.addExtra(kept_specifiers.items);
                 tree.setData(stmt, .{ .export_named_declaration = decl });
                 try new_body.append(alloc(), stmt);
             },

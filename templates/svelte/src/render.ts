@@ -12,7 +12,7 @@ import { resolveRoute } from "./router.ts";
 import "./browser.ts";
 import "./styles.css";
 
-export async function renderPage(url: string): Promise<Response> {
+export async function render(url: string): Promise<Response> {
   const { title, component } = await resolveRoute(url);
   const nonce = crypto.randomUUID();
   // The document shell is a Svelte component; assets inject

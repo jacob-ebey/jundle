@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { csrf } from "hono/csrf";
 
-import { renderPage as render } from "./render.ts";
+import { render } from "./render.ts";
 
 const app = new Hono().use(csrf());
 
