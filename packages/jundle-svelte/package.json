@@ -1,0 +1,36 @@
+{
+  "name": "@jundle/svelte",
+  "version": "0.0.0",
+  "description": "Svelte component plugin for jundle",
+  "keywords": [],
+  "license": "MIT",
+  "author": "Jacob Ebey",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/types/mod.d.ts",
+      "default": "./dist/node/mod.js"
+    },
+    "./server": {
+      "types": "./dist/types/server.d.ts",
+      "default": "./dist/node/server.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "scripts": {
+    "build": "tsc"
+  },
+  "dependencies": {
+    "svelte": "catalog:"
+  },
+  "devDependencies": {
+    "@tsconfig/node-ts": "catalog:",
+    "@tsconfig/node26": "catalog:",
+    "@types/node": "catalog:",
+    "jundle": "workspace:",
+    "typescript": "catalog:"
+  },
+  "peerDependencies": {
+    "jundle": "workspace:"
+  }
+}

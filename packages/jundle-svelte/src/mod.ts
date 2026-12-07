@@ -1,0 +1,141 @@
+import { compile, compileModule } from "svelte/compiler";
+import type { JundlePlugin } from "jundle";
+
+export type SvelteOptions = {
+  /**
+   * Svelte compiler dev mode (runtime checks). Defaults to
+   * the jundle `mode` (development mode compiles with dev
+   * checks); set explicitly to override.
+   */
+  dev?: boolean;
+  /**
+   * Inject required assets (client entry scripts, preloads,
+   * styles) into "use server-entry" modules. Defaults to
+   * true; set false to handle assets yourself.
+   */
+  injectAssets?: boolean;
+};
+
+const STYLE_QUERY = "?svelte&type=style&lang.css";
+
+/**
+ * Svelte component support as a jundle plugin. `.svelte`
+ * modules arrive with moduleType "unknown" and compile via
+ * `svelte/compiler`: `generate: "server"` in the server
+ * bundle's graph context, `"client"` in the client bundle's,
+ * so the two contexts must be configured (a loud error
+ * otherwise — Svelte cannot emit both in one module).
+ * Component styles are emitted as virtual CSS modules so
+ * core CSS asset linking, fingerprinting, and minification
+ * apply. `.svelte.js` / `.svelte.ts` rune modules compile
+ * via `compileModule`.
+ */
+export function svelte(options: SvelteOptions = {}): JundlePlugin {
+  let dev = options.dev ?? false;
+  const styles = new Map<string, string>();
+  // Graph context -> SSR or not, learned in the config hook
+  // from the client/server bundles' resolution contexts.
+  const contextSsr = new Map<string, boolean>();
+  // Bundle name (+ environment) -> graph context.
+  const bundleContexts = new Map<string, string | undefined>();
+
+  return {
+    name: "@jundle/svelte",
+    ...({ options: { injectAssets: options.injectAssets ?? true } } as object),
+    resolve(request) {
+      if (styles.has(request)) {
+        return { external: false, id: request, moduleType: "css" };
+      }
+      return null;
+    },
+    async load(id) {
+      const css = styles.get(id);
+      if (css !== undefined) {
+        return { content: css, moduleType: "css" };
+      }
+      return null;
+    },
+    config(userConfig) {
+      if (options.dev === undefined) {
+        dev = userConfig.mode === "development";
+      }
+      for (const [name, bundle] of Object.entries(userConfig.bundles ?? {})) {
+        if (name === userConfig.clientBundle) {
+          // Svelte's package exports select the client runtime
+          // via the "browser" condition.
+          bundle.graph ??= {};
+          bundle.graph.resolution ??= {};
+          const conditions = bundle.graph.resolution.conditions ?? ["..."];
+          if (!conditions.includes("browser")) {
+            bundle.graph.resolution.conditions = ["browser", ...conditions];
+          }
+        }
+        bundleContexts.set(name, bundle.graph?.resolution?.context);
+        for (const [env, scope] of Object.entries(bundle.graph?.environments ?? {})) {
+          bundleContexts.set(`${name}:${env}`, scope.context);
+        }
+      }
+      const clientContext =
+        userConfig.bundles?.[userConfig.clientBundle ?? ""]?.graph?.resolution?.context;
+      const serverContext =
+        userConfig.bundles?.[userConfig.serverBundle ?? ""]?.graph?.resolution?.context;
+      if (clientContext) contextSsr.set(clientContext, false);
+      if (serverContext) contextSsr.set(serverContext, true);
+      return null;
+    },
+    transform(moduleType, content, id, environment, bundleName) {
+      const cleanId = id.split("?")[0];
+      if (typeof content !== "string") return null;
+      const context = bundleContexts.get(
+        environment ? `${bundleName}:${environment}` : bundleName,
+      );
+      const ssr = contextSsr.get(context ?? "");
+      if (/\.svelte\.(js|ts)$/.test(cleanId)) {
+        if (moduleType !== "module") return null;
+        try {
+          const result = compileModule(content, {
+            filename: cleanId,
+            dev,
+            generate: ssr ? "server" : "client",
+          });
+          return { content: result.js.code, moduleType: "module" };
+        } catch (error) {
+          throw new Error(
+            `Svelte compilation failed for ${cleanId}: ${(error as Error).message ?? error}`,
+          );
+        }
+      }
+      if (!cleanId.endsWith(".svelte")) return null;
+      if ((moduleType as string) !== "unknown" && moduleType !== "module") {
+        return null;
+      }
+      if (ssr === undefined) {
+        throw new Error(
+          `Svelte compilation failed for ${cleanId}: cannot tell whether to compile for the client or the server. ` +
+            `Configure graph resolution contexts on the client and server bundles (e.g. context: "svelte-client" and context: "svelte-server").`,
+        );
+      }
+      try {
+        const result = compile(content, {
+          filename: cleanId,
+          dev,
+          generate: ssr ? "server" : "client",
+          css: "external",
+        });
+        let code = result.js.code;
+        if (result.css?.code) {
+          const virtualId = `${cleanId}${STYLE_QUERY}`;
+          styles.set(virtualId, result.css.code);
+          code = `import ${JSON.stringify(virtualId)};\n${code}`;
+        }
+        return { content: code, moduleType: "module" };
+      } catch (error) {
+        throw new Error(
+          `Svelte compilation failed for ${cleanId}: ${(error as Error).message ?? error}`,
+        );
+      }
+    },
+  };
+}
+
+export default svelte;

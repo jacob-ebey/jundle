@@ -34,6 +34,7 @@ catalog:
   rsc-html-stream: 0.0.8
   server-only: "0.0.1"
   sonda: 0.14.0
+  svelte: ^5.60.2
   tailwindcss: ^4.3.5
   typescript: 7.1.1-rc
   vue: ^3.5.47
