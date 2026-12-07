@@ -67,27 +67,24 @@ export function assetTags(assets: VueAssets, nonce?: string): string {
 }
 
 /**
- * Stream a document around a render stream, injecting asset
- * tags as they register: assets known by the first content
- * chunk go in the head; assets registered after the head has
- * been emitted are flushed above the next content chunk, so
- * they still arrive before the content that needs them.
+ * Transform a render stream into a document stream, injecting
+ * asset tags as they register: assets known by the first
+ * content chunk go in the head; assets registered after the
+ * head has been emitted are flushed above the next content
+ * chunk, so they still arrive before the content that needs
+ * them.
  */
-export function streamWithAssets(
-  options: {
-    head: (assets: VueAssets) => string;
-    tail?: string;
-    nonce?: string;
-  },
-  render: () => ReadableStream<Uint8Array>,
-): ReadableStream<Uint8Array> {
+export function createAssetsTransformStream(options: {
+  head: (assets: VueAssets) => string;
+  tail?: string;
+  nonce?: string;
+}): TransformStream<Uint8Array, Uint8Array> {
   const store = storage.getStore() ?? {
     scripts: new Set<string>(),
     preloads: new Set<string>(),
     styles: new Set<string>(),
   };
   const encoder = new TextEncoder();
-  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   let headEmitted = false;
 
   const takeAssets = (): VueAssets => {
@@ -102,28 +99,26 @@ export function streamWithAssets(
     return assets;
   };
 
-  return new ReadableStream<Uint8Array>({
-    async pull(controller) {
-      await storage.run(store, async () => {
-        reader ??= render().getReader();
-        const { done, value } = await reader.read();
-        if (!headEmitted) {
-          headEmitted = true;
-          controller.enqueue(encoder.encode(options.head(takeAssets())));
-        } else {
-          const late = assetTags(takeAssets(), options.nonce);
-          if (late) controller.enqueue(encoder.encode(late));
-        }
-        if (done) {
-          if (options.tail) controller.enqueue(encoder.encode(options.tail));
-          controller.close();
-        } else if (value) {
-          controller.enqueue(value);
-        }
-      });
+  return new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      if (!headEmitted) {
+        headEmitted = true;
+        controller.enqueue(encoder.encode(options.head(takeAssets())));
+      } else {
+        const late = assetTags(takeAssets(), options.nonce);
+        if (late) controller.enqueue(encoder.encode(late));
+      }
+      controller.enqueue(chunk);
     },
-    async cancel(reason) {
-      await reader?.cancel(reason);
+    flush(controller) {
+      if (!headEmitted) {
+        headEmitted = true;
+        controller.enqueue(encoder.encode(options.head(takeAssets())));
+      } else {
+        const late = assetTags(takeAssets(), options.nonce);
+        if (late) controller.enqueue(encoder.encode(late));
+      }
+      if (options.tail) controller.enqueue(encoder.encode(options.tail));
     },
   });
 }

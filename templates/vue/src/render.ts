@@ -1,6 +1,6 @@
 "use server-entry";
 
-import { assetTags, streamWithAssets } from "@jundle/vue/server";
+import { assetTags, createAssetsTransformStream } from "@jundle/vue/server";
 import { createMemoryHistory } from "vue-router";
 import { renderToWebStream } from "vue/server-renderer";
 
@@ -19,8 +19,8 @@ export async function render(url: string): Promise<Response> {
 
   const nonce = crypto.randomUUID();
   const title = (router.currentRoute.value.meta.title as string) ?? "Jundle Template";
-  const stream = streamWithAssets(
-    {
+  const stream = renderToWebStream(app).pipeThrough(
+    createAssetsTransformStream({
       nonce,
       // Assets before content: no flash of unstyled content.
       // Assets registered after the head is emitted flush
@@ -33,8 +33,7 @@ export async function render(url: string): Promise<Response> {
         assetTags(assets, nonce) +
         `</head><body><div id="app">`,
       tail: `</div></body></html>`,
-    },
-    () => renderToWebStream(app),
+    }),
   );
   return new Response(stream, {
     headers: {
