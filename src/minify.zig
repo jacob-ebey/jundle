@@ -379,6 +379,29 @@ fn compressStatementList(
     const Pending = struct {
         node: ?NodeIndex = null,
         declarators: std.ArrayList(NodeIndex) = .empty,
+        // Declarators already in the run. A statement list
+        // can be visited twice when define folding rewrites
+        // an if node into a block sharing the else body;
+        // without this, the second visit re-appends the
+        // merged declarators.
+        seen: std.AutoHashMap(NodeIndex, void) = undefined,
+        seen_init: bool = false,
+
+        fn appendDeclarators(
+            self: *@This(),
+            allocator_: Allocator,
+            items: []const NodeIndex,
+        ) Allocator.Error!void {
+            if (!self.seen_init) {
+                self.seen = std.AutoHashMap(NodeIndex, void).init(allocator_);
+                self.seen_init = true;
+            }
+            for (items) |item| {
+                if (self.seen.contains(item)) continue;
+                try self.seen.put(item, {});
+                try self.declarators.append(allocator_, item);
+            }
+        }
 
         fn flush(self: *@This(), tree_: *ast.Tree) Allocator.Error!void {
             const node = self.node orelse return;
@@ -387,6 +410,7 @@ fn compressStatementList(
             tree_.setData(node, .{ .variable_declaration = merged });
             self.node = null;
             self.declarators.clearRetainingCapacity();
+            if (self.seen_init) self.seen.clearRetainingCapacity();
         }
     };
     var pending: Pending = .{};
@@ -412,12 +436,12 @@ fn compressStatementList(
                         if (prev_decl.kind == decl.kind and !prev_decl.declare) {
                             if (pending.node == null) {
                                 pending.node = prev;
-                                try pending.declarators.appendSlice(
+                                try pending.appendDeclarators(
                                     allocator,
                                     tree.extra(prev_decl.declarators),
                                 );
                             }
-                            try pending.declarators.appendSlice(
+                            try pending.appendDeclarators(
                                 allocator,
                                 tree.extra(decl.declarators),
                             );

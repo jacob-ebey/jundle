@@ -1000,6 +1000,41 @@ test("framework preloads include deps of new URL client chunks", async (t) => {
   assert.ok(!scripts.some((href) => href.includes("counter")));
 });
 
+test("minify does not duplicate declarators after define folding", async (t) => {
+  // Arrange: the folded if shares its else body with the
+  // original block; compress visiting both must not
+  // re-append merged declarators.
+  const root = makeProject(t, {
+    "src/index.js":
+      "export function f(flag) {\n" +
+      "  if (typeof ngJitMode !== \"undefined\" && !ngJitMode) {\n" +
+      "    return 0;\n" +
+      "  } else {\n" +
+      "    const a = flag + 1;\n" +
+      "    const b = a + 1;\n" +
+      "    const c = b + 1;\n" +
+      "    return c;\n" +
+      "  }\n" +
+      "}\n",
+  });
+
+  // Act
+  const result = await build({
+    root,
+    bundles: {
+      main: {
+        entries: ["./src/index.js"],
+        platform: "browser",
+        define: { ngJitMode: "true" },
+      },
+    },
+  });
+  const entry = await importEntry(root, result);
+
+  // Assert
+  assert.equal(entry.f(1), 4);
+});
+
 test("mixed framework plugins declare assets per server entry", async (t) => {
   // Arrange: two framework plugins in one graph; each
   // declares asset injection only on its own server entry,
