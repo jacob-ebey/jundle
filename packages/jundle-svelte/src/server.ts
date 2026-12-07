@@ -54,15 +54,9 @@ export async function withAssets<T>(
 export function assetTags(assets: SvelteAssets, nonce?: string): string {
   const nonceAttr = nonce ? ` nonce="${nonce}"` : "";
   return [
-    ...assets.styles.map(
-      (href) => `<link rel="stylesheet" href="${href}"${nonceAttr}>`,
-    ),
-    ...assets.preloads.map(
-      (href) => `<link rel="modulepreload" href="${href}"${nonceAttr}>`,
-    ),
-    ...assets.scripts.map(
-      (src) => `<script type="module" src="${src}"${nonceAttr}></script>`,
-    ),
+    ...assets.styles.map((href) => `<link rel="stylesheet" href="${href}"${nonceAttr}>`),
+    ...assets.preloads.map((href) => `<link rel="modulepreload" href="${href}"${nonceAttr}>`),
+    ...assets.scripts.map((src) => `<script type="module" src="${src}"${nonceAttr}></script>`),
   ].join("");
 }
 
@@ -73,9 +67,11 @@ export function assetTags(assets: SvelteAssets, nonce?: string): string {
  * are flushed above the next content chunk, so they still
  * arrive before the content that needs them.
  */
-export function createAssetsTransformStream(options: {
-  nonce?: string;
-} = {}): TransformStream<Uint8Array, Uint8Array> {
+export function createAssetsTransformStream(
+  options: {
+    nonce?: string;
+  } = {},
+): TransformStream<Uint8Array, Uint8Array> {
   const store = storage.getStore() ?? {
     scripts: new Set<string>(),
     preloads: new Set<string>(),

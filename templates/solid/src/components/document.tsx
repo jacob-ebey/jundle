@@ -1,11 +1,7 @@
 import { HydrationScript } from "@solidjs/web";
 import type { JSX } from "@solidjs/web";
 
-export default function Document(props: {
-  title: string;
-  nonce: string;
-  children: JSX.Element;
-}) {
+export default function Document(props: { title: string; nonce: string; children: JSX.Element }) {
   return (
     <html lang="en">
       <head>

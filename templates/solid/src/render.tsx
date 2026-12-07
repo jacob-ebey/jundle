@@ -16,23 +16,21 @@ export async function render(url: string): Promise<Response> {
   const nonce = crypto.randomUUID();
   // The document shell is a Solid component; assets inject
   // into its head before any content.
-  const { result, assets } = await withAssets(async () =>
-    await
-    renderToStream(
-      () => (
-        <Document title={titleFor(url)} nonce={nonce}>
-          <Router url={url}>{(props) => <>{props.children}</>}</Router>
-        </Document>
+  const { result, assets } = await withAssets(
+    async () =>
+      await renderToStream(
+        () => (
+          <Document title={titleFor(url)} nonce={nonce}>
+            <Router url={url}>{(props) => <>{props.children}</>}</Router>
+          </Document>
+        ),
+        // Lazy route assets are handled by jundle's asset
+        // injection; Solid only needs a manifest to resolve
+        // lazy components against.
+        { nonce, manifest: () => ({ js: [], css: [] }) },
       ),
-      // Lazy route assets are handled by jundle's asset
-      // injection; Solid only needs a manifest to resolve
-      // lazy components against.
-      { nonce, manifest: () => ({ js: [], css: [] }) },
-    ),
   );
-  const html =
-    "<!doctype html>" +
-    result.replace("</head>", `${assetTags(assets, nonce)}</head>`);
+  const html = "<!doctype html>" + result.replace("</head>", `${assetTags(assets, nonce)}</head>`);
   return new Response(html, {
     headers: {
       "content-type": "text/html; charset=utf-8",

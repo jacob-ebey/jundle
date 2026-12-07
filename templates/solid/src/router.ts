@@ -16,7 +16,6 @@ export const routes = defineRoutes([
 
 export const Router = createRouter({ routes });
 
-
 export function titleFor(url: string): string {
   const match = Router.match(url)?.at(-1);
   return (match?.info?.title as string) ?? "Jundle Template";

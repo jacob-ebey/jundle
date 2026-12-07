@@ -86,9 +86,7 @@ export function svelte(options: SvelteOptions = {}): JundlePlugin {
     transform(moduleType, content, id, environment, bundleName) {
       const cleanId = id.split("?")[0];
       if (typeof content !== "string") return null;
-      const context = bundleContexts.get(
-        environment ? `${bundleName}:${environment}` : bundleName,
-      );
+      const context = bundleContexts.get(environment ? `${bundleName}:${environment}` : bundleName);
       const ssr = contextSsr.get(context ?? "");
       if (/\.svelte\.(js|ts)$/.test(cleanId)) {
         if (moduleType !== "module") return null;

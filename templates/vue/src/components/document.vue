@@ -5,9 +5,7 @@ import { useRoute } from "vue-router";
 import App from "../App.vue";
 
 const route = useRoute();
-const title = computed(
-  () => (route.meta.title as string) ?? "Jundle Template",
-);
+const title = computed(() => (route.meta.title as string) ?? "Jundle Template");
 </script>
 
 <template>

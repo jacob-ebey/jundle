@@ -43,3 +43,14 @@ catalog:
   typescript: 7.1.1-rc
   vue: ^3.5.47
   vue-router: ^5.6.1
+minimumReleaseAgeExclude:
+  - "@solidjs/compiler-darwin-arm64@2.0.4"
+  - "@solidjs/compiler-darwin-x64@2.0.4"
+  - "@solidjs/compiler-linux-arm64-gnu@2.0.4"
+  - "@solidjs/compiler-linux-x64-gnu@2.0.4"
+  - "@solidjs/compiler-wasm32-wasi@2.0.4"
+  - "@solidjs/compiler-win32-x64-msvc@2.0.4"
+  - "@solidjs/compiler@2.0.4"
+  - "@solidjs/signals@2.0.5"
+  - "@solidjs/web@2.0.5"
+  - solid-js@2.0.5

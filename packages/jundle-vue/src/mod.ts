@@ -285,9 +285,7 @@ export function vue(options: VueOptions = {}): JundlePlugin {
           isProd,
           styles,
           contextSsr.get(
-            bundleContexts.get(
-              environment ? `${bundleName}:${environment}` : bundleName,
-            ) ?? "",
+            bundleContexts.get(environment ? `${bundleName}:${environment}` : bundleName) ?? "",
           ),
         ),
         moduleType: "module",

@@ -67,9 +67,7 @@ export function solid(options: SolidOptions = {}): JundlePlugin {
       const cleanId = id.split("?")[0];
       if (!/\.(jsx|tsx|tsrx)$/.test(cleanId)) return null;
       if (moduleType !== "module" || typeof content !== "string") return null;
-      const context = bundleContexts.get(
-        environment ? `${bundleName}:${environment}` : bundleName,
-      );
+      const context = bundleContexts.get(environment ? `${bundleName}:${environment}` : bundleName);
       const ssr = contextSsr.get(context ?? "");
       if (ssr === undefined) {
         throw new Error(

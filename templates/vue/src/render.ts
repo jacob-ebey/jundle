@@ -22,9 +22,7 @@ export async function render(url: string): Promise<Response> {
   // The document shell is a Vue component; assets inject
   // into its head, or above the next content chunk once the
   // head has been emitted.
-  const stream = renderToWebStream(app).pipeThrough(
-    createAssetsTransformStream({ nonce }),
-  );
+  const stream = renderToWebStream(app).pipeThrough(createAssetsTransformStream({ nonce }));
   return new Response(stream, {
     headers: {
       "content-type": "text/html; charset=utf-8",

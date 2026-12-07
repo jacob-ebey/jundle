@@ -21,8 +21,7 @@ export async function render(url: string): Promise<Response> {
     svelteServer.render(Document, { props: { title, component } }),
   );
   const html =
-    "<!doctype html>" +
-    result.body.replace("</head>", `${assetTags(assets, nonce)}</head>`);
+    "<!doctype html>" + result.body.replace("</head>", `${assetTags(assets, nonce)}</head>`);
   return new Response(html, {
     headers: {
       "content-type": "text/html; charset=utf-8",
