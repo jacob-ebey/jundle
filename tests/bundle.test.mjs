@@ -757,11 +757,13 @@ test("css url imports point at the transformed CSS asset", async (t) => {
   assert.equal(browser.assets.length, 0);
 });
 
-test("url imports require a known bundle attribute", async (t) => {
+test("url imports default to the client bundle", async (t) => {
   // Arrange
-  const missing = makeProject(t, {
+  const root = makeProject(t, {
     "src/index.js":
-      'import imgUrl from "./img.png" with { type: "url" };\n' + "export const out = imgUrl;\n",
+      'import imgUrl from "./img.png" with { type: "url" };\n' +
+      "export const out = imgUrl;\n",
+    "src/browser.js": "export const boot = true;\n",
     "src/img.png": "png",
   });
   const unknown = makeProject(t, {
@@ -771,9 +773,121 @@ test("url imports require a known bundle attribute", async (t) => {
     "src/img.png": "png",
   });
 
-  // Act + Assert
-  await assert.rejects(buildMain(missing), /url imports require a bundle attribute/);
+  // Act
+  const result = await build({
+    root,
+    clientBundle: "browser",
+    bundles: {
+      main: { entries: ["./src/index.js"], platform: "node" },
+      browser: { entries: ["./src/browser.js"], platform: "browser" },
+    },
+  });
+  const entry = await importEntry(root, result);
+
+  // Assert
+  assert.equal(result.manifest.bundles.browser.assets.length, 1);
+  assert.equal("/" + result.manifest.bundles.browser.assets[0].file, entry.out);
   await assert.rejects(buildMain(unknown), /unknown bundle "nope" in url import/);
+});
+
+test("import.meta.env reflects the build mode", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js":
+      "export const out = [import.meta.env.MODE, import.meta.env.DEV, import.meta.env.PROD];\n",
+  });
+
+  // Act
+  const prod = await importEntry(root, await buildMain(root));
+  const devRoot = makeProject(t, {
+    "src/index.js":
+      "export const out = [import.meta.env.MODE, import.meta.env.DEV, import.meta.env.PROD];\n",
+  });
+  const dev = await importEntry(devRoot, await buildMain(devRoot, { mode: "development" }));
+
+  // Assert
+  assert.deepEqual(prod.out, ["production", false, true]);
+  assert.deepEqual(dev.out, ["development", true, false]);
+});
+
+test("import.meta.glob expands lazy and eager patterns", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js":
+      'export const lazy = import.meta.glob("./pages/*.js");\n' +
+      'export const eager = import.meta.glob("./pages/*.js", { eager: true, import: "default" });\n' +
+      'export const urls = import.meta.glob("./img/*.png", { eager: true, query: "?url", import: "default" });\n' +
+      'export const negated = import.meta.glob(["./pages/*.js", "!./pages/b.js"], { eager: true });\n' +
+      'export const alt = import.meta.glob("./pages/a.js", { eager: true, env: "alt" });\n',
+    "src/browser.js": "export const boot = true;\n",
+    "src/pages/a.js": 'export default "a";\nexport const name = "a";\n',
+    "src/pages/b.js": 'export default "b";\nexport const name = "b";\n',
+    "src/img/logo.png": "png",
+  });
+
+  // Act
+  const result = await build({
+    root,
+    clientBundle: "browser",
+    bundles: {
+      main: {
+        entries: ["./src/index.js"],
+        platform: "node",
+        graph: { environments: { alt: {} } },
+      },
+      browser: { entries: ["./src/browser.js"], platform: "browser" },
+    },
+  });
+  const entry = await importEntry(root, result);
+
+  // Assert
+  assert.deepEqual(Object.keys(entry.lazy).sort(), ["./pages/a.js", "./pages/b.js"]);
+  assert.equal((await entry.lazy["./pages/a.js"]()).default, "a");
+  assert.deepEqual(entry.eager, { "./pages/a.js": "a", "./pages/b.js": "b" });
+  assert.match(entry.urls["./img/logo.png"], /^\/logo-[0-9a-f]{8}\.png$/);
+  assert.equal(result.manifest.bundles.browser.assets.length, 1);
+  assert.deepEqual(Object.keys(entry.negated), ["./pages/a.js"]);
+  assert.equal(entry.alt["./pages/a.js"].default, "a");
+  assert.ok(
+    result.manifest.bundles.main.chunks.some((c) =>
+      c.modules.includes("main:alt::src/pages/a.js"),
+    ),
+  );
+});
+
+test("new URL asset references build images, css, and js chunks", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js":
+      'export const img = new URL("./img.png", import.meta.url).pathname;\n' +
+      'export const css = new URL("./styles.css", import.meta.url).pathname;\n' +
+      'export const worker = new URL("./worker.js", import.meta.url).pathname;\n',
+    "src/browser.js": "export const boot = true;\n",
+    "src/img.png": "png",
+    "src/styles.css": ".box { color: red; }\n",
+    "src/worker.js": 'import { msg } from "./msg.js";\nself.postMessage(msg);\n',
+    "src/msg.js": 'export const msg = "hi";\n',
+  });
+
+  // Act
+  const result = await build({
+    root,
+    clientBundle: "browser",
+    bundles: {
+      main: { entries: ["./src/index.js"], platform: "node" },
+      browser: { entries: ["./src/browser.js"], platform: "browser" },
+    },
+  });
+  const entry = await importEntry(root, result);
+  const browser = result.manifest.bundles.browser;
+
+  // Assert
+  assert.match(entry.img, /^\/img-[0-9a-f]{8}\.png$/);
+  assert.equal(entry.css, "/" + browser.cssAssets[0].file);
+  assert.match(entry.worker, /^\/worker-[0-9a-f]+\.js$/);
+  const workerChunk = browser.chunks.find((c) => "/" + c.file === entry.worker);
+  assert.ok(workerChunk);
+  assert.ok(readChunk(root, result, workerChunk, "browser").includes("hi"));
 });
 
 test("RSC client and server references are registered", async (t) => {

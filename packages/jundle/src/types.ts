@@ -300,6 +300,19 @@ export type ResolvedBundle = {
   outDir?: string;
 };
 
+/** Options for `import.meta.glob(pattern, options)`. */
+export type ImportGlobOptions = {
+  eager?: boolean;
+  import?: string;
+  query?: string | Record<string, string | number | boolean>;
+  as?: string;
+  base?: string;
+  exhaustive?: boolean;
+  caseSensitive?: boolean;
+  /** Per-import environment, same as the `env` import attribute. */
+  env?: string;
+};
+
 export type ResolvedTreeshake = {
   enabled: boolean;
   moduleSideEffects?: boolean | ((id: string) => boolean);

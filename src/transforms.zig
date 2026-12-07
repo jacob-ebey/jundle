@@ -489,6 +489,11 @@ const DefineVisitor = struct {
     fn dottedName(self: *DefineVisitor, tree: *ast.Tree, index: NodeIndex) Allocator.Error!?[]const u8 {
         switch (tree.data(index)) {
             .identifier_reference => |id| return tree.string(id.name),
+            .meta_property => |meta| {
+                const meta_name = tree.string(tree.data(meta.meta).identifier_name.name);
+                const prop = tree.string(tree.data(meta.property).identifier_name.name);
+                return try std.mem.concat(tree.allocator(), u8, &.{ meta_name, ".", prop });
+            },
             .member_expression => |member| {
                 if (member.computed or member.optional) return null;
                 if (tree.data(member.property) != .identifier_name) return null;
@@ -505,10 +510,19 @@ const DefineVisitor = struct {
         while (true) {
             switch (tree.data(current)) {
                 .identifier_reference => return current,
+                .meta_property => return current,
                 .member_expression => |member| current = member.object,
                 else => return null,
             }
         }
+    }
+
+    fn rootName(tree: *const ast.Tree, root_node: NodeIndex) []const u8 {
+        return switch (tree.data(root_node)) {
+            .identifier_reference => |id| tree.string(id.name),
+            .meta_property => |meta| tree.string(tree.data(meta.meta).identifier_name.name),
+            else => "",
+        };
     }
 
     pub fn enter_node(
@@ -520,11 +534,13 @@ const DefineVisitor = struct {
         if (data != .identifier_reference and data != .member_expression) return .proceed;
         const tree = ctx.tree;
         const root_node = rootNode(tree, index) orelse return .proceed;
-        const root = tree.string(tree.data(root_node).identifier_reference.name);
+        const root = rootName(tree, root_node);
         if (!self.roots.contains(root)) return .proceed;
         // Semantic-aware: a locally bound root (parameter, import,
         // declaration) shadows the define and is left alone.
-        if (!isGlobalRef(self.semantic, root_node)) return .skip;
+        // import.meta is syntax, never shadowed.
+        if (tree.data(root_node) != .meta_property and
+            !isGlobalRef(self.semantic, root_node)) return .skip;
 
         // Not an assignment/update/delete target, and not a binding
         // or export position. Yuku already distinguishes binding and

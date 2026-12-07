@@ -586,6 +586,25 @@ fn parseConfig(root: Json) BuildError!Config {
             "process.env.NODE_ENV",
             if (mode == .development) "\"development\"" else "\"production\"",
         );
+        try define.put(
+            "import.meta.env.MODE",
+            if (mode == .development) "\"development\"" else "\"production\"",
+        );
+        try define.put(
+            "import.meta.env.DEV",
+            if (mode == .development) "true" else "false",
+        );
+        try define.put(
+            "import.meta.env.PROD",
+            if (mode == .development) "false" else "true",
+        );
+        try define.put(
+            "import.meta.env",
+            if (mode == .development)
+                "({ MODE: \"development\", DEV: true, PROD: false })"
+            else
+                "({ MODE: \"production\", DEV: false, PROD: true })",
+        );
         if (jsonGet(raw, "define")) |define_raw| {
             if (define_raw == .object) {
                 var it = define_raw.object.iterator();
@@ -1744,7 +1763,7 @@ fn effectiveTypeAttr(attrs: ImportAttrs) ?[]const u8 {
             return std.fmt.allocPrint(
                 alloc(),
                 "url:{s}",
-                .{attrs.bundle orelse ""},
+                .{attrs.bundle orelse config.client_bundle},
             ) catch type_value;
         }
     }
@@ -2499,6 +2518,541 @@ fn makeCssModule(
     return .{ .css = css, .js_source = js.items };
 }
 
+/// import.meta.glob + new URL(spec, import.meta.url)
+/// expansion, as source edits before the define/plugin
+/// pipeline: glob becomes an object of dynamic imports (or
+/// eager static imports), and a new URL asset reference
+/// becomes a url-attribute import of the asset (bundle
+/// defaults to the client bundle; images fingerprinted, CSS
+/// transformed, JS bundled as its own chunk — see the url
+/// branch of loadAndTransform). Returns rewritten source, or
+/// null when neither pattern appears.
+const MetaEdit = struct { start: u32, end: u32, text: []const u8 };
+
+fn isImportMeta(tree: *ast.Tree, index: NodeIndex) bool {
+    return switch (tree.data(index)) {
+        .meta_property => |meta| std.mem.eql(
+            u8,
+            tree.string(tree.data(meta.meta).identifier_name.name),
+            "import",
+        ) and std.mem.eql(
+            u8,
+            tree.string(tree.data(meta.property).identifier_name.name),
+            "meta",
+        ),
+        else => false,
+    };
+}
+
+fn metaMember(tree: *ast.Tree, index: NodeIndex, name: []const u8) bool {
+    return switch (tree.data(index)) {
+        .member_expression => |member| !member.computed and
+            isImportMeta(tree, member.object) and
+            tree.data(member.property) == .identifier_name and
+            std.mem.eql(
+                u8,
+                tree.string(tree.data(member.property).identifier_name.name),
+                name,
+            ),
+        else => false,
+    };
+}
+
+fn stringLiteralValue(tree: *ast.Tree, index: NodeIndex) ?[]const u8 {
+    return switch (tree.data(index)) {
+        .string_literal => |lit| tree.string(lit.value),
+        .template_literal => |tpl| blk: {
+            if (tpl.expressions.len != 0 or tpl.quasis.len != 1) break :blk null;
+            const quasi = tree.data(tree.extra(tpl.quasis)[0]).template_element;
+            if (quasi.is_cooked_undefined) break :blk null;
+            break :blk tree.string(quasi.cooked);
+        },
+        else => null,
+    };
+}
+
+/// Glob match: `**` crosses `/`, `*`/`?` don't, `{a,b}`
+/// alternates, `[...]` character classes.
+fn globMatch(pattern: []const u8, path: []const u8) bool {
+    if (pattern.len == 0) return path.len == 0;
+    if (std.mem.startsWith(u8, pattern, "**/")) {
+        if (globMatch(pattern[3..], path)) return true;
+        var i: usize = 0;
+        while (i < path.len) : (i += 1) {
+            if (path[i] == '/' and globMatch(pattern[3..], path[i + 1 ..])) return true;
+        }
+        return false;
+    }
+    if (std.mem.startsWith(u8, pattern, "**")) {
+        var i: usize = 0;
+        while (i <= path.len) : (i += 1) {
+            if (globMatch(pattern[2..], path[i..])) return true;
+        }
+        return false;
+    }
+    switch (pattern[0]) {
+        '*' => {
+            var i: usize = 0;
+            while (i <= path.len) : (i += 1) {
+                if (i > 0 and path[i - 1] == '/') break;
+                if (globMatch(pattern[1..], path[i..])) return true;
+            }
+            return false;
+        },
+        '?' => {
+            if (path.len == 0 or path[0] == '/') return false;
+            return globMatch(pattern[1..], path[1..]);
+        },
+        '{' => {
+            const close = std.mem.indexOfScalar(u8, pattern, '}') orelse {
+                if (path.len == 0 or path[0] != '{') return false;
+                return globMatch(pattern[1..], path[1..]);
+            };
+            var it = std.mem.splitScalar(u8, pattern[1..close], ',');
+            while (it.next()) |alt| {
+                const joined = std.mem.concat(
+                    alloc(),
+                    u8,
+                    &.{ alt, pattern[close + 1 ..] },
+                ) catch return false;
+                if (globMatch(joined, path)) return true;
+            }
+            return false;
+        },
+        '[' => {
+            if (path.len == 0) return false;
+            const close = std.mem.indexOfScalar(u8, pattern, ']') orelse return false;
+            var inner = pattern[1..close];
+            var negate = false;
+            if (inner.len > 0 and (inner[0] == '!' or inner[0] == '^')) {
+                negate = true;
+                inner = inner[1..];
+            }
+            var matched = false;
+            var i: usize = 0;
+            while (i < inner.len) : (i += 1) {
+                if (i + 2 < inner.len and inner[i + 1] == '-') {
+                    if (path[0] >= inner[i] and path[0] <= inner[i + 2]) matched = true;
+                    i += 2;
+                } else if (inner[i] == path[0]) matched = true;
+            }
+            if (matched == negate) return false;
+            return globMatch(pattern[close + 1 ..], path[1..]);
+        },
+        else => {
+            if (path.len == 0 or path[0] != pattern[0]) return false;
+            return globMatch(pattern[1..], path[1..]);
+        },
+    }
+}
+
+fn globWalk(
+    dir_path: []const u8,
+    prefix: []const u8,
+    exhaustive: bool,
+    out: *std.ArrayList([]const u8),
+) void {
+    const dir = host.openDirAbsolute(dir_path) catch return;
+    defer host.closeDir(dir);
+    var entries = std.StringHashMap(std.Io.File.Kind).init(alloc());
+    host.readDirEntries(alloc(), dir, &entries) catch return;
+    var it = entries.iterator();
+    while (it.next()) |entry| {
+        const name = entry.key_ptr.*;
+        const rel = if (prefix.len == 0)
+            name
+        else
+            std.fmt.allocPrint(alloc(), "{s}/{s}", .{ prefix, name }) catch continue;
+        switch (entry.value_ptr.*) {
+            .directory => {
+                if (!exhaustive and (std.mem.eql(u8, name, "node_modules") or
+                    std.mem.eql(u8, name, ".git"))) continue;
+                const sub = std.fmt.allocPrint(
+                    alloc(),
+                    "{s}/{s}",
+                    .{ dir_path, name },
+                ) catch continue;
+                globWalk(sub, rel, exhaustive, out);
+            },
+            .file, .sym_link, .unknown => out.append(alloc(), rel) catch {},
+            else => {},
+        }
+    }
+}
+
+const GlobOptions = struct {
+    eager: bool = false,
+    import_name: ?[]const u8 = null,
+    query: ?[]const u8 = null,
+    as: ?[]const u8 = null,
+    base: ?[]const u8 = null,
+    exhaustive: bool = false,
+    /// Per-import environment, same as the `env` import
+    /// attribute on each expanded import.
+    env: ?[]const u8 = null,
+};
+
+fn expandGlob(
+    file: []const u8,
+    source: []const u8,
+    tree: *ast.Tree,
+    call: ast.CallExpression,
+    call_index: NodeIndex,
+    edits: *std.ArrayList(MetaEdit),
+    imports: *std.ArrayList(u8),
+    counter: *usize,
+) BuildError!void {
+    const args = tree.extra(call.arguments);
+    if (args.len == 0 or args.len > 2) {
+        return failAt(
+            file,
+            source,
+            tree.span(call_index),
+            "import.meta.glob(pattern, options?) takes a pattern and optional options.",
+            .{},
+        );
+    }
+    var patterns: std.ArrayList([]const u8) = .empty;
+    switch (tree.data(args[0])) {
+        .array_expression => |arr| {
+            for (tree.extra(arr.elements)) |el| {
+                const pattern = stringLiteralValue(tree, el) orelse return failAt(
+                    file,
+                    source,
+                    tree.span(el),
+                    "import.meta.glob patterns must be string literals.",
+                    .{},
+                );
+                try patterns.append(alloc(), pattern);
+            }
+        },
+        else => {
+            const pattern = stringLiteralValue(tree, args[0]) orelse return failAt(
+                file,
+                source,
+                tree.span(args[0]),
+                "import.meta.glob pattern must be a string literal or array of string literals.",
+                .{},
+            );
+            try patterns.append(alloc(), pattern);
+        },
+    }
+    var options: GlobOptions = .{};
+    if (args.len == 2) {
+        const obj = switch (tree.data(args[1])) {
+            .object_expression => |o| o,
+            else => return failAt(
+                file,
+                source,
+                tree.span(args[1]),
+                "import.meta.glob options must be an object literal.",
+                .{},
+            ),
+        };
+        for (tree.extra(obj.properties)) |prop_node| {
+            const prop = switch (tree.data(prop_node)) {
+                .object_property => |p| p,
+                else => continue,
+            };
+            if (prop.computed) continue;
+            const key = nodeName(tree, prop.key);
+            const bool_value = tree.data(prop.value) == .boolean_literal and
+                tree.data(prop.value).boolean_literal.value;
+            if (std.mem.eql(u8, key, "eager")) {
+                options.eager = bool_value;
+            } else if (std.mem.eql(u8, key, "exhaustive")) {
+                options.exhaustive = bool_value;
+            } else if (std.mem.eql(u8, key, "import")) {
+                options.import_name = stringLiteralValue(tree, prop.value);
+            } else if (std.mem.eql(u8, key, "as")) {
+                options.as = stringLiteralValue(tree, prop.value);
+            } else if (std.mem.eql(u8, key, "base")) {
+                options.base = stringLiteralValue(tree, prop.value);
+            } else if (std.mem.eql(u8, key, "env")) {
+                options.env = stringLiteralValue(tree, prop.value);
+            } else if (std.mem.eql(u8, key, "query")) {
+                if (stringLiteralValue(tree, prop.value)) |q| {
+                    options.query = q;
+                } else if (tree.data(prop.value) == .object_expression) {
+                    for (tree.extra(tree.data(prop.value).object_expression.properties)) |qp| {
+                        if (tree.data(qp) != .object_property) continue;
+                        const qkey = nodeName(tree, tree.data(qp).object_property.key);
+                        options.query = try std.fmt.allocPrint(alloc(), "?{s}", .{qkey});
+                    }
+                }
+            }
+        }
+    }
+
+    const importer_dir = std.fs.path.dirname(file) orelse "";
+    var base_dir = importer_dir;
+    if (options.base) |base| {
+        if (std.mem.startsWith(u8, base, "/")) {
+            base_dir = base[1..];
+        } else {
+            base_dir = try std.fs.path.join(alloc(), &.{ importer_dir, base });
+        }
+    }
+
+    var keys: std.ArrayList([]const u8) = .empty;
+    var specs: std.ArrayList([]const u8) = .empty;
+    var seen = std.StringHashMap(void).init(alloc());
+    for (patterns.items) |raw_pattern| {
+        var pattern = raw_pattern;
+        var negate = false;
+        if (std.mem.startsWith(u8, pattern, "!")) {
+            negate = true;
+            pattern = pattern[1..];
+        }
+        const absolute = std.mem.startsWith(u8, pattern, "/");
+        const pat = if (absolute) pattern[1..] else pattern;
+        const pat_dir = if (absolute) "" else base_dir;
+        var static_end: usize = 0;
+        while (static_end < pat.len and
+            std.mem.indexOfScalar(u8, "*?{[!\\", pat[static_end]) == null)
+        {
+            static_end += 1;
+        }
+        const static_prefix = pat[0..static_end];
+        var walk_rel = if (std.mem.lastIndexOfScalar(u8, static_prefix, '/')) |slash|
+            static_prefix[0..slash]
+        else
+            "";
+        if (std.mem.startsWith(u8, walk_rel, "./")) walk_rel = walk_rel[2..];
+        const walk_root_rel = if (pat_dir.len == 0)
+            walk_rel
+        else if (walk_rel.len == 0)
+            pat_dir
+        else
+            try std.fmt.allocPrint(alloc(), "{s}/{s}", .{ pat_dir, walk_rel });
+        const walk_abs = if (std.fs.path.isAbsolute(config.root))
+            try std.fmt.allocPrint(alloc(), "{s}/{s}", .{ config.root, walk_root_rel })
+        else
+            walk_root_rel;
+        var found: std.ArrayList([]const u8) = .empty;
+        globWalk(walk_abs, walk_rel, options.exhaustive, &found);
+        std.mem.sort([]const u8, found.items, {}, struct {
+            fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.order(u8, a, b) == .lt;
+            }
+        }.lessThan);
+        for (found.items) |rel_to_pat_dir| {
+            const candidate = if (std.mem.startsWith(u8, pat, "./"))
+                try std.fmt.allocPrint(alloc(), "./{s}", .{rel_to_pat_dir})
+            else
+                rel_to_pat_dir;
+            if (!globMatch(pat, candidate)) continue;
+            const root_rel = if (pat_dir.len == 0)
+                rel_to_pat_dir
+            else
+                try std.fmt.allocPrint(alloc(), "{s}/{s}", .{ pat_dir, rel_to_pat_dir });
+            const key = if (absolute)
+                try std.fmt.allocPrint(alloc(), "/{s}", .{root_rel})
+            else
+                candidate;
+            if (negate) {
+                if (seen.remove(key)) {
+                    var i: usize = 0;
+                    while (i < keys.items.len) : (i += 1) {
+                        if (std.mem.eql(u8, keys.items[i], key)) {
+                            _ = keys.orderedRemove(i);
+                            _ = specs.orderedRemove(i);
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+            if (seen.contains(key)) continue;
+            try seen.put(key, {});
+            try keys.append(alloc(), key);
+            try specs.append(alloc(), relativePath(importer_dir, root_rel));
+        }
+    }
+
+    var attr_parts: std.ArrayList([]const u8) = .empty;
+    const query = options.query orelse if (options.as) |as|
+        try std.fmt.allocPrint(alloc(), "?{s}", .{as})
+    else
+        null;
+    if (query) |q| {
+        if (std.mem.indexOf(u8, q, "url") != null or
+            std.mem.indexOf(u8, q, "worker") != null)
+        {
+            try attr_parts.append(alloc(), "type: \"url\"");
+        } else if (std.mem.indexOf(u8, q, "raw") != null) {
+            try attr_parts.append(alloc(), "type: \"text\"");
+        }
+    }
+    if (options.env) |env| {
+        try attr_parts.append(
+            alloc(),
+            try std.fmt.allocPrint(
+                alloc(),
+                "env: {s}",
+                .{try jsonStringLiteral(env)},
+            ),
+        );
+    }
+    const attrs_text = if (attr_parts.items.len > 0)
+        try std.fmt.allocPrint(
+            alloc(),
+            " with {{ {s} }}",
+            .{try std.mem.join(alloc(), ", ", attr_parts.items)},
+        )
+    else
+        "";
+    const dyn_attrs = if (attrs_text.len > 0)
+        try std.fmt.allocPrint(
+            alloc(),
+            ", {{ with: {s} }}",
+            .{attrs_text[" with ".len..]},
+        )
+    else
+        "";
+
+    var out: std.ArrayList(u8) = .empty;
+    const writer = bufWriter(&out);
+    try writer.writeAll("({");
+    for (keys.items, specs.items) |key, spec| {
+        try writer.print("{s}: ", .{try jsonStringLiteral(key)});
+        if (options.eager) {
+            const binding = try std.fmt.allocPrint(
+                alloc(),
+                "__jundle_glob_{d}",
+                .{counter.*},
+            );
+            counter.* += 1;
+            const import_writer = bufWriter(imports);
+            if (options.import_name) |import_name| {
+                if (std.mem.eql(u8, import_name, "default")) {
+                    try import_writer.print(
+                        "import {s} from {s}{s};\n",
+                        .{ binding, try jsonStringLiteral(spec), attrs_text },
+                    );
+                } else {
+                    try import_writer.print(
+                        "import {{ {s} as {s} }} from {s}{s};\n",
+                        .{ import_name, binding, try jsonStringLiteral(spec), attrs_text },
+                    );
+                }
+            } else {
+                try import_writer.print(
+                    "import * as {s} from {s}{s};\n",
+                    .{ binding, try jsonStringLiteral(spec), attrs_text },
+                );
+            }
+            try writer.writeAll(binding);
+        } else {
+            try writer.print(
+                "() => import({s}{s})",
+                .{ try jsonStringLiteral(spec), dyn_attrs },
+            );
+            if (options.import_name) |import_name| {
+                try writer.print(
+                    ".then((m) => m[{s}])",
+                    .{try jsonStringLiteral(import_name)},
+                );
+            }
+        }
+        try writer.writeAll(", ");
+    }
+    try writer.writeAll("})");
+    const span = tree.span(call_index);
+    try edits.append(alloc(), .{ .start = span.start, .end = span.end, .text = out.items });
+}
+
+fn expandMetaTransforms(
+    bundle: usize,
+    file: []const u8,
+    source: []const u8,
+    tree: *ast.Tree,
+) BuildError!?[]const u8 {
+    _ = bundle;
+    if (std.mem.indexOf(u8, source, "import.meta.glob") == null and
+        std.mem.indexOf(u8, source, "import.meta.url") == null) return null;
+    var edits: std.ArrayList(MetaEdit) = .empty;
+    var imports: std.ArrayList(u8) = .empty;
+    var counter: usize = 0;
+    const importer_dir = std.fs.path.dirname(file) orelse "";
+    for (tree.nodes.items(.data), 0..) |data, i| {
+        const index: NodeIndex = @fromBackingInt(@intCast(i));
+        switch (data) {
+            .call_expression => |call| {
+                if (metaMember(tree, call.callee, "glob")) {
+                    try expandGlob(
+                        file,
+                        source,
+                        tree,
+                        call,
+                        index,
+                        &edits,
+                        &imports,
+                        &counter,
+                    );
+                }
+            },
+            .new_expression => |expr| {
+                if (tree.data(expr.callee) != .identifier_reference) continue;
+                const callee = tree.string(
+                    tree.data(expr.callee).identifier_reference.name,
+                );
+                if (!std.mem.eql(u8, callee, "URL")) continue;
+                const args = tree.extra(expr.arguments);
+                if (args.len != 2) continue;
+                if (!metaMember(tree, args[1], "url")) continue;
+                const spec = stringLiteralValue(tree, args[0]) orelse continue;
+                if (!std.mem.startsWith(u8, spec, "./") and
+                    !std.mem.startsWith(u8, spec, "../") and
+                    !std.mem.startsWith(u8, spec, "/")) continue;
+                const clean_spec = if (std.mem.indexOfScalar(u8, spec, '?')) |q|
+                    spec[0..q]
+                else
+                    spec;
+                const import_spec = if (std.mem.startsWith(u8, clean_spec, "/"))
+                    relativePath(importer_dir, clean_spec[1..])
+                else
+                    clean_spec;
+                const binding = try std.fmt.allocPrint(
+                    alloc(),
+                    "__jundle_url_{d}",
+                    .{counter},
+                );
+                counter += 1;
+                const import_writer = bufWriter(&imports);
+                try import_writer.print(
+                    "import {s} from {s} with {{ type: \"url\" }};\n",
+                    .{ binding, try jsonStringLiteral(import_spec) },
+                );
+                const span = tree.span(args[0]);
+                try edits.append(alloc(), .{
+                    .start = span.start,
+                    .end = span.end,
+                    .text = binding,
+                });
+            },
+            else => {},
+        }
+    }
+    if (edits.items.len == 0) return null;
+    std.mem.sort(MetaEdit, edits.items, {}, struct {
+        fn lessThan(_: void, a: MetaEdit, b: MetaEdit) bool {
+            return a.start < b.start;
+        }
+    }.lessThan);
+    var result: std.ArrayList(u8) = .empty;
+    try result.appendSlice(alloc(), imports.items);
+    var cursor: usize = 0;
+    for (edits.items) |edit| {
+        if (edit.start < cursor) continue;
+        try result.appendSlice(alloc(), source[cursor..edit.start]);
+        try result.appendSlice(alloc(), edit.text);
+        cursor = edit.end;
+    }
+    try result.appendSlice(alloc(), source[cursor..]);
+    return result.items;
+}
+
 /// Parse + define + plugin pipeline for one module, without
 /// touching graph state. Safe to run on a worker thread when no
 /// user transform hook exists (the only RPC in the pipeline);
@@ -2591,6 +3145,16 @@ fn prepareModule(
     }) catch |err| return oom(err);
 
     try checkParseDiagnostics(file, source, tree);
+
+    if (try expandMetaTransforms(bundle, file, source, tree)) |expanded| {
+        source = expanded;
+        tree.* = parseTree(source, .{
+            .lang = if (synthetic != null or css_out != null) .js else .fromPath(file),
+            .source_type = .module,
+            .preserve_parens = false,
+        }) catch |err| return oom(err);
+        try checkParseDiagnostics(file, source, tree);
+    }
 
     // Define fold, core, before plugins (PORT.md §0/§2).
     {
@@ -2735,6 +3299,16 @@ fn prepareModule(
 /// contents as that type. Without it, a bare .json file is an error
 /// (browser behavior), while plugin-declared json/text types are
 /// explicit typing and load as synthetic modules.
+fn isJsExtension(file: []const u8) bool {
+    const ext = std.fs.path.extension(file);
+    for ([_][]const u8{
+        ".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx",
+    }) |known| {
+        if (std.ascii.eqlIgnoreCase(ext, known)) return true;
+    }
+    return false;
+}
+
 fn loadAndTransform(
     bundle: usize,
     env: ?[]const u8,
@@ -2786,7 +3360,28 @@ fn loadAndTransform(
                         "the bundle attribute must name a configured bundle.",
                     .{ target_name, file },
                 );
-            const url_value = if (module_type == .css) blk: {
+            const is_js_asset = (module_type == .module or
+                module_type == .commonjs) and isJsExtension(file);
+            const url_value = if (is_js_asset) blk: {
+                // A JS url import is the bundled chunk itself
+                // (workers, JS assets): load it in the target
+                // bundle as a split point and point at its
+                // emitted chunk file via placeholder.
+                const js_index = try loadAndTransform(
+                    target_bundle,
+                    null,
+                    file,
+                    module_type,
+                    chain,
+                    null,
+                );
+                try markSplitPoint(js_index);
+                break :blk try std.fmt.allocPrint(
+                    alloc(),
+                    "__jundle_url_js_{d}__",
+                    .{js_index},
+                );
+            } else if (module_type == .css) blk: {
                 // A CSS url import is the transformed CSS
                 // asset itself: load the CSS module into the
                 // target bundle (plugin transforms, scoping,
@@ -3142,15 +3737,8 @@ fn validateTypeAttr(attrs: ImportAttrs, file: []const u8, source: []const u8) Bu
         return;
     }
     if (std.mem.eql(u8, type_value, "url")) {
-        const bundle_name = attrs.bundle orelse return failAt(
-            file,
-            source,
-            attrs.type_span,
-            "url imports require a bundle attribute naming the bundle " ++
-                "the asset is emitted into: " ++
-                "import url from \"...\" with {{ type: \"url\", bundle: \"browser\" }}.",
-            .{},
-        );
+        // bundle defaults to the client bundle.
+        const bundle_name = attrs.bundle orelse return;
         if (bundleIndex(bundle_name) == null) {
             return failAt(
                 file,
@@ -12070,6 +12658,22 @@ fn substitutePlain(
     final_names: []const ?[]const u8,
 ) BuildError![]const u8 {
     var result = text;
+    if (std.mem.indexOf(u8, result, "__jundle_url_js_") != null) {
+        var out: std.ArrayList(u8) = .empty;
+        var rest = result;
+        while (std.mem.indexOf(u8, rest, "__jundle_url_js_")) |at| {
+            const tail = rest[at + "__jundle_url_js_".len ..];
+            const end = std.mem.indexOf(u8, tail, "__") orelse break;
+            const js_index = std.fmt.parseInt(usize, tail[0..end], 10) catch break;
+            const chunk_index = module_chunk.get(js_index) orelse break;
+            try out.appendSlice(alloc(), rest[0..at]);
+            try out.append(alloc(), '/');
+            try out.appendSlice(alloc(), chunks.items[chunk_index].name);
+            rest = tail[end + 2 ..];
+        }
+        try out.appendSlice(alloc(), rest);
+        result = out.items;
+    }
     if (std.mem.indexOf(u8, result, "__jundle_url_css_") != null) {
         var out: std.ArrayList(u8) = .empty;
         var rest = result;
