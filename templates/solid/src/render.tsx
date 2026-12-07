@@ -27,7 +27,7 @@ export async function render(url: string): Promise<Response> {
       // Lazy route assets are handled by jundle's asset
       // injection; Solid only needs a manifest to resolve
       // lazy components against.
-      { manifest: () => ({ js: [], css: [] }) },
+      { nonce, manifest: () => ({ js: [], css: [] }) },
     ),
   );
   const html =
