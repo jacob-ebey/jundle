@@ -4,6 +4,7 @@
   "compilerOptions": {
     "lib": ["DOM", "ES2024"],
     "declaration": true,
+    "declarationMap": true,
     "outDir": "./dist/node",
     "declarationDir": "./dist/types",
     "rootDir": "./src"
