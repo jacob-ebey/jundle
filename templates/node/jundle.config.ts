@@ -6,7 +6,6 @@ import { react } from "jundle/plugins/react";
 const externals = ["@hono/node-server", "hono", "remix", "..."];
 
 export default defineConfig({
-  mode: "development",
   clientBundle: "browser",
   serverBundle: "node",
   bundles: {
