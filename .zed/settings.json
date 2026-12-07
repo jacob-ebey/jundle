@@ -191,7 +191,8 @@
             "name": "oxfmt"
           }
         }
-      ]
+      ],
+      "language_servers": ["typescript-ls", "...", "!vtsls", "!typescript-language-server"]
     },
     "TSX": {
       "format_on_save": "on",
@@ -204,7 +205,8 @@
             "name": "oxfmt"
           }
         }
-      ]
+      ],
+      "language_servers": ["typescript-ls", "...", "!vtsls", "!typescript-language-server"]
     },
     "Vue.js": {
       "format_on_save": "on",
