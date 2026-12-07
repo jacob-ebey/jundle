@@ -1,0 +1,183 @@
+import { createHash } from "node:crypto";
+
+import {
+  compileScript,
+  compileStyle,
+  compileTemplate,
+  parse,
+  type SFCDescriptor,
+} from "@vue/compiler-sfc";
+import type { JundlePlugin } from "jundle";
+
+export type VueOptions = {
+  /** Production mode for the SFC compiler (hashed CSS vars, no dev warnings). */
+  isProd?: boolean;
+};
+
+const STYLE_QUERY = "?vue&type=style&index=";
+
+function scopeIdFor(id: string): string {
+  return createHash("sha256").update(id).digest("hex").slice(0, 8);
+}
+
+function fail(id: string, error: unknown): never {
+  const message = error instanceof Error ? error.message : String(error);
+  throw new Error(`Vue SFC compilation failed for ${id}: ${message}`);
+}
+
+function compileSfc(
+  id: string,
+  source: string,
+  isProd: boolean,
+  styles: Map<string, string>,
+): string {
+  let descriptor: SFCDescriptor;
+  try {
+    const result = parse(source, { filename: id, sourceMap: false });
+    if (result.errors.length > 0) throw result.errors[0];
+    descriptor = result.descriptor;
+  } catch (error) {
+    fail(id, error);
+  }
+
+  for (const block of [
+    descriptor.script,
+    descriptor.scriptSetup,
+    descriptor.template,
+    ...descriptor.styles,
+  ]) {
+    if (block?.src) {
+      throw new Error(
+        `Vue SFC compilation failed for ${id}: external src blocks are not supported`,
+      );
+    }
+  }
+
+  const scopeId = scopeIdFor(id);
+  const hasScoped = descriptor.styles.some((style) => style.scoped);
+  const parts: string[] = [];
+
+  // Styles first: virtual CSS modules resolved/loaded by this
+  // plugin, so core CSS asset linking applies unchanged.
+  descriptor.styles.forEach((style, index) => {
+    let code: string;
+    try {
+      const result = compileStyle({
+        source: style.content,
+        filename: id,
+        id: `data-v-${scopeId}`,
+        scoped: style.scoped,
+        isProd,
+        preprocessLang: style.lang as never,
+      });
+      if (result.errors.length > 0) throw result.errors[0];
+      code = result.code;
+    } catch (error) {
+      fail(id, error);
+    }
+    const virtualId = `${id}${STYLE_QUERY}${index}&lang.css`;
+    styles.set(virtualId, code!);
+    parts.push(`import ${JSON.stringify(virtualId)};`);
+  });
+
+  let bindings;
+  let cssVars: string[] = [];
+  if (descriptor.script || descriptor.scriptSetup) {
+    try {
+      const script = compileScript(descriptor, {
+        id: scopeId,
+        isProd,
+        genDefaultAs: "__sfc_main",
+        inlineTemplate: false,
+        sourceMap: false,
+      });
+      bindings = script.bindings;
+      cssVars = descriptor.cssVars;
+      parts.push(script.content);
+    } catch (error) {
+      fail(id, error);
+    }
+  } else {
+    parts.push("const __sfc_main = {};");
+  }
+
+  if (descriptor.template) {
+    for (const ssr of [false, true]) {
+      try {
+        const result = compileTemplate({
+          source: descriptor.template.content,
+          filename: id,
+          id: scopeId,
+          scoped: hasScoped,
+          slotted: descriptor.slotted,
+          isProd,
+          ssr,
+          ssrCssVars: cssVars,
+          compilerOptions: { bindingMetadata: bindings },
+        });
+        if (result.errors.length > 0) throw result.errors[0];
+        parts.push(
+          result.code.replace(
+            ssr ? "export function ssrRender" : "export function render",
+            ssr ? "function __sfc_ssrRender" : "function __sfc_render",
+          ),
+        );
+      } catch (error) {
+        fail(id, error);
+      }
+    }
+    parts.push("__sfc_main.render = __sfc_render;");
+    parts.push("__sfc_main.ssrRender = __sfc_ssrRender;");
+  }
+
+  if (hasScoped) {
+    parts.push(`__sfc_main.__scopeId = "data-v-${scopeId}";`);
+  }
+  parts.push("export default __sfc_main;");
+  return parts.join("\n");
+}
+
+/**
+ * Vue single-file component support as a jundle plugin. `.vue`
+ * modules arrive with moduleType "unknown" (or "module") and
+ * compile via `@vue/compiler-sfc`: script setup and normal
+ * scripts (TypeScript included), client `render` plus
+ * `ssrRender` for `vue/server-renderer`, and styles as virtual
+ * CSS modules so core asset linking, fingerprinting, and
+ * minification apply. Custom blocks are ignored.
+ */
+export function vue(options: VueOptions = {}): JundlePlugin {
+  const isProd = options.isProd ?? process.env.NODE_ENV === "production";
+  const styles = new Map<string, string>();
+
+  return {
+    name: "@jundle/vue",
+    resolve(request) {
+      if (styles.has(request)) {
+        return { external: false, id: request, moduleType: "css" };
+      }
+      return null;
+    },
+    async load(id) {
+      const css = styles.get(id);
+      if (css !== undefined) {
+        return { content: css, moduleType: "css" };
+      }
+      return null;
+    },
+    transform(moduleType, content, id) {
+      const cleanId = id.split("?")[0];
+      if (!cleanId.endsWith(".vue")) return null;
+      if ((moduleType as string) !== "unknown" && moduleType !== "module") {
+        return null;
+      }
+      if (typeof content !== "string") return null;
+      return {
+        content: compileSfc(cleanId, content, isProd, styles),
+        moduleType: "module",
+      };
+    },
+  };
+}
+
+export default vue;

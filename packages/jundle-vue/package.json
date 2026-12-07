@@ -1,0 +1,32 @@
+{
+  "name": "@jundle/vue",
+  "version": "0.0.0",
+  "description": "Vue single-file component plugin for jundle",
+  "keywords": [],
+  "license": "MIT",
+  "author": "Jacob Ebey",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/types/mod.d.ts",
+      "default": "./dist/node/mod.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "scripts": {
+    "build": "tsc"
+  },
+  "dependencies": {
+    "@vue/compiler-sfc": "catalog:"
+  },
+  "devDependencies": {
+    "@tsconfig/node-ts": "catalog:",
+    "@tsconfig/node26": "catalog:",
+    "@types/node": "catalog:",
+    "jundle": "workspace:",
+    "typescript": "catalog:"
+  },
+  "peerDependencies": {
+    "jundle": "workspace:"
+  }
+}
