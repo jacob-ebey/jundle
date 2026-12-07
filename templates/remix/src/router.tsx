@@ -30,6 +30,15 @@ export const router = createRouter({
   middleware: [staticFiles("./dist/browser"), asyncContext(), render()],
 });
 
+if (import.meta.env.DEV) {
+  router.get("/.well-known/appspecific/com.chrome.devtools.json", () =>
+    Response.json({
+      root: process.cwd(),
+      uuid: crypto.randomUUID(),
+    }),
+  );
+}
+
 router.map(routes, controller);
 
 export type AppContext = RouterContext<typeof router>;
