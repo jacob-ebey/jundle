@@ -18,6 +18,18 @@ export type VueOptions = {
    * true; set false to handle assets yourself.
    */
   injectAssets?: boolean;
+  /**
+   * Vue compile-time feature flags, injected as defines on
+   * every bundle (a bundle `define` for the flag wins):
+   * `__VUE_OPTIONS_API__` (default true),
+   * `__VUE_PROD_DEVTOOLS__` (default false), and
+   * `__VUE_PROD_HYDRATION_MISMATCH_DETAILS__` (default false).
+   */
+  featureFlags?: {
+    optionsApi?: boolean;
+    prodDevtools?: boolean;
+    prodHydrationMismatchDetails?: boolean;
+  };
 };
 
 const STYLE_QUERY = "?vue&type=style&index=";
@@ -206,7 +218,15 @@ export function vue(options: VueOptions = {}): JundlePlugin {
       };
       // Vue's node import entry re-exports its CJS build;
       // bundle the ESM runtime instead, like Vite does.
+      const featureFlags = {
+        __VUE_OPTIONS_API__: String(options.featureFlags?.optionsApi ?? true),
+        __VUE_PROD_DEVTOOLS__: String(options.featureFlags?.prodDevtools ?? false),
+        __VUE_PROD_HYDRATION_MISMATCH_DETAILS__: String(
+          options.featureFlags?.prodHydrationMismatchDetails ?? false,
+        ),
+      };
       for (const bundle of Object.values(userConfig.bundles ?? {})) {
+        bundle.define = { ...featureFlags, ...bundle.define };
         const scopes = [
           bundle.graph?.resolution,
           ...Object.values(bundle.graph?.environments ?? {}),
