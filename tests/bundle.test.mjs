@@ -942,6 +942,46 @@ test("remix injectAssets false skips the server-entry assets transform", async (
   assert.equal(globalThis.__remixAssets.length, 1);
 });
 
+test("framework preloads include deps of new URL client chunks", async (t) => {
+  // Arrange: two client chunks referenced only via new URL
+  // (the Remix clientEntry pattern) share a dep chunk.
+  const root = makeProject(t, {
+    "src/render.js":
+      '"use server-entry";\nimport "./browser.js";\n' +
+      'export const counter = new URL("./counter.js", import.meta.url).pathname;\n' +
+      'export const seconds = new URL("./seconds.js", import.meta.url).pathname;\n',
+    "src/browser.js": '"use client-entry";\nexport const boot = true;\n',
+    "src/counter.js": 'import { dep } from "./dep.js";\nexport const counter = dep;\n',
+    "src/seconds.js": 'import { dep } from "./dep.js";\nexport const seconds = dep;\n',
+    "src/dep.js": "export const dep = 1;\n",
+    "node_modules/@jundle/remix/package.json":
+      '{"name":"@jundle/remix","type":"module","exports":{".":"./index.js","./server":"./server.js"}}',
+    "node_modules/@jundle/remix/index.js": "export {};\n",
+    "node_modules/@jundle/remix/server.js":
+      "export function registerAssets(assets) { (globalThis.__remixAssets ??= []).push(assets); }\n",
+  });
+
+  // Act
+  globalThis.__remixAssets = [];
+  const result = await build({
+    root,
+    clientBundle: "browser",
+    serverBundle: "node",
+    bundles: {
+      browser: {},
+      node: { entries: ["./src/render.js"] },
+    },
+    plugins: [{ name: "@jundle/remix", options: { injectAssets: true } }],
+  });
+  await importEntry(root, result, "node");
+
+  // Assert: the shared dep chunk is preloaded, the client
+  // chunks themselves are not scripts.
+  const { preloads, scripts } = globalThis.__remixAssets[0];
+  assert.ok(preloads.some((href) => /^\/shared-.*\.js$/.test(href)));
+  assert.ok(!scripts.some((href) => href.includes("counter")));
+});
+
 test("css url imports point at the transformed CSS asset", async (t) => {
   // Arrange: the stylesheet is also imported normally, so
   // exactly one transformed asset should exist.

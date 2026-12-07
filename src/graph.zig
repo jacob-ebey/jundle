@@ -3144,9 +3144,21 @@ fn expandMetaTransforms(
             return a.start < b.start;
         }
     }.lessThan);
+    // Generated imports go after the directive prologue:
+    // prepending them would demote "use server-entry" /
+    // "use client" out of directive position.
+    var directive_end: usize = 0;
+    for (bodyOf(tree)) |stmt| {
+        if (tree.data(stmt) != .directive) break;
+        directive_end = tree.span(stmt).end;
+        if (directive_end < source.len and source[directive_end] == ';')
+            directive_end += 1;
+    }
     var result: std.ArrayList(u8) = .empty;
+    try result.appendSlice(alloc(), source[0..directive_end]);
+    try result.appendSlice(alloc(), "\n");
     try result.appendSlice(alloc(), imports.items);
-    var cursor: usize = 0;
+    var cursor: usize = directive_end;
     for (edits.items) |edit| {
         if (edit.start < cursor) continue;
         try result.appendSlice(alloc(), source[cursor..edit.start]);
@@ -11342,6 +11354,39 @@ fn clientEntryChunks(root: usize) BuildError![]const usize {
     return result.items;
 }
 
+/// Client-bundle chunks for JS url imports (`new URL(...)`
+/// / `type: "url"`) reachable from `root` — e.g. Remix
+/// clientEntry chunks. Their static deps belong in the
+/// server-entry preload set, or they load a round late:
+/// the chunk is preloaded, its deps are not.
+fn urlJsChunks(root: usize) BuildError![]const usize {
+    var result: std.ArrayList(usize) = .empty;
+    var seen = std.AutoHashMap(usize, void).init(alloc());
+    var stack: std.ArrayList(usize) = .empty;
+    try stack.append(alloc(), root);
+    while (stack.pop()) |current| {
+        if (seen.contains(current)) continue;
+        try seen.put(current, {});
+        const node = nodes.items[current];
+        if (node.kind != .module) continue;
+        const module = node.kind.module;
+        if (module.dropped) continue;
+        if (module.synthetic_type == .url) {
+            if (clientChunkForFile(node.file)) |chunk_index| {
+                try addUniqueUsize(&result, chunk_index);
+            }
+            continue;
+        }
+        if (module.reference_target) |target| {
+            try stack.append(alloc(), target);
+        }
+        for (module.imports) |ref| {
+            try stack.append(alloc(), ref.target);
+        }
+    }
+    return result.items;
+}
+
 /// Public ids of the transitive static-dep closure of `roots`.
 fn staticClosureIds(roots: []const usize, include_roots: bool) BuildError![]const []const u8 {
     var ids: std.ArrayList([]const u8) = .empty;
@@ -11437,10 +11482,16 @@ fn expandPlaceholders(index: usize, tree: *ast.Tree) BuildError!void {
                                     }
                                     break :blk list.items;
                                 },
-                                .client_entry_deps => |server_entry| try staticClosureIds(
-                                    try clientEntryChunks(server_entry),
-                                    false,
-                                ),
+                                .client_entry_deps => |server_entry| blk: {
+                                    var roots: std.ArrayList(usize) = .empty;
+                                    for (try clientEntryChunks(server_entry)) |chunk_index| {
+                                        try addUniqueUsize(&roots, chunk_index);
+                                    }
+                                    for (try urlJsChunks(server_entry)) |chunk_index| {
+                                        try addUniqueUsize(&roots, chunk_index);
+                                    }
+                                    break :blk try staticClosureIds(roots.items, false);
+                                },
                                 .css_assets => |root| blk: {
                                     var list: std.ArrayList([]const u8) = .empty;
                                     for (try collectCssAssets(root)) |css_node| {
