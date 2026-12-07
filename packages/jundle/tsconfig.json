@@ -1,6 +1,6 @@
 {
   "extends": ["@tsconfig/node26/tsconfig.json", "@tsconfig/node-ts/tsconfig.json"],
-  "include": ["./src"],
+  "include": ["./src", "./types.d.ts"],
   "compilerOptions": {
     "lib": ["DOM", "ES2024"],
     "declaration": true,

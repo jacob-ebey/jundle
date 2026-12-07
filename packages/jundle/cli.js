@@ -7,6 +7,28 @@ import { parseArgs } from "node:util";
 
 import { build, createSondaReport, logBuildResult } from "./dist/node/mod.js";
 
+if (process.argv[2] === "analyze") {
+  const { values, positionals } = parseArgs({
+    args: process.argv.slice(3),
+    allowPositionals: true,
+    options: {
+      port: { type: "string" },
+      host: { type: "string" },
+      "no-open": { type: "boolean", default: false },
+    },
+  });
+  if (positionals.length !== 1) {
+    console.error("Usage: jundle analyze <report.json> [--port N] [--host H] [--no-open]");
+    process.exit(1);
+  }
+  const { analyze } = await import("./dist/node/analyze.js");
+  await analyze(positionals[0], {
+    port: values.port === undefined ? undefined : Number(values.port),
+    host: values.host,
+    open: !values["no-open"],
+  });
+  // Server keeps the process alive.
+} else {
 const { values } = parseArgs({
   options: {
     config: {
@@ -45,4 +67,5 @@ if (values.sonda !== undefined) {
   const sondaPath = path.resolve(values.sonda);
   fs.mkdirSync(path.dirname(sondaPath), { recursive: true });
   fs.writeFileSync(sondaPath, JSON.stringify(createSondaReport(result, config), null, 2) + "\n");
+}
 }

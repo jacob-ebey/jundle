@@ -464,6 +464,33 @@ test("createSondaReport groups bundles, sub-graphs, chunks, and modules", () => 
   assert.deepEqual(report.dependencies, [{ name: "react", paths: ["node_modules/react"] }]);
 });
 
+test("analyze serves the Sonda app with the report injected", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "report.json": JSON.stringify({
+      metadata: {},
+      resources: [],
+      connections: [],
+      dependencies: [],
+      issues: [],
+      sourcemaps: [],
+    }),
+  });
+  const { analyze } = await import("../packages/jundle/dist/node/analyze.js");
+
+  // Act
+  const server = await analyze(path.join(root, "report.json"), { open: false });
+  t.after(() => server.close());
+  const { port } = server.address();
+  const response = await fetch(`http://127.0.0.1:${port}/`);
+  const html = await response.text();
+
+  // Assert
+  assert.equal(response.status, 200);
+  assert.ok(html.length > 100_000);
+  assert.ok(!html.includes("__REPORT_DATA__"));
+});
+
 test("CLI --sonda writes a Sonda JSON report to the given filepath", async (t) => {
   // Arrange
   const root = makeProject(t, {
