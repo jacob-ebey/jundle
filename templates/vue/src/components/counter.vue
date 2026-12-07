@@ -18,7 +18,7 @@ const count = ref(props.initialCount);
     >
       Decrement
     </button>
-    &nbsp;
+    {{ " " }}
     <button
       type="button"
       class="rounded-xs bg-black px-2 py-0.5 text-sm text-white"

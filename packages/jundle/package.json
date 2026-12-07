@@ -30,8 +30,8 @@
     "@tsconfig/node-ts": "catalog:",
     "@tsconfig/node26": "catalog:",
     "@types/node": "catalog:",
-    "typescript": "catalog:",
-    "sonda": "catalog:"
+    "sonda": "catalog:",
+    "typescript": "catalog:"
   },
   "optionalDependencies": {
     "@jundle/darwin-arm64": "workspace:*",

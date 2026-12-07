@@ -167,18 +167,20 @@ export function vue(options: VueOptions = {}): JundlePlugin {
     },
     config(userConfig) {
       const vueAliases = {
-        "vue$": "vue/dist/vue.runtime.esm-bundler.js",
+        vue$: "vue/dist/vue.runtime.esm-bundler.js",
         "@vue/runtime-dom$": "@vue/runtime-dom/dist/runtime-dom.esm-bundler.js",
         "@vue/runtime-core$": "@vue/runtime-core/dist/runtime-core.esm-bundler.js",
         "@vue/reactivity$": "@vue/reactivity/dist/reactivity.esm-bundler.js",
         "@vue/shared$": "@vue/shared/dist/shared.esm-bundler.js",
-        "@vue/server-renderer$":
-          "@vue/server-renderer/dist/server-renderer.esm-bundler.js",
+        "@vue/server-renderer$": "@vue/server-renderer/dist/server-renderer.esm-bundler.js",
       };
       // Vue's node import entry re-exports its CJS build;
       // bundle the ESM runtime instead, like Vite does.
       for (const bundle of Object.values(userConfig.bundles ?? {})) {
-        const scopes = [bundle.graph?.resolution, ...Object.values(bundle.graph?.environments ?? {})];
+        const scopes = [
+          bundle.graph?.resolution,
+          ...Object.values(bundle.graph?.environments ?? {}),
+        ];
         for (const scope of scopes) {
           if (!scope) continue;
           scope.alias = { ...vueAliases, ...scope.alias };

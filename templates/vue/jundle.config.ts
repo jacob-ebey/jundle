@@ -9,25 +9,12 @@ export default defineConfig({
   clientBundle: "browser",
   serverBundle: "node",
   bundles: {
-    browser: {
-      graph: {
-        resolution: {
-          context: "vue-client",
-        },
-      },
-    },
+    browser: {},
     node: {
       entries: ["./src/router-hono.ts", "./src/router-remix.ts"],
       graph: {
         resolution: {
-          context: "vue-server",
           externals,
-        },
-        environments: {
-          "vue-client": {
-            context: "vue-client",
-            externals,
-          },
         },
       },
     },

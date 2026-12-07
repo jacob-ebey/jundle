@@ -33,6 +33,7 @@
     "@vue/content-mapper": "catalog:",
     "jundle": "workspace:*",
     "typescript": "catalog:",
-    "vue": "catalog:"
+    "vue": "catalog:",
+    "vue-router": "catalog:"
   }
 }
