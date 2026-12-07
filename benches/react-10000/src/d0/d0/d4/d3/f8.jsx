@@ -1,13 +1,22 @@
-import React from "react";
-import I from "@iconify-icons/material-symbols/dashboard-customize";
-import { Icon } from "@iconify/react/dist/offline";
+import React from 'react'
+  import I from '@iconify-icons/material-symbols/dashboard-customize'
+  import { Icon } from '@iconify/react/dist/offline';
+  
+  function Component() {
+  
+    return (
+      <div className="">
+        
+        
 
-function Component() {
-  return (
-    <div className="">
-      <Icon icon={I} />
-    </div>
-  );
-}
+				<Icon
+					icon={I}
+				/>
 
-export default Component;
+
+
+      </div>
+    )
+  }
+  
+  export default Component
