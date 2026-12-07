@@ -6,6 +6,7 @@ import { cjsToEsm } from "jundle/plugins/cjs-to-esm";
 const externals = ["@hono/node-server", "hono", "remix", "..."];
 
 export default defineConfig({
+  mode: "development",
   clientBundle: "browser",
   serverBundle: "node",
   bundles: {
