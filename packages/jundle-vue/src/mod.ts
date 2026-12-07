@@ -48,6 +48,7 @@ function compileSfc(
   source: string,
   isProd: boolean,
   styles: Map<string, string>,
+  ssr: boolean | undefined,
 ): string {
   let descriptor: SFCDescriptor;
   try {
@@ -120,7 +121,7 @@ function compileSfc(
   }
 
   if (descriptor.template) {
-    for (const ssr of [false, true]) {
+    for (const ssrPass of ssr === undefined ? [false, true] : [ssr]) {
       try {
         const result = compileTemplate({
           source: descriptor.template.content,
@@ -129,23 +130,23 @@ function compileSfc(
           scoped: hasScoped,
           slotted: descriptor.slotted,
           isProd,
-          ssr,
+          ssr: ssrPass,
           ssrCssVars: cssVars,
           compilerOptions: { bindingMetadata: bindings },
         });
         if (result.errors.length > 0) throw result.errors[0];
         parts.push(
           result.code.replace(
-            ssr ? "export function ssrRender" : "export function render",
-            ssr ? "function __sfc_ssrRender" : "function __sfc_render",
+            ssrPass ? "export function ssrRender" : "export function render",
+            ssrPass ? "function __sfc_ssrRender" : "function __sfc_render",
           ),
         );
       } catch (error) {
         fail(id, error);
       }
     }
-    parts.push("__sfc_main.render = __sfc_render;");
-    parts.push("__sfc_main.ssrRender = __sfc_ssrRender;");
+    if (ssr !== true) parts.push("__sfc_main.render = __sfc_render;");
+    if (ssr !== false) parts.push("__sfc_main.ssrRender = __sfc_ssrRender;");
   }
 
   if (hasScoped) {
@@ -182,14 +183,23 @@ function dedupeImports(code: string): string {
  * Vue single-file component support as a jundle plugin. `.vue`
  * modules arrive with moduleType "unknown" (or "module") and
  * compile via `@vue/compiler-sfc`: script setup and normal
- * scripts (TypeScript included), client `render` plus
- * `ssrRender` for `vue/server-renderer`, and styles as virtual
+ * scripts (TypeScript included), client `render` or
+ * `ssrRender` for `vue/server-renderer` depending on the
+ * graph context (the client bundle's context compiles for
+ * the client, the server bundle's for SSR, so server-only
+ * setup like `onServerPrefetch` runs only there; without
+ * contexts both are emitted), and styles as virtual
  * CSS modules so core asset linking, fingerprinting, and
  * minification apply. Custom blocks are ignored.
  */
 export function vue(options: VueOptions = {}): JundlePlugin {
   const isProd = options.isProd ?? process.env.NODE_ENV === "production";
   const styles = new Map<string, string>();
+  // Graph context -> SSR or not, learned in the config hook
+  // from the client/server bundles' resolution contexts.
+  const contextSsr = new Map<string, boolean>();
+  // Bundle name (+ environment) -> graph context.
+  const bundleContexts = new Map<string, string | undefined>();
 
   return {
     name: "@jundle/vue",
@@ -225,8 +235,12 @@ export function vue(options: VueOptions = {}): JundlePlugin {
           options.featureFlags?.prodHydrationMismatchDetails ?? false,
         ),
       };
-      for (const bundle of Object.values(userConfig.bundles ?? {})) {
+      for (const [name, bundle] of Object.entries(userConfig.bundles ?? {})) {
         bundle.define = { ...featureFlags, ...bundle.define };
+        bundleContexts.set(name, bundle.graph?.resolution?.context);
+        for (const [env, scope] of Object.entries(bundle.graph?.environments ?? {})) {
+          bundleContexts.set(`${name}:${env}`, scope.context);
+        }
         const scopes = [
           bundle.graph?.resolution,
           ...Object.values(bundle.graph?.environments ?? {}),
@@ -242,9 +256,15 @@ export function vue(options: VueOptions = {}): JundlePlugin {
           };
         }
       }
+      const clientContext =
+        userConfig.bundles?.[userConfig.clientBundle ?? ""]?.graph?.resolution?.context;
+      const serverContext =
+        userConfig.bundles?.[userConfig.serverBundle ?? ""]?.graph?.resolution?.context;
+      if (clientContext) contextSsr.set(clientContext, false);
+      if (serverContext) contextSsr.set(serverContext, true);
       return null;
     },
-    transform(moduleType, content, id) {
+    transform(moduleType, content, id, environment, bundleName) {
       const cleanId = id.split("?")[0];
       if (!cleanId.endsWith(".vue")) return null;
       if ((moduleType as string) !== "unknown" && moduleType !== "module") {
@@ -252,7 +272,17 @@ export function vue(options: VueOptions = {}): JundlePlugin {
       }
       if (typeof content !== "string") return null;
       return {
-        content: compileSfc(cleanId, content, isProd, styles),
+        content: compileSfc(
+          cleanId,
+          content,
+          isProd,
+          styles,
+          contextSsr.get(
+            bundleContexts.get(
+              environment ? `${bundleName}:${environment}` : bundleName,
+            ) ?? "",
+          ),
+        ),
         moduleType: "module",
       };
     },
