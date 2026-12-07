@@ -3146,6 +3146,7 @@ fn prepareModule(
     var css_out: ?*CssModule = null;
     var plugin_start: usize = 0;
     var was_commonjs = false;
+    var was_unknown = false;
     // JSON/text synthetic modules: default export only. The type
     // attribute wins over extension and resolved type; a plugin
     // load hook may also declare json/text. JSON goes through
@@ -3196,6 +3197,7 @@ fn prepareModule(
         }
         effective_type = .module;
     } else if (effective_type == .css or effective_type == .unknown) {
+        if (effective_type == .unknown) was_unknown = true;
         // CSS / unknown-extension modules: plugins transform
         // the raw text first, pre-parse. For CSS, core
         // scoping/extraction runs on the final stylesheet, so
@@ -3239,7 +3241,14 @@ fn prepareModule(
 
     const tree = try alloc().create(ast.Tree);
     tree.* = parseTree(source, .{
-        .lang = if (synthetic != null or css_out != null) .js else .fromPath(file),
+        .lang = if (synthetic != null or css_out != null)
+            .js
+        else if (was_unknown)
+            // Plugin-transformed unknown modules (e.g. Vue
+            // SFCs) may retain TypeScript for strip-types.
+            .ts
+        else
+            .fromPath(file),
         .source_type = .module,
         .preserve_parens = false,
     }) catch |err| return oom(err);
@@ -3249,7 +3258,14 @@ fn prepareModule(
     if (try expandMetaTransforms(bundle, file, source, tree)) |expanded| {
         source = expanded;
         tree.* = parseTree(source, .{
-            .lang = if (synthetic != null or css_out != null) .js else .fromPath(file),
+            .lang = if (synthetic != null or css_out != null)
+                .js
+            else if (was_unknown)
+                // Plugin-transformed unknown modules (e.g. Vue
+                // SFCs) may retain TypeScript for strip-types.
+                .ts
+            else
+                .fromPath(file),
             .source_type = .module,
             .preserve_parens = false,
         }) catch |err| return oom(err);
