@@ -207,7 +207,6 @@ export function vue(options: VueOptions = {}): JundlePlugin {
 
   return {
     name: "@jundle/vue",
-    ...({ options: { injectAssets: options.injectAssets ?? true } } as object),
     resolve(request) {
       if (styles.has(request)) {
         return { external: false, id: request, moduleType: "css" };
@@ -273,11 +272,21 @@ export function vue(options: VueOptions = {}): JundlePlugin {
     },
     transform(moduleType, content, id, environment, bundleName) {
       const cleanId = id.split("?")[0];
-      if (!cleanId.endsWith(".vue")) return null;
+      if (typeof content !== "string") return null;
+      // Declare asset injection on Vue server entries
+      // (per transform result, so frameworks can mix).
+      const assets =
+        (options.injectAssets ?? true) &&
+        /^\s*(["'])use server-entry\1/m.test(content) &&
+        /from\s*["'](?:vue(?:\/|["'])|vue-router["']|@jundle\/vue\/server["'])/.test(content)
+          ? { register: "@jundle/vue/server" }
+          : undefined;
+      if (!cleanId.endsWith(".vue")) {
+        return assets ? { content, moduleType: "module", assets } : null;
+      }
       if ((moduleType as string) !== "unknown" && moduleType !== "module") {
         return null;
       }
-      if (typeof content !== "string") return null;
       return {
         content: compileSfc(
           cleanId,
@@ -289,6 +298,7 @@ export function vue(options: VueOptions = {}): JundlePlugin {
           ),
         ),
         moduleType: "module",
+        assets,
       };
     },
   };

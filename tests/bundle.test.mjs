@@ -781,6 +781,24 @@ test("unknown-extension modules are transformed by plugins pre-parse", async (t)
   await assert.rejects(buildMain(root), /no plugin handled the "\.foo" module type/);
 });
 
+
+// A framework plugin declaring asset injection per
+// transform result, as the @jundle/* framework plugins do.
+function frameworkPlugin(name, injectAssets = true) {
+  return {
+    name,
+    transform(moduleType, content) {
+      if (!injectAssets || typeof content !== "string") return null;
+      if (!content.includes('"use server-entry"')) return null;
+      return {
+        content,
+        moduleType: "module",
+        assets: { register: `${name}/server` },
+      };
+    },
+  };
+}
+
 test("vue injectAssets false skips the server-entry assets transform", async (t) => {
   // Arrange
   const files = {
@@ -801,7 +819,7 @@ test("vue injectAssets false skips the server-entry assets transform", async (t)
       browser: {},
       node: { entries: ["./src/render.js"] },
     },
-    plugins: [{ name: "@jundle/vue", options: { injectAssets } }],
+    plugins: [frameworkPlugin("@jundle/vue", injectAssets)],
   });
 
   // Act
@@ -842,7 +860,7 @@ test("svelte injectAssets false skips the server-entry assets transform", async 
       browser: {},
       node: { entries: ["./src/render.js"] },
     },
-    plugins: [{ name: "@jundle/svelte", options: { injectAssets } }],
+    plugins: [frameworkPlugin("@jundle/svelte", injectAssets)],
   });
 
   // Act
@@ -883,7 +901,7 @@ test("solid injectAssets false skips the server-entry assets transform", async (
       browser: {},
       node: { entries: ["./src/render.js"] },
     },
-    plugins: [{ name: "@jundle/solid", options: { injectAssets } }],
+    plugins: [frameworkPlugin("@jundle/solid", injectAssets)],
   });
 
   // Act
@@ -923,7 +941,7 @@ test("remix injectAssets false skips the server-entry assets transform", async (
       browser: {},
       node: { entries: ["./src/render.js"] },
     },
-    plugins: [{ name: "@jundle/remix", options: { injectAssets } }],
+    plugins: [frameworkPlugin("@jundle/remix", injectAssets)],
   });
 
   // Act
@@ -971,7 +989,7 @@ test("framework preloads include deps of new URL client chunks", async (t) => {
       browser: {},
       node: { entries: ["./src/render.js"] },
     },
-    plugins: [{ name: "@jundle/remix", options: { injectAssets: true } }],
+    plugins: [frameworkPlugin("@jundle/remix")],
   });
   await importEntry(root, result, "node");
 
@@ -980,6 +998,78 @@ test("framework preloads include deps of new URL client chunks", async (t) => {
   const { preloads, scripts } = globalThis.__remixAssets[0];
   assert.ok(preloads.some((href) => /^\/shared-.*\.js$/.test(href)));
   assert.ok(!scripts.some((href) => href.includes("counter")));
+});
+
+test("mixed framework plugins declare assets per server entry", async (t) => {
+  // Arrange: two framework plugins in one graph; each
+  // declares asset injection only on its own server entry,
+  // and both declare on a shared entry.
+  const files = {
+    "src/render-a.js":
+      '"use server-entry";\nimport "framework-a";\nimport "./browser-a.js";\nexport function renderA() { return "a"; }\n',
+    "src/render-b.js":
+      '"use server-entry";\nimport "framework-b";\nimport "./browser-b.js";\nexport function renderB() { return "b"; }\n',
+    "src/render-both.js":
+      '"use server-entry";\nimport "framework-a";\nimport "framework-b";\nimport "./browser-a.js";\nexport function renderBoth() { return "both"; }\n',
+    "src/browser-a.js": '"use client-entry";\nexport const boot = "a";\n',
+    "src/browser-b.js": '"use client-entry";\nexport const boot = "b";\n',
+    "node_modules/framework-a/package.json":
+      '{"name":"framework-a","type":"module","exports":{".":"./index.js","./server":"./server.js"}}',
+    "node_modules/framework-a/index.js": "export {};\n",
+    "node_modules/framework-a/server.js":
+      "export function registerAssets(assets) { (globalThis.__assetsA ??= []).push(assets); }\n",
+    "node_modules/framework-b/package.json":
+      '{"name":"framework-b","type":"module","exports":{".":"./index.js","./server":"./server.js"}}',
+    "node_modules/framework-b/index.js": "export {};\n",
+    "node_modules/framework-b/server.js":
+      "export function registerAssets(assets) { (globalThis.__assetsB ??= []).push(assets); }\n",
+  };
+  const pluginFor = (framework) => ({
+    name: framework,
+    transform(moduleType, content) {
+      if (typeof content !== "string") return null;
+      if (!content.includes('"use server-entry"')) return null;
+      if (!content.includes(`"${framework}"`)) return null;
+      return {
+        content,
+        moduleType: "module",
+        assets: { register: `${framework}/server` },
+      };
+    },
+  });
+  const root = makeProject(t, files);
+
+  // Act
+  const result = await build({
+    root,
+    clientBundle: "browser",
+    serverBundle: "node",
+    bundles: {
+      browser: {},
+      node: {
+        entries: ["./src/render-a.js", "./src/render-b.js", "./src/render-both.js"],
+      },
+    },
+    plugins: [pluginFor("framework-a"), pluginFor("framework-b")],
+  });
+  globalThis.__assetsA = [];
+  globalThis.__assetsB = [];
+  const entries = {};
+  const nodeManifest = result.manifest.bundles.node;
+  for (const chunk of nodeManifest.chunks.filter((c) => c.isEntry)) {
+    const file = path.join(root, nodeManifest.outDir, chunk.file);
+    Object.assign(entries, await import(pathToFileURL(file).href));
+  }
+  entries.renderA();
+  entries.renderB();
+  entries.renderBoth();
+
+  // Assert: each registrar saw its own entry plus the
+  // shared one, with that entry's client script.
+  assert.equal(globalThis.__assetsA.length, 2);
+  assert.equal(globalThis.__assetsB.length, 2);
+  assert.match(globalThis.__assetsA[0].scripts[0], /^\/browser-a-.*\.js$/);
+  assert.match(globalThis.__assetsB[0].scripts[0], /^\/browser-b-.*\.js$/);
 });
 
 test("css url imports point at the transformed CSS asset", async (t) => {

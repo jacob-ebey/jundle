@@ -41,7 +41,6 @@ export function svelte(options: SvelteOptions = {}): JundlePlugin {
 
   return {
     name: "@jundle/svelte",
-    ...({ options: { injectAssets: options.injectAssets ?? true } } as object),
     resolve(request) {
       if (styles.has(request)) {
         return { external: false, id: request, moduleType: "css" };
@@ -86,6 +85,14 @@ export function svelte(options: SvelteOptions = {}): JundlePlugin {
     transform(moduleType, content, id, environment, bundleName) {
       const cleanId = id.split("?")[0];
       if (typeof content !== "string") return null;
+      // Declare asset injection on Svelte server entries
+      // (per transform result, so frameworks can mix).
+      const assets =
+        (options.injectAssets ?? true) &&
+        /^\s*(["'])use server-entry\1/m.test(content) &&
+        /from\s*["'](?:svelte(?:\/|["'])|@jundle\/svelte\/server["'])/.test(content)
+          ? { register: "@jundle/svelte/server" }
+          : undefined;
       const context = bundleContexts.get(environment ? `${bundleName}:${environment}` : bundleName);
       const ssr = contextSsr.get(context ?? "");
       if (/\.svelte\.(js|ts)$/.test(cleanId)) {
@@ -103,7 +110,9 @@ export function svelte(options: SvelteOptions = {}): JundlePlugin {
           );
         }
       }
-      if (!cleanId.endsWith(".svelte")) return null;
+      if (!cleanId.endsWith(".svelte")) {
+        return assets ? { content, moduleType: "module", assets } : null;
+      }
       if ((moduleType as string) !== "unknown" && moduleType !== "module") {
         return null;
       }
@@ -126,7 +135,7 @@ export function svelte(options: SvelteOptions = {}): JundlePlugin {
           styles.set(virtualId, result.css.code);
           code = `import ${JSON.stringify(virtualId)};\n${code}`;
         }
-        return { content: code, moduleType: "module" };
+        return { content: code, moduleType: "module", assets };
       } catch (error) {
         throw new Error(
           `Svelte compilation failed for ${cleanId}: ${(error as Error).message ?? error}`,

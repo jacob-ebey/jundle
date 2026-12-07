@@ -296,8 +296,6 @@ const Bundle = struct {
 const Plugin = struct {
     name: []const u8,
     server_dom: []const u8 = "react-server-dom-jundle",
-    /// Framework plugin injectAssets option; defaults true.
-    inject_assets: bool = true,
 };
 
 const Mode = enum { development, production };
@@ -370,22 +368,6 @@ fn hasPlugin(name: []const u8) bool {
         if (std.mem.eql(u8, plugin.name, name)) return true;
     }
     return false;
-}
-
-/// Framework plugin (@jundle/vue, @jundle/svelte, @jundle/solid) whose
-/// server-entry asset injection is enabled, if any.
-fn frameworkAssetPlugin() ?[]const u8 {
-    for (config.plugins) |plugin| {
-        if ((std.mem.eql(u8, plugin.name, "@jundle/vue") or
-            std.mem.eql(u8, plugin.name, "@jundle/svelte") or
-            std.mem.eql(u8, plugin.name, "@jundle/solid") or
-            std.mem.eql(u8, plugin.name, "@jundle/remix")) and
-            plugin.inject_assets)
-        {
-            return plugin.name;
-        }
-    }
-    return null;
 }
 
 fn reactPlugin() ?Plugin {
@@ -681,7 +663,6 @@ fn parseConfig(root: Json) BuildError!Config {
             .name = name,
             .server_dom = jsonString(jsonGet(options orelse .null, "serverDom")) orelse
                 "react-server-dom-jundle",
-            .inject_assets = jsonBool(jsonGet(options orelse .null, "injectAssets"), true),
         });
     }
 
@@ -846,6 +827,11 @@ const Module = struct {
     split_point: bool = false,
     reference_target: ?usize = null,
     server_entry: bool = false,
+    /// Asset registrar modules declared by transform hook
+    /// results for this module copy (per bundle/graph), in
+    /// plugin order, deduped. Core generates the server-entry
+    /// asset helper importing registerAssets from each.
+    asset_registrars: []const []const u8 = &.{},
     dropped: bool = false,
     /// Converted from CommonJS by the cjs plugin (for interop
     /// diagnostics on missing default exports).
@@ -2292,6 +2278,7 @@ const Prepared = struct {
     jsx_done: bool = false,
     analysis: ?*Analysis = null,
     link_plan: ?*LinkPlan = null,
+    asset_registrars: []const []const u8 = &.{},
     scanned: bool = false,
     err: ?BuildError = null,
     message: []const u8 = "",
@@ -2416,6 +2403,13 @@ var discovery_stopped: bool = false;
 
 /// One plugin transform hook call. Result is the new module
 /// type + source, or null when the plugin declines.
+const PluginTransformResult = struct {
+    module_type: ModuleType,
+    source: []const u8,
+    /// TransformResult.assets.register, when declared.
+    asset_registrar: ?[]const u8 = null,
+};
+
 fn pluginTransform(
     plugin: Plugin,
     bundle: usize,
@@ -2423,7 +2417,7 @@ fn pluginTransform(
     file: []const u8,
     module_type: ModuleType,
     source: []const u8,
-) BuildError!?struct { module_type: ModuleType, source: []const u8 } {
+) BuildError!?PluginTransformResult {
     var payload: std.ArrayList(u8) = .empty;
     const writer = bufWriter(&payload);
     try writer.writeAll("{\"plugin\":");
@@ -2441,9 +2435,19 @@ fn pluginTransform(
     const result = (try hostPlugin("transform", payload.items)) orelse return null;
     const nl = std.mem.indexOfScalar(u8, result, '\n') orelse
         return fail("plugin transform hook returned malformed result for {s}", .{file});
-    const result_type = std.meta.stringToEnum(ModuleType, result[0..nl]) orelse
-        return fail("plugin transform hook returned unknown moduleType \"{s}\" for {s}", .{ result[0..nl], file });
-    return .{ .module_type = result_type, .source = result[nl + 1 ..] };
+    // Header line is JSON: { moduleType, assets?: { register } }.
+    const header = std.json.parseFromSlice(Json, alloc(), result[0..nl], .{}) catch
+        return fail("plugin transform hook returned malformed result for {s}", .{file});
+    const type_name = jsonString(jsonGet(header.value, "moduleType")) orelse
+        return fail("plugin transform hook returned malformed result for {s}", .{file});
+    const result_type = std.meta.stringToEnum(ModuleType, type_name) orelse
+        return fail("plugin transform hook returned unknown moduleType \"{s}\" for {s}", .{ type_name, file });
+    const assets = jsonGet(header.value, "assets");
+    return .{
+        .module_type = result_type,
+        .source = result[nl + 1 ..],
+        .asset_registrar = if (assets) |a| jsonString(jsonGet(a, "register")) else null,
+    };
 }
 
 /// One plugin transform hook over url asset bytes. Bytes
@@ -2477,10 +2481,13 @@ fn pluginTransformUrl(
     const result = (try hostPlugin("transform", payload.items)) orelse return null;
     const nl = std.mem.indexOfScalar(u8, result, '\n') orelse
         return fail("plugin transform hook returned malformed result for {s}", .{file});
-    if (!std.mem.eql(u8, result[0..nl], "url")) {
+    const header = std.json.parseFromSlice(Json, alloc(), result[0..nl], .{}) catch
+        return fail("plugin transform hook returned malformed result for {s}", .{file});
+    const type_name = jsonString(jsonGet(header.value, "moduleType")) orelse "";
+    if (!std.mem.eql(u8, type_name, "url")) {
         return fail(
             "plugin transform hook for url asset {s} must return moduleType \"url\", got \"{s}\".",
-            .{ file, result[0..nl] },
+            .{ file, type_name },
         );
     }
     const body = result[nl + 1 ..];
@@ -2514,6 +2521,13 @@ fn pluginLoadUrl(file: []const u8) BuildError!?[]const u8 {
     return decoded;
 }
 
+fn addRegistrar(list: *std.ArrayList([]const u8), registrar: []const u8) BuildError!void {
+    for (list.items) |existing| {
+        if (std.mem.eql(u8, existing, registrar)) return;
+    }
+    try list.append(alloc(), registrar);
+}
+
 /// Run plugins[start..] over raw (pre-parse) text of the
 /// given type: CSS stylesheets and unknown-extension modules
 /// (e.g. Vue SFCs). Hooks see that moduleType and the raw
@@ -2528,6 +2542,7 @@ fn rawPluginPipeline(
     start: usize,
     source_in: []const u8,
     initial_type: ModuleType,
+    registrars: *std.ArrayList([]const u8),
 ) BuildError!struct { source: []const u8, effective_type: ModuleType, next: usize } {
     var source = source_in;
     var i = start;
@@ -2538,6 +2553,7 @@ fn rawPluginPipeline(
         if (!config.plugin_hooks.transform) continue;
         if (try pluginTransform(plugin, bundle, env, file, initial_type, source)) |result| {
             source = result.source;
+            if (result.asset_registrar) |registrar| try addRegistrar(registrars, registrar);
             if (result.module_type != initial_type) {
                 return .{ .source = source, .effective_type = result.module_type, .next = i + 1 };
             }
@@ -3239,6 +3255,7 @@ fn prepareModule(
     var synthetic_type_out: ?ModuleType = null;
     var css_out: ?*CssModule = null;
     var plugin_start: usize = 0;
+    var registrars: std.ArrayList([]const u8) = .empty;
     var was_commonjs = false;
     var was_unknown = false;
     // JSON/text synthetic modules: default export only. The type
@@ -3297,7 +3314,7 @@ fn prepareModule(
         // scoping/extraction runs on the final stylesheet, so
         // class exports always match the emitted asset. An
         // unknown module no plugin claims is an error.
-        const piped = try rawPluginPipeline(bundle, env, file, 0, source, effective_type);
+        const piped = try rawPluginPipeline(bundle, env, file, 0, source, effective_type, &registrars);
         source = piped.source;
         effective_type = piped.effective_type;
         plugin_start = piped.next;
@@ -3320,6 +3337,7 @@ fn prepareModule(
                 plugin_start,
                 source,
                 .css,
+                &registrars,
             );
             source = css_piped.source;
             effective_type = css_piped.effective_type;
@@ -3450,6 +3468,7 @@ fn prepareModule(
             if (try pluginTransform(plugin, bundle, env, file, effective_type, printed.code)) |result| {
                 effective_type = result.module_type;
                 source = result.source;
+                if (result.asset_registrar) |registrar| try addRegistrar(&registrars, registrar);
                 if (effective_type == .css) {
                     // A JS module transformed into CSS: remaining
                     // plugins see CSS, then extraction takes over.
@@ -3460,6 +3479,7 @@ fn prepareModule(
                         plugin_index + 1,
                         source,
                         .css,
+                        &registrars,
                     );
                     source = piped.source;
                     effective_type = piped.effective_type;
@@ -3552,6 +3572,7 @@ fn prepareModule(
         .jsx_done = jsx_done,
         .analysis = analysis_out,
         .link_plan = link_plan_out,
+        .asset_registrars = registrars.items,
     };
 }
 
@@ -3709,6 +3730,7 @@ fn loadAndTransform(
                 module.jsx_done = prepared.jsx_done;
                 module.analysis = prepared.analysis;
                 module.link_plan = prepared.link_plan;
+            module.asset_registrars = prepared.asset_registrars;
             }
             try buildParsedModule(index, bundle, env, file, try childChain(chain, index), false);
             if (modulePtr(index)) |module| module.state = .done;
@@ -3734,6 +3756,7 @@ fn loadAndTransform(
             module.jsx_done = prepared.jsx_done;
             module.analysis = prepared.analysis;
             module.link_plan = prepared.link_plan;
+            module.asset_registrars = prepared.asset_registrars;
             module.discovery_scanned = prepared.scanned;
             module.tree = prepared.tree;
             module.source = prepared.source;
@@ -3817,6 +3840,7 @@ fn loadAndTransform(
         module.jsx_done = prepared.jsx_done;
         module.analysis = prepared.analysis;
         module.link_plan = prepared.link_plan;
+            module.asset_registrars = prepared.asset_registrars;
     }
     if (effective_type == .commonjs) {
         return fail(
@@ -4355,7 +4379,7 @@ fn buildParsedModule(
     // React asset transforms (PORT.md §6). Style preinit
     // runs on BOTH server and client transforms: components
     // render in both places and both need their styles.
-    if (is_server_entry and frameworkAssetPlugin() != null) {
+    if (is_server_entry and modulePtr(index).?.asset_registrars.len > 0) {
         try assetTransform(index, bundle, env, file, .framework_server_entry);
     } else if (reactPlugin() != null) {
         if (is_server_entry) {
@@ -5105,20 +5129,30 @@ fn assetTransform(
             );
         },
         .framework_server_entry => {
-            try writer.print(
-                "import {{ registerAssets as __jundle_registerAssets_{s} }} from \"{s}/server\";\n",
-                .{ suffix, frameworkAssetPlugin().? },
-            );
+            // One registrar per transform result that declared
+            // assets for this module copy; mixed frameworks in
+            // one graph each get the same asset sets.
+            const registrars = modulePtr(index).?.asset_registrars;
+            for (registrars, 0..) |registrar, i| {
+                try writer.print(
+                    "import {{ registerAssets as __jundle_registerAssets_{s}_{d} }} from {s};\n",
+                    .{ suffix, i, try jsonStringLiteral(registrar) },
+                );
+            }
             try writer.print("function {s}() {{\n", .{helper});
-            try writer.print(
-                "  __jundle_registerAssets_{s}({{ scripts: [{s}], preloads: [{s}], styles: [{s}] }});\n}}\n",
-                .{
-                    suffix,
-                    try jsonStringLiteral(try std.fmt.allocPrint(alloc(), "jundle:client-entries:{s}", .{key})),
-                    try jsonStringLiteral(try std.fmt.allocPrint(alloc(), "jundle:client-entry-deps:{s}", .{key})),
-                    try jsonStringLiteral(try std.fmt.allocPrint(alloc(), "jundle:css-assets:{s}", .{key})),
-                },
-            );
+            for (registrars, 0..) |_, i| {
+                try writer.print(
+                    "  __jundle_registerAssets_{s}_{d}({{ scripts: [{s}], preloads: [{s}], styles: [{s}] }});\n",
+                    .{
+                        suffix,
+                        i,
+                        try jsonStringLiteral(try std.fmt.allocPrint(alloc(), "jundle:client-entries:{s}", .{key})),
+                        try jsonStringLiteral(try std.fmt.allocPrint(alloc(), "jundle:client-entry-deps:{s}", .{key})),
+                        try jsonStringLiteral(try std.fmt.allocPrint(alloc(), "jundle:css-assets:{s}", .{key})),
+                    },
+                );
+            }
+            try writer.print("}}\n", .{});
             if (uncollected) try writer.print("{s}();\n", .{helper});
         },
         .client, .client_bundle => {

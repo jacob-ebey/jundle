@@ -26,7 +26,6 @@ export type RemixOptions = {
 export function remix(options: RemixOptions = {}): JundlePlugin {
   return {
     name: "@jundle/remix",
-    ...({ options: { injectAssets: options.injectAssets ?? true } } as object),
     config(userConfig) {
       for (const bundle of Object.values(userConfig.bundles ?? {})) {
         bundle.graph ??= {};
@@ -40,14 +39,21 @@ export function remix(options: RemixOptions = {}): JundlePlugin {
     },
     transform(moduleType, content, id) {
       if (moduleType !== "module" || typeof content !== "string") return null;
-      if (!content.includes("clientEntry")) return null;
+      // Declare asset injection on Remix server entries
+      // (per transform result, so frameworks can mix).
+      const assets =
+        (options.injectAssets ?? true) &&
+        /^\s*(["'])use server-entry\1/m.test(content) &&
+        /from\s*["'](?:remix(?:\/|["'])|@jundle\/remix\/server["'])/.test(content)
+          ? { register: "@jundle/remix/server" }
+          : undefined;
       const file = id.split("?")[0].split("/").at(-1);
       const transformed = content.replace(
         /clientEntry\(\s*import\.meta\.url\s*,/g,
         `clientEntry("file:" + new URL("./${file}", import.meta.url).pathname,`,
       );
-      if (transformed === content) return null;
-      return { content: transformed, moduleType: "module" };
+      if (transformed === content && !assets) return null;
+      return { content: transformed, moduleType: "module", assets };
     },
   };
 }

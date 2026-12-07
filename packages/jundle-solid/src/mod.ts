@@ -34,7 +34,6 @@ export function solid(options: SolidOptions = {}): JundlePlugin {
 
   return {
     name: "@jundle/solid",
-    ...({ options: { injectAssets: options.injectAssets ?? true } } as object),
     config(userConfig) {
       if (options.dev === undefined) {
         dev = userConfig.mode === "development";
@@ -65,8 +64,18 @@ export function solid(options: SolidOptions = {}): JundlePlugin {
     },
     transform(moduleType, content, id, environment, bundleName) {
       const cleanId = id.split("?")[0];
-      if (!/\.(jsx|tsx|tsrx)$/.test(cleanId)) return null;
       if (moduleType !== "module" || typeof content !== "string") return null;
+      // Declare asset injection on Solid server entries
+      // (per transform result, so frameworks can mix).
+      const assets =
+        (options.injectAssets ?? true) &&
+        /^\s*(["'])use server-entry\1/m.test(content) &&
+        /from\s*["'](?:solid-js["']|@solidjs\/|@jundle\/solid\/server["'])/.test(content)
+          ? { register: "@jundle/solid/server" }
+          : undefined;
+      if (!/\.(jsx|tsx|tsrx)$/.test(cleanId)) {
+        return assets ? { content, moduleType: "module", assets } : null;
+      }
       const context = bundleContexts.get(environment ? `${bundleName}:${environment}` : bundleName);
       const ssr = contextSsr.get(context ?? "");
       if (ssr === undefined) {
@@ -82,7 +91,7 @@ export function solid(options: SolidOptions = {}): JundlePlugin {
           hydratable: true,
           dev,
         });
-        return { content: result.code, moduleType: "module" };
+        return { content: result.code, moduleType: "module", assets };
       } catch (error) {
         throw new Error(
           `Solid compilation failed for ${cleanId}: ${(error as Error).message ?? error}`,

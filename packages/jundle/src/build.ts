@@ -702,7 +702,7 @@ export async function build(config: JundleConfig): Promise<{ manifest: BuildMani
           if (transformSource && typeof source === "string") {
             const pluginResult = await transformSource(args.id, source);
             return pluginResult != null && pluginResult !== source
-              ? `${args.moduleType}\n${pluginResult}`
+              ? `${JSON.stringify({ moduleType: args.moduleType })}\n${pluginResult}`
               : null;
           }
           const pluginResult = await plugin.transform?.(
@@ -727,7 +727,11 @@ export async function build(config: JundleConfig): Promise<{ manifest: BuildMani
               : typeof pluginResult.content === "string"
                 ? pluginResult.content
                 : Buffer.from(pluginResult.content).toString();
-          return `${pluginResult.moduleType ?? args.moduleType}\n${content}`;
+          const header = JSON.stringify({
+            moduleType: pluginResult.moduleType ?? args.moduleType,
+            ...(pluginResult.assets ? { assets: pluginResult.assets } : {}),
+          });
+          return `${header}\n${content}`;
         } catch (error) {
           throw new Error(
             `plugin "${plugin.name}" transform hook failed for "${args.id}": ${(error as Error).message ?? error}`,

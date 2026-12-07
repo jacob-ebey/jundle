@@ -291,6 +291,18 @@ export type TransformResult = {
    */
   content: string | Uint8Array | SourceFile;
   moduleType: ModuleType;
+  /**
+   * Declare server-entry asset injection for this module
+   * copy (per bundle/graph): core generates a helper in
+   * "use server-entry" modules importing `registerAssets`
+   * from `register` and calling it with the client-entry
+   * scripts, preload deps, and styles this module reaches.
+   * Declared per transform result, so multiple framework
+   * plugins can mix in one graph — each declares on the
+   * server entries it owns, and a server entry may collect
+   * several registrars.
+   */
+  assets?: { register: string };
 };
 
 export type ResolvedBundle = {
