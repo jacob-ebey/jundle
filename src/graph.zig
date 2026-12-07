@@ -1888,6 +1888,49 @@ fn isExternal(resolution: Resolution, spec: []const u8) BuildError!bool {
     return false;
 }
 
+/// Apply alias rewrites to a specifier (exact `$` match
+/// wins over prefix, mirroring the resolver), for external
+/// matching: an import aliased into an external package is
+/// external under its aliased name. Null when no alias
+/// applies or the target is a path/false.
+fn aliasedSpecifier(resolution: Resolution, spec: []const u8) BuildError!?[]const u8 {
+    var current = spec;
+    var hops: usize = 0;
+    while (hops < 8) : (hops += 1) {
+        var rewritten: ?[]const u8 = null;
+        for ([_]bool{ true, false }) |exact_pass| {
+            for (resolution.alias) |alias| {
+                const exact = std.mem.endsWith(u8, alias.from, "$");
+                if (exact != exact_pass) continue;
+                const from = if (exact) alias.from[0 .. alias.from.len - 1] else alias.from;
+                const matched = if (exact)
+                    std.mem.eql(u8, current, from)
+                else
+                    std.mem.eql(u8, current, from) or
+                        (current.len > from.len and
+                            std.mem.startsWith(u8, current, from) and
+                            current[from.len] == '/');
+                if (!matched) continue;
+                const to = alias.to orelse return null;
+                rewritten = try std.fmt.allocPrint(
+                    alloc(),
+                    "{s}{s}",
+                    .{ to, current[from.len..] },
+                );
+                break;
+            }
+            if (rewritten != null) break;
+        }
+        const next = rewritten orelse
+            return if (hops == 0) null else current;
+        if (std.mem.startsWith(u8, next, "./") or
+            std.mem.startsWith(u8, next, "../") or
+            std.mem.startsWith(u8, next, "/")) return null;
+        current = next;
+    }
+    return current;
+}
+
 fn resolutionFor(bundle: usize, env: ?[]const u8) Resolution {
     const b = &config.bundles[bundle];
     if (env) |name| {
@@ -1982,6 +2025,15 @@ fn resolveSpecifierUncached(
     const resolution = resolutionFor(bundle, env);
     if (try isExternal(resolution, spec)) {
         return .{ .external = true, .id = spec, .module_type = .external };
+    }
+    // Externals match the aliased specifier too: the Remix
+    // plugin aliases react/jsx-runtime to
+    // remix/component/jsx-runtime, and "remix" external must
+    // keep it out of the bundle under its aliased name.
+    if (try aliasedSpecifier(resolution, spec)) |aliased| {
+        if (try isExternal(resolution, aliased)) {
+            return .{ .external = true, .id = aliased, .module_type = .external };
+        }
     }
     if (isManifestSpecifier(spec)) {
         return .{ .external = false, .id = spec, .module_type = .module };
@@ -11971,7 +12023,11 @@ fn rewriteDeclarations(chunk_index: usize, index: usize) BuildError!void {
                     }
                     updated.specifiers = try tree.addExtra(specifiers.items);
                     tree.setData(stmt, .{ .import_declaration = updated });
-                } else if (nodes.items[target].kind != .external) {
+                } else if (nodes.items[target].kind == .external) {
+                    // External under its resolved (possibly
+                    // aliased) specifier.
+                    try setStringLiteral(tree, decl.source, nodes.items[target].file);
+                } else {
                     return failAt(
                         nodes.items[index].file,
                         module.source,
@@ -12010,6 +12066,7 @@ fn rewriteDeclarations(chunk_index: usize, index: usize) BuildError!void {
                 const ref = matched orelse continue;
                 const target = followReference(ref.from.?);
                 if (nodes.items[target].kind == .external) {
+                    try setStringLiteral(tree, source_node, nodes.items[target].file);
                     try new_body.append(alloc(), stmt);
                     continue;
                 }

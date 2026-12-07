@@ -297,6 +297,30 @@ test("alias config rewrites prefix and exact requests", async (t) => {
   assert.deepEqual(entry.out, ["aliased", "exact"]);
 });
 
+test("externals match the aliased specifier", async (t) => {
+  // Arrange: react/jsx-runtime aliases into pkg, and pkg is
+  // external, so the import stays external under its
+  // aliased name instead of bundling pkg.
+  const root = makeProject(t, {
+    "src/index.js":
+      'import { jsx } from "react/jsx-runtime";\nexport const out = jsx;\n',
+    "node_modules/pkg/package.json":
+      '{"name":"pkg","type":"module","exports":{"./jsx-runtime":"./jsx-runtime.js"}}',
+    "node_modules/pkg/jsx-runtime.js": 'export const jsx = "external";\n',
+  });
+
+  // Act
+  const result = await buildMain(root, {
+    alias: { "react/jsx-runtime$": "pkg/jsx-runtime" },
+    externals: ["pkg"],
+  });
+  const entry = await importEntry(root, result);
+
+  // Assert
+  assert.equal(entry.out, "external");
+  assert.match(readEntry(root, result), /from\s*"pkg\/jsx-runtime"/);
+});
+
 test("exact alias rewrites an exact subpath request only", async (t) => {
   // Arrange
   const root = makeProject(t, {
