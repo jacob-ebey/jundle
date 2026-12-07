@@ -449,15 +449,6 @@ importers:
 
   templates/remix:
     dependencies:
-      '@hono/node-server':
-        specifier: 'catalog:'
-        version: 2.1.11(hono@4.13.23)
-      hono:
-        specifier: 'catalog:'
-        version: 4.13.23
-      hono-compress:
-        specifier: ^1.0.2
-        version: 1.0.2(hono@4.13.23)
       remix:
         specifier: 'catalog:'
         version: 3.4.0(@emnapi/core@2.0.0-beta.3)(@emnapi/runtime@2.0.0-beta.3)

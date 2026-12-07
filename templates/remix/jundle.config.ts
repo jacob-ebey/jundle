@@ -4,6 +4,7 @@ import { defineConfig } from "jundle";
 import { cjsToEsm } from "jundle/plugins/cjs-to-esm";
 
 export default defineConfig({
+  mode: "development",
   clientBundle: "browser",
   serverBundle: "node",
   bundles: {
