@@ -1,0 +1,44 @@
+{
+  "name": "template-angular",
+  "private": true,
+  "type": "module",
+  "imports": {
+    "#router-hono": {
+      "types": "./src/router-hono.ts",
+      "default": "./dist/node/router-hono.js"
+    },
+    "#router-remix": {
+      "types": "./src/router-remix.ts",
+      "default": "./dist/node/router-remix.js"
+    }
+  },
+  "scripts": {
+    "analyze": "jundle analyze dist/report.json",
+    "build": "jundle --report dist/report.json && tsc --runExternalCode",
+    "start:hono": "node --enable-source-maps server-hono.ts",
+    "start:remix": "node --enable-source-maps server-remix.ts"
+  },
+  "dependencies": {
+    "@angular/common": "catalog:",
+    "@angular/compiler": "catalog:",
+    "@angular/core": "catalog:",
+    "@angular/platform-browser": "catalog:",
+    "@angular/platform-server": "catalog:",
+    "@angular/router": "catalog:",
+    "@hono/node-server": "catalog:",
+    "hono": "catalog:",
+    "hono-compress": "^1.0.2",
+    "remix": "catalog:",
+    "rxjs": "catalog:",
+    "tslib": "catalog:"
+  },
+  "devDependencies": {
+    "@jundle/angular": "workspace:*",
+    "@jundle/tailwindcss": "workspace:*",
+    "@tsconfig/node-ts": "catalog:",
+    "@tsconfig/node26": "catalog:",
+    "@types/node": "catalog:",
+    "jundle": "workspace:*",
+    "typescript": "catalog:"
+  }
+}

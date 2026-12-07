@@ -8,6 +8,12 @@ allowBuilds:
 catalogMode: strict
 catalogPrune: true
 catalog:
+  "@angular/common": ^22.3.2
+  "@angular/compiler": ^22.3.2
+  "@angular/core": ^22.3.2
+  "@angular/platform-browser": ^22.3.2
+  "@angular/platform-server": ^22.3.2
+  "@angular/router": ^22.3.2
   "@solidjs/compiler": ^2.0.4
   "@solidjs/router": ^2.0.1
   "@solidjs/web": ^2.0.5
@@ -34,6 +40,8 @@ catalog:
   react-server-dom-webpack: ^19.3.1
   react: ^19.3.1
   remix: ^3.4.0
+  rxjs: ^7.8.2
+  tslib: ^2.9.1
   rsc-html-stream: 0.0.8
   server-only: "0.0.1"
   solid-js: ^2.0.5
