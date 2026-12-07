@@ -39,7 +39,7 @@ const { values } = parseArgs({
     mode: {
       type: "string",
     },
-    sonda: {
+    report: {
       type: "string",
     },
   },
@@ -58,13 +58,13 @@ const resolved = typeof loaded === "function" ? await loaded() : await loaded;
 const config = {
   ...resolved,
   ...(values.mode === undefined ? {} : { mode: values.mode }),
-  ...(values.sonda === undefined ? {} : { sonda: true }),
+  ...(values.report === undefined ? {} : { sonda: true }),
 };
 
 const result = await build(config);
 logBuildResult(result, config);
-if (values.sonda !== undefined) {
-  const sondaPath = path.resolve(values.sonda);
+if (values.report !== undefined) {
+  const sondaPath = path.resolve(values.report);
   fs.mkdirSync(path.dirname(sondaPath), { recursive: true });
   fs.writeFileSync(sondaPath, JSON.stringify(createSondaReport(result, config), null, 2) + "\n");
 }

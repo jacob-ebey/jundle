@@ -491,7 +491,7 @@ test("analyze serves the Sonda app with the report injected", async (t) => {
   assert.ok(!html.includes("__REPORT_DATA__"));
 });
 
-test("CLI --sonda writes a Sonda JSON report to the given filepath", async (t) => {
+test("CLI --report writes a Sonda JSON report to the given filepath", async (t) => {
   // Arrange
   const root = makeProject(t, {
     "src/index.js": "export const out = " + JSON.stringify("x".repeat(500)) + ";\n",
@@ -505,7 +505,7 @@ test("CLI --sonda writes a Sonda JSON report to the given filepath", async (t) =
   // Act
   const run = spawnSync(
     process.execPath,
-    [cli, "-c", "jundle.config.js", "--sonda", "reports/sonda.json"],
+    [cli, "-c", "jundle.config.js", "--report", "reports/sonda.json"],
     { cwd: root, encoding: "utf8" },
   );
 
