@@ -5,7 +5,7 @@ import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 
-import { build, createSondaReport, logBuildResult } from "./dist/node/mod.js";
+import { build, createSondaReport, logBuildResult, watch } from "./dist/node/mod.js";
 
 if (process.argv[2] === "analyze") {
   const { values, positionals } = parseArgs({
@@ -42,6 +42,10 @@ if (process.argv[2] === "analyze") {
       report: {
         type: "string",
       },
+      watch: {
+        type: "boolean",
+        default: false,
+      },
     },
   });
 
@@ -52,20 +56,54 @@ if (process.argv[2] === "analyze") {
     process.exit(1);
   }
 
-  const configUrl = pathToFileURL(path.resolve(values.config)).href;
-  const { default: loaded } = await import(configUrl);
-  const resolved = typeof loaded === "function" ? await loaded() : await loaded;
-  const config = {
-    ...resolved,
-    ...(values.mode === undefined ? {} : { mode: values.mode }),
-    ...(values.report === undefined ? {} : { sonda: true }),
+  const loadConfig = async () => {
+    const configUrl = pathToFileURL(path.resolve(values.config)).href;
+    // Cache-bust so config changes restart with fresh values.
+    const { default: loaded } = await import(`${configUrl}?t=${Date.now()}`);
+    const resolved = typeof loaded === "function" ? await loaded() : await loaded;
+    return {
+      ...resolved,
+      ...(values.mode === undefined ? {} : { mode: values.mode }),
+      ...(values.report === undefined ? {} : { sonda: true }),
+    };
   };
+  const config = await loadConfig();
 
-  const result = await build(config);
-  logBuildResult(result, config);
-  if (values.report !== undefined) {
-    const sondaPath = path.resolve(values.report);
-    fs.mkdirSync(path.dirname(sondaPath), { recursive: true });
-    fs.writeFileSync(sondaPath, JSON.stringify(createSondaReport(result, config), null, 2) + "\n");
+  if (values.watch) {
+    let handle = null;
+    const start = async (cfg) => {
+      handle = await watch(cfg, {
+        onBuild(error, result) {
+          if (error) console.error(error.message);
+          else logBuildResult(result, cfg);
+        },
+      });
+    };
+    await start(config);
+    // Config change restarts the session.
+    let restarting = false;
+    fs.watch(path.resolve(values.config), async () => {
+      if (restarting) return;
+      restarting = true;
+      try {
+        await handle?.close();
+        await start(await loadConfig());
+      } catch (error) {
+        console.error(error.message);
+      } finally {
+        restarting = false;
+      }
+    });
+  } else {
+    const result = await build(config);
+    logBuildResult(result, config);
+    if (values.report !== undefined) {
+      const sondaPath = path.resolve(values.report);
+      fs.mkdirSync(path.dirname(sondaPath), { recursive: true });
+      fs.writeFileSync(
+        sondaPath,
+        JSON.stringify(createSondaReport(result, config), null, 2) + "\n",
+      );
+    }
   }
 }

@@ -44,6 +44,7 @@ export function angular(options: AngularOptions = {}): JundlePlugin {
   let dev = options.dev ?? false;
   let root = process.cwd();
   let emitted: Map<string, string> | null = null;
+  let programFiles: string[] = [];
 
   function compileProgram(): Map<string, string> {
     if (emitted) return emitted;
@@ -121,6 +122,7 @@ export function angular(options: AngularOptions = {}): JundlePlugin {
       );
     }
     emitted = out;
+    programFiles = files;
     return out;
   }
 
@@ -170,6 +172,12 @@ export function angular(options: AngularOptions = {}): JundlePlugin {
       }
       return null;
     },
+    watchChange() {
+      // Whole-program compilation: any change may affect any
+      // emitted module. Declared dependencies below make the
+      // session drop cached transforms; this drops ngtsc state.
+      emitted = null;
+    },
     transform(moduleType, content, id) {
       if (moduleType !== "module" || typeof content !== "string") return null;
       const cleanId = id.split("?")[0];
@@ -208,7 +216,7 @@ export function angular(options: AngularOptions = {}): JundlePlugin {
         // debug names) that core's define fold never sees.
         .replace(/(?<![\w$.])ngDevMode(?![\w$])/g, dev ? "true" : "false")
         .replace(/(?<![\w$.])ngJitMode(?![\w$])/g, "false");
-      return { content: folded, moduleType: "module", assets };
+      return { content: folded, moduleType: "module", assets, dependencies: programFiles };
     },
   };
 }

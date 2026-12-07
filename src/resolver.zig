@@ -2748,18 +2748,30 @@ pub const Resolver = struct {
     threadlocal var tls_importer_resolver: ?*Resolver = null;
     threadlocal var tls_importer_key: []const u8 = "";
     threadlocal var tls_importer_dir: []const u8 = "";
+    threadlocal var tls_importer_epoch: u64 = 0;
+    var tls_epoch: std.atomic.Value(u64) = .init(1);
+
+    /// Bump at build start: TLS key/dir slices point into the
+    /// previous build's arena, unmapped by the reset, and the
+    /// resolver pointer itself may be recycled at the same
+    /// address — the epoch is the only reliable guard.
+    pub fn resetTlsEpoch() void {
+        _ = tls_epoch.fetchAdd(1, .release);
+    }
 
     fn importerDir(self: *Resolver, importer: []const u8) Error![]const u8 {
         // Cache key is the importer's directory portion, so
         // sibling files share the entry.
         const key = std.fs.path.dirname(importer) orelse
             return self.importerDirUncached(importer);
-        if (tls_importer_resolver == self and
+        if (tls_importer_epoch == tls_epoch.load(.acquire) and
+            tls_importer_resolver == self and
             std.mem.eql(u8, tls_importer_key, key))
         {
             return tls_importer_dir;
         }
         const dir = try self.importerDirUncached(importer);
+        tls_importer_epoch = tls_epoch.load(.acquire);
         tls_importer_resolver = self;
         tls_importer_key = key;
         tls_importer_dir = dir;

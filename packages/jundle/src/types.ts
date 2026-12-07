@@ -59,7 +59,7 @@ export type EntryConfig = {
   environment?: string;
 };
 
-type Platform = "browser" | "cloudflare" | "neutral" | "node";
+type Platform = "browser" | "neutral" | "node";
 
 export type BundleConfig = {
   entries?: (EntryConfig | string)[];
@@ -144,6 +144,108 @@ export type JundleConfig = {
    */
   sonda?: boolean;
   output?: OutputConfig;
+  /**
+   * Dev server hook, also available as a plugin hook. Handlers
+   * registered in the hook body run before internal asset/module
+   * serving; return a function and register handlers there to run
+   * after internal serving (the normal place to dispatch to a
+   * runner, so assets are handled before app code executes).
+   * There are no default server-bundle handlers: only asset and
+   * module serving happen by default.
+   */
+  configureServer?: ConfigureServerHook;
+  /** Dev server listen options. */
+  server?: { port?: number; host?: string };
+};
+
+export type DevHandler = (
+  request: Request,
+  next: () => Promise<Response>,
+) => Response | Promise<Response>;
+
+/** A module runner for one bundle, containing all its graphs. */
+export type ModuleRunner = {
+  bundle: string;
+  /** Import a module (entry request or root-relative path) in the runner. */
+  import(id: string): Promise<Record<string, unknown>>;
+  /** Dispatch a fetch request to the runner, when it supports it. */
+  fetch?(request: Request): Promise<Response>;
+  close?(): Promise<void>;
+};
+
+export type DevServer = {
+  /** Register a fetch handler in the current before/after phase. */
+  use(handler: DevHandler): void;
+  /** Runners registered by runner plugins, keyed by bundle name. */
+  runners: Record<string, ModuleRunner>;
+  /** Origin the dev server is listening on, once started. */
+  url?: string;
+  close(): Promise<void>;
+};
+
+export type ConfigureServerHook = (
+  server: DevServer,
+) => void | (() => void) | Promise<void | (() => void)>;
+
+/** One transformed module served by the dev module service. */
+export type DevModule = {
+  /** Stable module identity: bundle + environment + root-relative file. */
+  id: string;
+  bundle: string;
+  environment?: string;
+  /** Root-relative file (or virtual id). */
+  file: string;
+  code: string;
+  /** Import specifiers in the transformed code, with resolutions. */
+  imports: { specifier: string; resolvedId: string | null; external: boolean }[];
+  /** Files this module's transform depends on (absolute paths). */
+  dependencies: string[];
+};
+
+/**
+ * The service runner plugins use to fetch transformed modules
+ * on request. No dependency pre-bundling: every resolved file,
+ * including node_modules files, is its own module with a stable
+ * identity, so discovering a new subpath import never
+ * invalidates existing modules.
+ */
+export type DevModuleService = {
+  root: string;
+  config: JundleConfig;
+  /** Transform one module for a bundle/environment. */
+  transform(bundle: string, environment: string | undefined, id: string): Promise<DevModule>;
+  /** Resolve a specifier from an importer, without transforming. */
+  resolve(
+    bundle: string,
+    environment: string | undefined,
+    specifier: string,
+    importer: string,
+  ): Promise<{ id: string; external: boolean }>;
+  /** Subscribe to file invalidations (absolute paths). */
+  onInvalidate(listener: (files: string[]) => void): void;
+};
+
+/**
+ * Runner plugins implement this factory (as the
+ * `createRunners` plugin hook) to register runners for the
+ * bundles they were configured with. Runners are explicit:
+ * no runner exists for a bundle unless a runner plugin lists it.
+ */
+export type CreateRunnersHook = (
+  service: DevModuleService,
+) => Record<string, ModuleRunner> | Promise<Record<string, ModuleRunner>>;
+
+export type WatchOptions = {
+  /** Called after every build attempt, including the first. */
+  onBuild?: (error: Error | null, result: { manifest: BuildManifest } | null) => void;
+  /** Aborting stops watching and closes the core session. */
+  signal?: AbortSignal;
+};
+
+export type DevOptions = {
+  port?: number;
+  host?: string;
+  signal?: AbortSignal;
 };
 
 /**
@@ -255,6 +357,22 @@ export type JundlePlugin = {
   moduleSideEffects?: (
     id: string,
   ) => boolean | null | undefined | Promise<boolean | null | undefined>;
+  /**
+   * Dev server hook. Handlers registered in the body run before
+   * internal serving; handlers registered in a returned function
+   * run after it. Plugin hooks run in plugin order; the root
+   * config's hook runs last.
+   */
+  configureServer?: ConfigureServerHook;
+  /** Register module runners for configured bundles (dev only). */
+  createRunners?: CreateRunnersHook;
+  /**
+   * A watched file changed (absolute path). Plugin state that
+   * depends on files outside transform results should
+   * invalidate here; declared transform dependencies are
+   * invalidated automatically.
+   */
+  watchChange?: (id: string) => void | Promise<void>;
 };
 
 export type ModuleType =
@@ -303,6 +421,13 @@ export type TransformResult = {
    * several registrars.
    */
   assets?: { register: string };
+  /**
+   * Files this transform result depends on, beyond the module
+   * itself (absolute or root-relative paths). In watch/dev, the
+   * cached transform is invalidated when any of them changes,
+   * and they are added to the watch set.
+   */
+  dependencies?: string[];
 };
 
 export type ResolvedBundle = {
@@ -444,6 +569,10 @@ export type BundleManifest = {
 
 export type BuildManifest = {
   bundles: Record<string, BundleManifest>;
+  /** Watch/dev sessions: root-relative files the graph read. */
+  watchFiles?: string[];
+  /** Watch/dev sessions: root-relative glob directories walked. */
+  watchDirs?: string[];
 };
 
 export type BuildResult = {

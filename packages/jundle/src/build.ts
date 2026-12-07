@@ -9,7 +9,8 @@
 // bundles as an insertion-ordered array, environments likewise,
 // plugins by name + JSON options. Manifest JSON crosses back.
 // Everything else is raw strings: paths, specifiers, sources.
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
@@ -47,7 +48,7 @@ function binaryPath(): string {
  * would produce ../../.. module keys and diagnostic paths.
  */
 const canonicalCache = new Map<string, string>();
-function canonicalPath(file: string): string {
+export function canonicalPath(file: string): string {
   const cached = canonicalCache.get(file);
   if (cached) return cached;
   const result = canonicalPathUncached(file);
@@ -339,10 +340,14 @@ function envNonNegativeInt(name: string): number | undefined {
  * (chunkFileNames, moduleSideEffects) cannot cross and are
  * rejected loudly rather than silently dropped.
  */
-async function serializeConfig(config: JundleConfig): Promise<{
+export async function serializeConfig(
+  config: JundleConfig,
+  opts?: { watch?: boolean },
+): Promise<{
   json: string;
   plugins: JundlePlugin[];
   root: string;
+  resolved: JundleConfig;
 }> {
   let resolved = config;
   const pluginsOf = (cfg: JundleConfig) =>
@@ -404,6 +409,7 @@ async function serializeConfig(config: JundleConfig): Promise<{
     tsconfigPaths: tsconfig.tsconfigPaths,
     mode: resolved.mode,
     sonda: resolved.sonda,
+    watch: opts?.watch ?? false,
     clientBundle: resolved.clientBundle,
     serverBundle: resolved.serverBundle,
     treeshake: resolved.treeshake !== false,
@@ -455,7 +461,7 @@ async function serializeConfig(config: JundleConfig): Promise<{
       options: (plugin as { options?: unknown }).options ?? {},
     })),
   });
-  return { json, plugins, root };
+  return { json, plugins, root, resolved };
 }
 
 type Frame = { tag: string; fields: Buffer[] };
@@ -475,236 +481,338 @@ function encodeFrame(tag: string, fields: (string | Buffer)[]): Buffer {
   return Buffer.concat([header, Buffer.from(tag), ...parts]);
 }
 
-export async function build(config: JundleConfig): Promise<{ manifest: BuildManifest }> {
-  const profileEnabled = envBool("JUNDLE_PROFILE") ?? false;
-  const profileStart = performance.now();
-  // JS host CPU only (the core reports its own user/system);
-  // resourceUsage values are microseconds.
-  const profileCpuStart = profileEnabled ? process.resourceUsage() : null;
-  const rpcStats = new Map<string, { count: number; ms: number }>();
-  let serializeMs = 0;
-  let spawnMs = 0;
-  let firstFrameMs = 0;
-  const builtinNames = new Set(["jundle:cjs-to-esm", "jundle:react"]);
+const builtinNames = new Set(["jundle:cjs-to-esm", "jundle:react"]);
 
-  const serialized = await serializeConfig(config);
-  serializeMs = performance.now() - profileStart;
-  const { json: configJson, plugins, root } = serialized;
-  // Core ids of plugin virtual modules, so load/transform hooks
-  // receive them verbatim instead of as resolved filesystem paths.
-  const virtualIds = new Set<string>();
-  const spawnStart = performance.now();
-  const child = spawn(binaryPath(), [], { stdio: ["pipe", "pipe", "inherit"] });
-  spawnMs = performance.now() - spawnStart;
+type TransformCacheEntry = {
+  plugin: string;
+  response: string | null;
+  /** Absolute paths: the module file plus declared dependencies. */
+  files: string[];
+};
 
-  const result = await new Promise<BuildManifest>((resolvePromise, reject) => {
-    // Frame parser over a chunk queue: payload bytes are copied
-    // once, when a complete frame is consumed, not on every pipe
-    // chunk (large plugin/manifest frames arrive in many chunks).
-    const chunks: Buffer[] = [];
-    let buffered = 0;
-    let chunkOffset = 0;
-    const peekUInt32 = (): number => {
-      const first = chunks[0];
-      if (first.length - chunkOffset >= 4) return first.readUInt32LE(chunkOffset);
-      const tmp = Buffer.alloc(4);
-      let at = 0;
-      for (let i = 0; at < 4; i++) {
-        const part = chunks[i].subarray(i === 0 ? chunkOffset : 0);
-        const take = Math.min(4 - at, part.length);
-        part.copy(tmp, at, 0, take);
-        at += take;
+/**
+ * A persistent core session: one native process serving build
+ * after build over the frame protocol. One-shot `build()` is a
+ * session of one; watch/dev keep the session (and its plugin
+ * transform cache) alive across rebuilds. Builds are serialized:
+ * the core services one config frame at a time.
+ */
+export class CoreSession {
+  private child: ChildProcess;
+  private chunks: Buffer[] = [];
+  private buffered = 0;
+  private chunkOffset = 0;
+  private queue: Promise<void> = Promise.resolve();
+  private buildQueue: Promise<unknown> = Promise.resolve();
+  private pending: {
+    resolve: (manifest: BuildManifest) => void;
+    reject: (error: Error) => void;
+  } | null = null;
+  private plugins: JundlePlugin[] = [];
+  private root = process.cwd();
+  private virtualIds = new Set<string>();
+  private transformCache = new Map<string, TransformCacheEntry>();
+  private cacheTransforms = false;
+  private closed = false;
+  /** Absolute dependency files declared by transforms, for watching. */
+  readonly transformDependencies = new Set<string>();
+
+  constructor() {
+    this.child = spawn(binaryPath(), [], { stdio: ["pipe", "pipe", "inherit"] });
+    this.child.on("error", (error) => this.failPending(error));
+    this.child.on("close", (code) => {
+      if (!this.closed) {
+        this.failPending(new Error(`jundle core exited with code ${code}`));
       }
-      return tmp.readUInt32LE(0);
-    };
-    const consume = (length: number): Buffer => {
-      buffered -= length;
-      const first = chunks[0];
-      if (first.length - chunkOffset >= length) {
-        const out = first.subarray(chunkOffset, chunkOffset + length);
-        chunkOffset += length;
-        if (chunkOffset === first.length) {
-          chunks.shift();
-          chunkOffset = 0;
-        }
-        return out;
-      }
-      const parts: Buffer[] = [];
-      let remaining = length;
-      while (remaining > 0) {
-        const part = chunks[0].subarray(chunkOffset);
-        const take = Math.min(remaining, part.length);
-        parts.push(part.subarray(0, take));
-        remaining -= take;
-        if (take === part.length) {
-          chunks.shift();
-          chunkOffset = 0;
-        } else {
-          chunkOffset += take;
-        }
-      }
-      return Buffer.concat(parts, length);
-    };
-    let settled = false;
-    const fail = (error: Error) => {
-      if (!settled) {
-        settled = true;
-        child.kill();
-        reject(error);
-      }
-    };
-    child.on("error", fail);
-    // 'close', not 'exit': with file I/O native the core can write
-    // its final M/E frame and exit before the host has drained
-    // stdout, and 'exit' may fire before that data is delivered.
-    // 'close' fires only after the stdio streams have closed, so
-    // a final frame is always handled first.
-    child.on("close", (code) => {
-      if (!settled) fail(new Error(`jundle core exited with code ${code}`));
     });
-    // The core may exit while the host is writing (config/plugin
-    // response); the close handler above reports the failure.
-    child.stdin.on("error", () => {});
+    this.child.stdin!.on("error", () => {});
+    this.child.stdout!.on("data", (chunk: Buffer) => this.onData(chunk));
+  }
 
-    const respond = (value: string | Buffer | null) => {
-      child.stdin.write(value === null ? encodeFrame("n", []) : encodeFrame("r", [value]));
-    };
-    const respondError = (error: unknown) => {
-      const message = error instanceof Error ? error.message : String(error);
-      child.stdin.write(encodeFrame("e", [message]));
-    };
+  private failPending(error: Error) {
+    const pending = this.pending;
+    this.pending = null;
+    pending?.reject(error);
+  }
 
-    // Plugin hooks may be async: handle() awaits them while the
-    // core blocks on the response frame. Frames are processed in
-    // order through a promise chain so a slow hook cannot let a
-    // later frame overtake its response.
-    const handle = async (frame: Frame): Promise<void> => {
-      const field = (i: number) => frame.fields[i]?.toString() ?? "";
-      switch (frame.tag) {
-        case "P": {
-          try {
-            respond(await runPluginHooks(field(0), field(1)));
-          } catch (error) {
-            respondError(error);
-          }
-          break;
-        }
-        case "M": {
-          // Output files are already written by the core before
-          // it sends the manifest.
-          settled = true;
-          const manifest = JSON.parse(field(0)) as BuildManifest;
-          child.stdin.end();
-          resolvePromise(manifest);
-          break;
-        }
-        case "E": {
-          fail(new Error(field(0) || "jundle build failed"));
-          break;
-        }
-        default:
-          fail(new Error(`jundle core sent unknown frame "${frame.tag}"`));
-      }
-    };
+  close() {
+    this.closed = true;
+    try {
+      this.child.stdin!.end();
+    } catch {
+      // already gone
+    }
+    this.child.kill();
+  }
 
-    // Hooks run sequentially in plugin order; each may return a
-    // promise. The first non-null result wins for resolve/load/
-    // moduleSideEffects. Transform is invoked per plugin by the
-    // core (payload names the plugin), so ordering matches the
-    // built-in plugins interleaved in the plugin list.
-    const runPluginHooks = async (hook: string, payload: string): Promise<string | null> => {
-      const userPlugins = plugins.filter((plugin) => !builtinNames.has(plugin.name));
-      if (hook === "resolve") {
-        const args = JSON.parse(payload) as {
-          request: string;
-          importer?: string;
-          attributes?: Record<string, string>;
-        };
-        for (const plugin of userPlugins) {
-          let pluginResult;
-          try {
-            pluginResult = await plugin.resolve?.(
-              args.request,
-              args.importer ? coreIdToHook(root, args.importer, virtualIds) : undefined,
-              args.attributes ?? {},
-            );
-          } catch (error) {
-            throw new Error(
-              `plugin "${plugin.name}" resolve hook failed for "${args.request}"` +
-                (args.importer ? ` imported from "${args.importer}"` : "") +
-                `: ${(error as Error).message ?? error}`,
-            );
-          }
-          if (pluginResult) {
-            const coreId = pluginResult.external
-              ? pluginResult.id
-              : pluginIdToCore(root, pluginResult.id);
-            if (!pluginResult.external && isVirtualPluginId(pluginResult.id)) {
-              virtualIds.add(coreId);
-            }
-            return JSON.stringify({ ...pluginResult, id: coreId });
-          }
-        }
-        return null;
+  /**
+   * Files changed (absolute paths): drop cached transforms that
+   * depend on them and notify plugin watchChange hooks.
+   */
+  async invalidate(files: string[]) {
+    const changed = new Set(files.map((file) => canonicalPath(file)));
+    const watchChangePlugins = new Set(
+      this.plugins.filter((plugin) => plugin.watchChange).map((plugin) => plugin.name),
+    );
+    for (const [key, entry] of this.transformCache) {
+      // Plugins with watchChange manage state beyond declared
+      // dependencies (e.g. Tailwind candidate scanning), so any
+      // change drops their cached transforms.
+      if (watchChangePlugins.has(entry.plugin) || entry.files.some((file) => changed.has(file))) {
+        this.transformCache.delete(key);
       }
-      if (hook === "load") {
-        const args = JSON.parse(payload) as { id: string; moduleType?: string };
-        for (const plugin of userPlugins) {
-          let pluginResult;
-          try {
-            pluginResult = await plugin.load?.(
-              coreIdToHook(root, args.id, virtualIds),
-              args.moduleType as never,
-            );
-          } catch (error) {
-            throw new Error(
-              `plugin "${plugin.name}" load hook failed for "${args.id}": ${(error as Error).message ?? error}`,
-            );
-          }
-          if (pluginResult) {
-            return JSON.stringify({
-              content:
-                args.moduleType === "url"
-                  ? Buffer.from(pluginResult.content as never).toString("base64")
-                  : typeof pluginResult.content === "string"
-                    ? pluginResult.content
-                    : Buffer.from(pluginResult.content).toString(),
-              moduleType: pluginResult.moduleType,
-            });
-          }
-        }
-        return null;
+    }
+    for (const plugin of this.plugins) {
+      if (!plugin.watchChange) continue;
+      for (const file of changed) await plugin.watchChange(file);
+    }
+  }
+
+  async build(
+    config: JundleConfig,
+    opts?: { watch?: boolean },
+  ): Promise<{ manifest: BuildManifest }> {
+    const run = async () => {
+      this.cacheTransforms = opts?.watch ?? false;
+      const { json, plugins, root } = await serializeConfig(config, opts);
+      this.plugins = plugins;
+      this.root = root;
+      this.virtualIds = new Set();
+      const manifest = await new Promise<BuildManifest>((resolve, reject) => {
+        this.pending = { resolve, reject };
+        this.child.stdin!.write(encodeFrame("C", [json]));
+      });
+      return { manifest };
+    };
+    const result = this.buildQueue.then(run, run);
+    this.buildQueue = result.catch(() => {});
+    return result;
+  }
+
+  private peekUInt32(): number {
+    const first = this.chunks[0];
+    if (first.length - this.chunkOffset >= 4) {
+      return first.readUInt32LE(this.chunkOffset);
+    }
+    const tmp = Buffer.alloc(4);
+    let at = 0;
+    for (let i = 0; at < 4; i++) {
+      const part = this.chunks[i].subarray(i === 0 ? this.chunkOffset : 0);
+      const take = Math.min(4 - at, part.length);
+      part.copy(tmp, at, 0, take);
+      at += take;
+    }
+    return tmp.readUInt32LE(0);
+  }
+
+  private consume(length: number): Buffer {
+    this.buffered -= length;
+    const first = this.chunks[0];
+    if (first.length - this.chunkOffset >= length) {
+      const out = first.subarray(this.chunkOffset, this.chunkOffset + length);
+      this.chunkOffset += length;
+      if (this.chunkOffset === first.length) {
+        this.chunks.shift();
+        this.chunkOffset = 0;
       }
-      if (hook === "transform") {
-        const nl = payload.indexOf("\n");
-        const args = JSON.parse(payload.slice(0, nl)) as {
-          plugin: string;
-          id: string;
-          moduleType: string;
-          environment: string | null;
-          bundleName: string;
-        };
-        const source =
-          args.moduleType === "url"
-            ? Buffer.from(payload.slice(nl + 1), "base64")
-            : payload.slice(nl + 1);
-        const plugin = userPlugins.find((p) => p.name === args.plugin);
-        if (!plugin) return null;
+      return out;
+    }
+    const parts: Buffer[] = [];
+    let remaining = length;
+    while (remaining > 0) {
+      const part = this.chunks[0].subarray(this.chunkOffset);
+      const take = Math.min(remaining, part.length);
+      parts.push(part.subarray(0, take));
+      remaining -= take;
+      if (take === part.length) {
+        this.chunks.shift();
+        this.chunkOffset = 0;
+      } else {
+        this.chunkOffset += take;
+      }
+    }
+    return Buffer.concat(parts, length);
+  }
+
+  private onData(chunk: Buffer) {
+    this.chunks.push(chunk);
+    this.buffered += chunk.length;
+    for (;;) {
+      if (this.buffered < 4) return;
+      const payloadLen = this.peekUInt32();
+      if (this.buffered < 4 + payloadLen) return;
+      this.consume(4);
+      const payload = this.consume(payloadLen);
+      const fields: Buffer[] = [];
+      let at = 1;
+      while (at < payload.length) {
+        const fieldLen = payload.readUInt32LE(at);
+        at += 4;
+        fields.push(payload.subarray(at, at + fieldLen));
+        at += fieldLen;
+      }
+      const frame: Frame = { tag: String.fromCharCode(payload[0]), fields };
+      this.queue = this.queue
+        .then(() => this.handle(frame))
+        .catch((error: unknown) => {
+          this.failPending(error instanceof Error ? error : new Error(String(error)));
+        });
+    }
+  }
+
+  private respond(value: string | Buffer | null) {
+    this.child.stdin!.write(value === null ? encodeFrame("n", []) : encodeFrame("r", [value]));
+  }
+
+  private respondError(error: unknown) {
+    const message = error instanceof Error ? error.message : String(error);
+    this.child.stdin!.write(encodeFrame("e", [message]));
+  }
+
+  private async handle(frame: Frame): Promise<void> {
+    const field = (i: number) => frame.fields[i]?.toString() ?? "";
+    switch (frame.tag) {
+      case "P": {
         try {
-          const transformSource = (
-            plugin as {
-              transformSource?: (
-                path: string,
-                source: string,
-              ) => string | null | Promise<string | null>;
-            }
-          ).transformSource;
-          if (transformSource && typeof source === "string") {
-            const pluginResult = await transformSource(args.id, source);
-            return pluginResult != null && pluginResult !== source
+          this.respond(await this.runPluginHooks(field(0), field(1)));
+        } catch (error) {
+          this.respondError(error);
+        }
+        break;
+      }
+      case "M": {
+        const pending = this.pending;
+        this.pending = null;
+        pending?.resolve(JSON.parse(field(0)) as BuildManifest);
+        break;
+      }
+      case "E": {
+        this.failPending(new Error(field(0) || "jundle build failed"));
+        break;
+      }
+      default:
+        this.failPending(new Error(`jundle core sent unknown frame "${frame.tag}"`));
+    }
+  }
+
+  // Hooks run sequentially in plugin order; each may return a
+  // promise. The first non-null result wins for resolve/load/
+  // moduleSideEffects. Transform is invoked per plugin by the
+  // core (payload names the plugin), so ordering matches the
+  // built-in plugins interleaved in the plugin list.
+  private async runPluginHooks(hook: string, payload: string): Promise<string | null> {
+    const { root, virtualIds } = this;
+    const userPlugins = this.plugins.filter((plugin) => !builtinNames.has(plugin.name));
+    if (hook === "resolve") {
+      const args = JSON.parse(payload) as {
+        request: string;
+        importer?: string;
+        attributes?: Record<string, string>;
+      };
+      for (const plugin of userPlugins) {
+        let pluginResult;
+        try {
+          pluginResult = await plugin.resolve?.(
+            args.request,
+            args.importer ? coreIdToHook(root, args.importer, virtualIds) : undefined,
+            args.attributes ?? {},
+          );
+        } catch (error) {
+          throw new Error(
+            `plugin "${plugin.name}" resolve hook failed for "${args.request}"` +
+              (args.importer ? ` imported from "${args.importer}"` : "") +
+              `: ${(error as Error).message ?? error}`,
+          );
+        }
+        if (pluginResult) {
+          const coreId = pluginResult.external
+            ? pluginResult.id
+            : pluginIdToCore(root, pluginResult.id);
+          if (!pluginResult.external && isVirtualPluginId(pluginResult.id)) {
+            virtualIds.add(coreId);
+          }
+          return JSON.stringify({ ...pluginResult, id: coreId });
+        }
+      }
+      return null;
+    }
+    if (hook === "load") {
+      const args = JSON.parse(payload) as { id: string; moduleType?: string };
+      for (const plugin of userPlugins) {
+        let pluginResult;
+        try {
+          pluginResult = await plugin.load?.(
+            coreIdToHook(root, args.id, virtualIds),
+            args.moduleType as never,
+          );
+        } catch (error) {
+          throw new Error(
+            `plugin "${plugin.name}" load hook failed for "${args.id}": ${(error as Error).message ?? error}`,
+          );
+        }
+        if (pluginResult) {
+          return JSON.stringify({
+            content:
+              args.moduleType === "url"
+                ? Buffer.from(pluginResult.content as never).toString("base64")
+                : typeof pluginResult.content === "string"
+                  ? pluginResult.content
+                  : Buffer.from(pluginResult.content).toString(),
+            moduleType: pluginResult.moduleType,
+          });
+        }
+      }
+      return null;
+    }
+    if (hook === "transform") {
+      const nl = payload.indexOf("\n");
+      const args = JSON.parse(payload.slice(0, nl)) as {
+        plugin: string;
+        id: string;
+        moduleType: string;
+        environment: string | null;
+        bundleName: string;
+      };
+      const cacheKey = this.cacheTransforms
+        ? [
+            args.plugin,
+            args.bundleName,
+            args.environment ?? "",
+            args.id,
+            args.moduleType,
+            createHash("sha256")
+              .update(payload.slice(nl + 1))
+              .digest("hex"),
+          ].join("\0")
+        : null;
+      if (cacheKey) {
+        const cached = this.transformCache.get(cacheKey);
+        if (cached) return cached.response;
+      }
+      const source =
+        args.moduleType === "url"
+          ? Buffer.from(payload.slice(nl + 1), "base64")
+          : payload.slice(nl + 1);
+      const plugin = userPlugins.find((p) => p.name === args.plugin);
+      if (!plugin) return null;
+      let dependencies: string[] = [];
+      let response: string | null;
+      try {
+        const transformSource = (
+          plugin as {
+            transformSource?: (
+              path: string,
+              source: string,
+            ) => string | null | Promise<string | null>;
+          }
+        ).transformSource;
+        if (transformSource && typeof source === "string") {
+          const pluginResult = await transformSource(args.id, source);
+          response =
+            pluginResult != null && pluginResult !== source
               ? `${JSON.stringify({ moduleType: args.moduleType })}\n${pluginResult}`
               : null;
-          }
+        } else {
           const pluginResult = await plugin.transform?.(
             args.moduleType as never,
             source as never,
@@ -712,112 +820,89 @@ export async function build(config: JundleConfig): Promise<{ manifest: BuildMani
             args.environment ?? undefined,
             args.bundleName,
           );
-          if (!pluginResult) return null;
-          if (
-            typeof pluginResult.content !== "string" &&
-            !(pluginResult.content instanceof Uint8Array)
-          ) {
-            throw new Error(
-              "returning a SourceFile AST from transform is not supported by the Zig core; return source text",
+          if (!pluginResult) {
+            response = null;
+          } else {
+            if (
+              typeof pluginResult.content !== "string" &&
+              !(pluginResult.content instanceof Uint8Array)
+            ) {
+              throw new Error(
+                "returning a SourceFile AST from transform is not supported by the Zig core; return source text",
+              );
+            }
+            dependencies = (pluginResult.dependencies ?? []).map((dep) =>
+              canonicalPath(path.isAbsolute(dep) ? dep : path.resolve(root, dep)),
             );
+            const content =
+              args.moduleType === "url"
+                ? Buffer.from(pluginResult.content as never).toString("base64")
+                : typeof pluginResult.content === "string"
+                  ? pluginResult.content
+                  : Buffer.from(pluginResult.content).toString();
+            const header = JSON.stringify({
+              moduleType: pluginResult.moduleType ?? args.moduleType,
+              ...(pluginResult.assets ? { assets: pluginResult.assets } : {}),
+            });
+            response = `${header}\n${content}`;
           }
-          const content =
-            args.moduleType === "url"
-              ? Buffer.from(pluginResult.content as never).toString("base64")
-              : typeof pluginResult.content === "string"
-                ? pluginResult.content
-                : Buffer.from(pluginResult.content).toString();
-          const header = JSON.stringify({
-            moduleType: pluginResult.moduleType ?? args.moduleType,
-            ...(pluginResult.assets ? { assets: pluginResult.assets } : {}),
-          });
-          return `${header}\n${content}`;
+        }
+      } catch (error) {
+        throw new Error(
+          `plugin "${plugin.name}" transform hook failed for "${args.id}": ${(error as Error).message ?? error}`,
+        );
+      }
+      if (cacheKey) {
+        const files = [
+          ...(isVirtualId(args.id) ? [] : [canonicalPath(path.resolve(root, args.id))]),
+          ...dependencies,
+        ];
+        this.transformCache.set(cacheKey, { plugin: args.plugin, response, files });
+        for (const dep of dependencies) this.transformDependencies.add(dep);
+      }
+      return response;
+    }
+    if (hook === "moduleSideEffects") {
+      const args = JSON.parse(payload) as { id: string };
+      for (const plugin of userPlugins) {
+        let pluginResult;
+        try {
+          pluginResult = await plugin.moduleSideEffects?.(coreIdToHook(root, args.id, virtualIds));
         } catch (error) {
           throw new Error(
-            `plugin "${plugin.name}" transform hook failed for "${args.id}": ${(error as Error).message ?? error}`,
+            `plugin "${plugin.name}" moduleSideEffects hook failed for "${args.id}": ${(error as Error).message ?? error}`,
           );
         }
-      }
-      if (hook === "moduleSideEffects") {
-        const args = JSON.parse(payload) as { id: string };
-        for (const plugin of userPlugins) {
-          let pluginResult;
-          try {
-            pluginResult = await plugin.moduleSideEffects?.(
-              coreIdToHook(root, args.id, virtualIds),
-            );
-          } catch (error) {
-            throw new Error(
-              `plugin "${plugin.name}" moduleSideEffects hook failed for "${args.id}": ${(error as Error).message ?? error}`,
-            );
-          }
-          if (pluginResult !== null && pluginResult !== undefined) {
-            return JSON.stringify(pluginResult);
-          }
+        if (pluginResult !== null && pluginResult !== undefined) {
+          return JSON.stringify(pluginResult);
         }
-        return null;
       }
       return null;
-    };
-
-    let queue: Promise<void> = Promise.resolve();
-    child.stdout.on("data", (chunk: Buffer) => {
-      chunks.push(chunk);
-      buffered += chunk.length;
-      for (;;) {
-        if (buffered < 4) return;
-        const payloadLen = peekUInt32();
-        if (buffered < 4 + payloadLen) return;
-        consume(4);
-        const payload = consume(payloadLen);
-        const fields: Buffer[] = [];
-        let at = 1;
-        while (at < payload.length) {
-          const fieldLen = payload.readUInt32LE(at);
-          at += 4;
-          fields.push(payload.subarray(at, at + fieldLen));
-          at += fieldLen;
-        }
-        const frame = { tag: String.fromCharCode(payload[0]), fields };
-        if (profileEnabled && firstFrameMs === 0) {
-          firstFrameMs = performance.now() - spawnStart;
-        }
-        queue = queue
-          .then(async () => {
-            const start = performance.now();
-            await handle(frame);
-            if (profileEnabled) {
-              const stat = rpcStats.get(frame.tag) ?? { count: 0, ms: 0 };
-              stat.count++;
-              stat.ms += performance.now() - start;
-              rpcStats.set(frame.tag, stat);
-            }
-          })
-          .catch((error: unknown) => {
-            fail(error instanceof Error ? error : new Error(String(error)));
-          });
-      }
-    });
-
-    child.stdin.write(encodeFrame("C", [configJson]));
-  });
-
-  if (profileEnabled) {
-    const rpc = [...rpcStats.entries()]
-      .map(([tag, stat]) => `rpc_${tag}_ms=${stat.ms.toFixed(3)} rpc_${tag}_count=${stat.count}`)
-      .join(" ");
-    const cpu = process.resourceUsage();
-    const userMs = profileCpuStart ? (cpu.userCPUTime - profileCpuStart.userCPUTime) / 1000 : 0;
-    const systemMs = profileCpuStart
-      ? (cpu.systemCPUTime - profileCpuStart.systemCPUTime) / 1000
-      : 0;
-    console.error(
-      `jundle-profile host total_ms=${(performance.now() - profileStart).toFixed(3)} ` +
-        `config_ms=${serializeMs.toFixed(3)} spawn_ms=${spawnMs.toFixed(3)} ` +
-        `spawn_to_first_frame_ms=${firstFrameMs.toFixed(3)} ` +
-        `user_ms=${userMs.toFixed(3)} system_ms=${systemMs.toFixed(3)}` +
-        `${rpc ? ` ${rpc}` : ""}`,
-    );
+    }
+    return null;
   }
-  return { manifest: result };
+}
+
+export async function build(config: JundleConfig): Promise<{ manifest: BuildManifest }> {
+  const profileEnabled = envBool("JUNDLE_PROFILE") ?? false;
+  const profileStart = performance.now();
+  const profileCpuStart = profileEnabled ? process.resourceUsage() : null;
+  const session = new CoreSession();
+  try {
+    const result = await session.build(config);
+    if (profileEnabled) {
+      const cpu = process.resourceUsage();
+      const userMs = profileCpuStart ? (cpu.userCPUTime - profileCpuStart.userCPUTime) / 1000 : 0;
+      const systemMs = profileCpuStart
+        ? (cpu.systemCPUTime - profileCpuStart.systemCPUTime) / 1000
+        : 0;
+      console.error(
+        `jundle-profile host total_ms=${(performance.now() - profileStart).toFixed(3)} ` +
+          `user_ms=${userMs.toFixed(3)} system_ms=${systemMs.toFixed(3)}`,
+      );
+    }
+    return result;
+  } finally {
+    session.close();
+  }
 }

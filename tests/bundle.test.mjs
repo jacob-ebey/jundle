@@ -234,7 +234,6 @@ test("development mode enables source maps by default on all platforms", async (
   });
   const bundles = {
     browser: { entries: ["./src/index.js"], platform: "browser" },
-    cloudflare: { entries: ["./src/index.js"], platform: "cloudflare" },
     neutral: { entries: ["./src/index.js"], platform: "neutral" },
     node: { entries: ["./src/index.js"], platform: "node" },
   };
@@ -781,7 +780,6 @@ test("unknown-extension modules are transformed by plugins pre-parse", async (t)
   await assert.rejects(buildMain(root), /no plugin handled the "\.foo" module type/);
 });
 
-
 // A framework plugin declaring asset injection per
 // transform result, as the @jundle/* framework plugins do.
 function frameworkPlugin(name, injectAssets = true) {
@@ -1007,7 +1005,7 @@ test("minify does not duplicate declarators after define folding", async (t) => 
   const root = makeProject(t, {
     "src/index.js":
       "export function f(flag) {\n" +
-      "  if (typeof ngJitMode !== \"undefined\" && !ngJitMode) {\n" +
+      '  if (typeof ngJitMode !== "undefined" && !ngJitMode) {\n' +
       "    return 0;\n" +
       "  } else {\n" +
       "    const a = flag + 1;\n" +

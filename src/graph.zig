@@ -246,7 +246,7 @@ fn generateCode(tree: *ast.Tree, options: parser.codegen.Options) Allocator.Erro
 // Config
 // ---------------------------------------------------------------------
 
-const Platform = enum { browser, cloudflare, neutral, node };
+const Platform = enum { browser, neutral, node };
 
 const External = union(enum) {
     package: []const u8,
@@ -315,6 +315,8 @@ const Config = struct {
     treeshake: bool,
     /// Include per-module graph + sizes in the manifest (Sonda).
     sonda: bool = false,
+    /// Watch/dev session: include watchFiles/watchDirs in manifest.
+    watch: bool = false,
     module_side_effects: ?bool = null,
     /// tsconfig compilerOptions.esModuleInterop (host-read).
     es_module_interop: bool = false,
@@ -342,6 +344,8 @@ const Config = struct {
 };
 
 var config: Config = undefined;
+/// Directories walked by import.meta.glob this build (watch dirs).
+var glob_dirs: std.ArrayList([]const u8) = .empty;
 
 fn bundleIndex(name: []const u8) ?usize {
     for (config.bundles, 0..) |*bundle, i| {
@@ -423,10 +427,6 @@ fn defaultConditions(platform: Platform, mode: Mode) []const []const u8 {
             &.{ "node", "development", "import", "default" }
         else
             &.{ "node", "production", "import", "default" },
-        .cloudflare => if (mode == .development)
-            &.{ "workerd", "development", "import", "default" }
-        else
-            &.{ "workerd", "production", "import", "default" },
         else => if (mode == .development)
             &.{ "development", "import", "default" }
         else
@@ -447,13 +447,7 @@ fn defaultMainFields(platform: Platform) []const []const u8 {
 
 fn defaultExternals(platform: Platform) BuildError![]const External {
     var list: std.ArrayList(External) = .empty;
-    if (platform == .cloudflare) {
-        for ([_][]const u8{
-            "cloudflare:workers", "cloudflare:sockets",   "cloudflare:email",
-            "cloudflare:node",    "cloudflare:pipelines", "cloudflare:workflows",
-        }) |name| try list.append(alloc(), .{ .package = name });
-    }
-    if (platform == .node or platform == .cloudflare) {
+    if (platform == .node) {
         for (node_builtins) |name| {
             try list.append(alloc(), .{ .package = name });
             try list.append(alloc(), .{ .package = try std.fmt.allocPrint(alloc(), "node:{s}", .{name}) });
@@ -565,11 +559,10 @@ fn parseConfig(root: Json) BuildError!Config {
         const name = jsonString(jsonGet(raw, "name")) orelse
             return fail("bundle without a name", .{});
         const platform: Platform = if (jsonString(jsonGet(raw, "platform"))) |p|
-            std.meta.stringToEnum(Platform, p) orelse .neutral
+            std.meta.stringToEnum(Platform, p) orelse
+                return fail("bundle \"{s}\": invalid platform \"{s}\": expected \"browser\", \"neutral\", or \"node\" (a Workers bundle is \"node\" with nodejs_compat or \"neutral\" for pure Workers).", .{ name, p })
         else if (std.mem.eql(u8, name, "browser"))
             .browser
-        else if (std.mem.eql(u8, name, "cloudflare"))
-            .cloudflare
         else if (std.mem.eql(u8, name, "node"))
             .node
         else
@@ -706,6 +699,7 @@ fn parseConfig(root: Json) BuildError!Config {
         .plugins = plugins.items,
         .treeshake = jsonBool(jsonGet(root, "treeshake"), true),
         .sonda = jsonBool(jsonGet(root, "sonda"), false),
+        .watch = jsonBool(jsonGet(root, "watch"), false),
         .es_module_interop = jsonBool(jsonGet(root, "esModuleInterop"), false),
         .tsconfig_paths = tsconfig_paths,
         .cache_dir_listings = jsonBool(jsonGet(root, "internalCacheDirListings"), true),
@@ -3002,6 +2996,7 @@ fn expandGlob(
         else
             walk_root_rel;
         var found: std.ArrayList([]const u8) = .empty;
+        glob_dirs.append(alloc(), walk_root_rel) catch {};
         globWalk(walk_abs, walk_rel, options.exhaustive, &found);
         std.mem.sort([]const u8, found.items, {}, struct {
             fn lessThan(_: void, a: []const u8, b: []const u8) bool {
@@ -13498,6 +13493,7 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
     // them too); join before resetting any arena they read.
     stopDiscovery();
     host.resetDirCache();
+    resolver_mod.Resolver.resetTlsEpoch();
     bump.reset();
     last_error = "";
     diag_context = null;
@@ -13524,6 +13520,8 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
     discovery_queue_head = 0;
     discovery_queue_count = 0;
     discovery_stopped = false;
+    discovery_enabled = false;
+    split_siblings_ready = false;
     discovery_idle_workers = 0;
     discovery_await_key = null;
     discovery_await_hash.store(0, .release);
@@ -13531,6 +13529,7 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
     discovery_stopped_atomic.store(false, .release);
     pkg_side_effects_cache = std.StringHashMap(?PkgSideEffects).init(alloc());
     chunks = .empty;
+    glob_dirs = .empty;
     module_chunk = std.AutoHashMap(usize, usize).init(alloc());
     chunk_names = &.{};
     export_indexes = &.{};
@@ -13852,6 +13851,43 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
         }
         try writer.writeAll("]}");
     }
-    try writer.writeAll("}}");
+    try writer.writeAll("}");
+    if (config.watch) {
+        // Every real file the graph read, root-relative, deduped:
+        // the host watches exactly these plus glob directories.
+        var seen = std.StringHashMap(void).init(alloc());
+        try writer.writeAll(",\"watchFiles\":[");
+        var first_file = true;
+        for (nodes.items) |node| {
+            if (node.kind == .external) continue;
+            const file = node.file;
+            if (file.len == 0 or file[0] == 0) continue;
+            if (std.mem.indexOfScalar(u8, file, ':') != null and
+                !std.mem.startsWith(u8, file, "../")) continue;
+            if (seen.contains(file)) continue;
+            try seen.put(file, {});
+            if (!first_file) try writer.writeByte(',');
+            first_file = false;
+            try jsonEscape(writer, file);
+        }
+        for (url_assets.items) |asset| {
+            if (seen.contains(asset.source_path)) continue;
+            try seen.put(asset.source_path, {});
+            if (!first_file) try writer.writeByte(',');
+            first_file = false;
+            try jsonEscape(writer, asset.source_path);
+        }
+        try writer.writeAll("],\"watchDirs\":[");
+        var first_dir = true;
+        for (glob_dirs.items) |dir| {
+            if (seen.contains(dir)) continue;
+            try seen.put(dir, {});
+            if (!first_dir) try writer.writeByte(',');
+            first_dir = false;
+            try jsonEscape(writer, dir);
+        }
+        try writer.writeAll("]");
+    }
+    try writer.writeAll("}");
     return manifest.items;
 }

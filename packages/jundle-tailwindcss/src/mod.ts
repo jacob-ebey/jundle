@@ -92,14 +92,17 @@ export function tailwindcss(options: TailwindcssOptions = {}): JundlePlugin {
   // environment that reaches it; compile each distinct
   // (id, content) once per plugin instance.
   const cache = new Map<string, Promise<string>>();
+  const dependencies = new Map<string, string[]>();
 
   async function compileCss(id: string, css: string): Promise<string> {
     const base = path.dirname(id);
     const scanRoot = root ?? process.cwd();
+    const deps: string[] = [];
+    dependencies.set(id, deps);
     const compileOptions = {
       base,
       from: id,
-      onDependency: () => {},
+      onDependency: (file: string) => deps.push(file),
       customCssResolver: resolveTailwindCss,
     };
     let compiler;
@@ -141,6 +144,11 @@ export function tailwindcss(options: TailwindcssOptions = {}): JundlePlugin {
       }
       return null;
     },
+    watchChange() {
+      // Utility candidates come from scanning source files;
+      // any change may add/remove candidates.
+      cache.clear();
+    },
     async transform(moduleType, content, id) {
       if (moduleType !== "css" || typeof content !== "string") return null;
       if (!isTailwindCss(content)) return null;
@@ -154,7 +162,11 @@ export function tailwindcss(options: TailwindcssOptions = {}): JundlePlugin {
         });
         cache.set(key, pending);
       }
-      return { content: await pending, moduleType: "css" };
+      return {
+        content: await pending,
+        moduleType: "css",
+        dependencies: dependencies.get(id) ?? [],
+      };
     },
   };
 }
