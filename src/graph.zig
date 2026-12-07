@@ -432,11 +432,22 @@ const node_builtins = [_][]const u8{
     "vm",       "wasi",                "worker_threads", "zlib",
 };
 
-fn defaultConditions(platform: Platform) []const []const u8 {
+fn defaultConditions(platform: Platform, mode: Mode) []const []const u8 {
+    // The mode condition selects development/production
+    // export variants (esm-env's DEV, React, Svelte, ...).
     return switch (platform) {
-        .node => &.{ "node", "import", "default" },
-        .cloudflare => &.{ "workerd", "import", "default" },
-        else => &.{ "import", "default" },
+        .node => if (mode == .development)
+            &.{ "node", "development", "import", "default" }
+        else
+            &.{ "node", "production", "import", "default" },
+        .cloudflare => if (mode == .development)
+            &.{ "workerd", "development", "import", "default" }
+        else
+            &.{ "workerd", "production", "import", "default" },
+        else => if (mode == .development)
+            &.{ "development", "import", "default" }
+        else
+            &.{ "production", "import", "default" },
     };
 }
 
@@ -468,8 +479,8 @@ fn defaultExternals(platform: Platform) BuildError![]const External {
     return list.items;
 }
 
-fn parseResolution(value: ?Json, platform: Platform) BuildError!Resolution {
-    const defaults = defaultConditions(platform);
+fn parseResolution(value: ?Json, platform: Platform, mode: Mode) BuildError!Resolution {
+    const defaults = defaultConditions(platform, mode);
     var conditions: std.ArrayList([]const u8) = .empty;
     if (jsonGet(value orelse .null, "conditions")) |raw| {
         for (jsonArray(raw)) |item| {
@@ -586,7 +597,7 @@ fn parseConfig(root: Json) BuildError!Config {
         for (jsonArray(jsonGet(graph orelse .null, "environments"))) |env_raw| {
             try environments.append(alloc(), .{
                 .name = jsonString(jsonGet(env_raw, "name")) orelse continue,
-                .resolution = try parseResolution(env_raw, platform),
+                .resolution = try parseResolution(env_raw, platform, mode),
             });
         }
 
@@ -651,7 +662,7 @@ fn parseConfig(root: Json) BuildError!Config {
             .name = name,
             .platform = platform,
             .entries = entries.items,
-            .resolution = try parseResolution(jsonGet(graph orelse .null, "resolution"), platform),
+            .resolution = try parseResolution(jsonGet(graph orelse .null, "resolution"), platform, mode),
             .environments = environments.items,
             .define = define,
             .out_dir = jsonString(jsonGet(raw, "outDir")) orelse
