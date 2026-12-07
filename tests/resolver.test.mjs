@@ -185,7 +185,7 @@ test("unexported package subpaths fail with a detailed error", async (t) => {
     message:
       'src/index.js:1:19: Failed to resolve "pkg/loose" from "src/index.js": ' +
       '"./loose" is not exported from package "pkg" under conditions ' +
-      '[node, import, default] (see "exports" in node_modules/pkg/package.json).',
+      '[node, production, import, default] (see "exports" in node_modules/pkg/package.json).',
   });
 });
 
