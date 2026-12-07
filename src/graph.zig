@@ -372,12 +372,13 @@ fn hasPlugin(name: []const u8) bool {
     return false;
 }
 
-/// Framework plugin (@jundle/vue, @jundle/svelte) whose
+/// Framework plugin (@jundle/vue, @jundle/svelte, @jundle/solid) whose
 /// server-entry asset injection is enabled, if any.
 fn frameworkAssetPlugin() ?[]const u8 {
     for (config.plugins) |plugin| {
         if ((std.mem.eql(u8, plugin.name, "@jundle/vue") or
-            std.mem.eql(u8, plugin.name, "@jundle/svelte")) and
+            std.mem.eql(u8, plugin.name, "@jundle/svelte") or
+            std.mem.eql(u8, plugin.name, "@jundle/solid")) and
             plugin.inject_assets)
         {
             return plugin.name;

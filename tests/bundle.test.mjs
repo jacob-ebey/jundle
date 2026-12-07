@@ -863,6 +863,47 @@ test("svelte injectAssets false skips the server-entry assets transform", async 
   assert.equal(globalThis.__svelteAssets.length, 0);
 });
 
+test("solid injectAssets false skips the server-entry assets transform", async (t) => {
+  // Arrange
+  const files = {
+    "src/render.js":
+      '"use server-entry";\nimport "./browser.js";\nexport function render() { return "ok"; }\n',
+    "src/browser.js": '"use client-entry";\nexport const boot = true;\n',
+    "node_modules/@jundle/solid/package.json":
+      '{"name":"@jundle/solid","type":"module","exports":{".":"./index.js","./server":"./server.js"}}',
+    "node_modules/@jundle/solid/index.js": "export {};\n",
+    "node_modules/@jundle/solid/server.js":
+      "export function registerAssets(assets) { (globalThis.__solidAssets ??= []).push(assets); }\n",
+  };
+  const config = (root, injectAssets) => ({
+    root,
+    clientBundle: "browser",
+    serverBundle: "node",
+    bundles: {
+      browser: {},
+      node: { entries: ["./src/render.js"] },
+    },
+    plugins: [{ name: "@jundle/solid", options: { injectAssets } }],
+  });
+
+  // Act
+  const onRoot = makeProject(t, files);
+  const on = await build(config(onRoot, true));
+  const onEntry = await importEntry(onRoot, on, "node");
+  const offRoot = makeProject(t, files);
+  const off = await build(config(offRoot, false));
+  const offEntry = await importEntry(offRoot, off, "node");
+
+  // Assert: rendering registers assets only when enabled.
+  globalThis.__solidAssets = [];
+  assert.equal(onEntry.render(), "ok");
+  assert.equal(globalThis.__solidAssets.length, 1);
+  assert.match(globalThis.__solidAssets[0].scripts[0], /^\/browser-.*\.js$/);
+  globalThis.__solidAssets = [];
+  assert.equal(offEntry.render(), "ok");
+  assert.equal(globalThis.__solidAssets.length, 0);
+});
+
 test("css url imports point at the transformed CSS asset", async (t) => {
   // Arrange: the stylesheet is also imported normally, so
   // exactly one transformed asset should exist.
