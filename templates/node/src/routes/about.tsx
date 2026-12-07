@@ -2,6 +2,7 @@
 
 import { Counter } from "#components/counter.tsx";
 import { countReducer } from "#components/counter.actions.ts";
+import { SecondsPassed } from "#components/seconds-passed.tsx";
 
 export function About() {
   return (
@@ -11,7 +12,8 @@ export function About() {
       <p>The multi-graph bundler</p>
       <Counter countReducer={countReducer} initialCount={0} />
       <a href="/" className="mt-4 inline-block underline">
-        Return home
+        Return home&nbsp;
+        <SecondsPassed />
       </a>
     </main>
   );

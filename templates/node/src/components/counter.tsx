@@ -39,7 +39,7 @@ function CounterImp({ countReducer, initialCount }: CounterProps) {
       className="border-blue-400 -mx-4 mt-4 rounded-sm border border-dashed p-4"
     >
       <div>
-        Count: {count}
+        Count:&nbsp;{count}
         {pending ? " (pending)" : ""}
       </div>
       <button

@@ -8,6 +8,5 @@
     "jsx": "react-jsx",
     "noEmit": true,
     "skipLibCheck": true,
-    "allowImportingTsExtensions": true,
   },
 }
