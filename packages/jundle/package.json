@@ -1,10 +1,10 @@
 {
   "name": "jundle",
   "version": "0.0.0",
-  "type": "module",
   "bin": {
     "jundle": "./cli.js"
   },
+  "type": "module",
   "exports": {
     ".": {
       "types": "./dist/types/mod.d.ts",
@@ -32,8 +32,8 @@
   "optionalDependencies": {
     "@jundle/darwin-arm64": "workspace:*",
     "@jundle/darwin-x64": "workspace:*",
-    "@jundle/linux-x64": "workspace:*",
     "@jundle/linux-arm64": "workspace:*",
+    "@jundle/linux-x64": "workspace:*",
     "@jundle/win32-x64": "workspace:*"
   }
 }

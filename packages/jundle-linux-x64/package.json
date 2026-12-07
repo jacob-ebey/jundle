@@ -1,9 +1,15 @@
 {
   "name": "@jundle/linux-x64",
   "version": "0.0.0",
-  "os": ["linux"],
-  "cpu": ["x64"],
-  "files": ["jundle"],
+  "files": [
+    "jundle"
+  ],
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "x64"
+  ],
   "exports": {
     "./jundle": "./jundle",
     "./package.json": "./package.json"

@@ -37,7 +37,10 @@ function bundleManifest(result, bundle = "main") {
 }
 
 function readAsset(root, result, asset, bundle = "main") {
-  return fs.readFileSync(path.join(root, bundleManifest(result, bundle).outDir, asset.file), "utf8");
+  return fs.readFileSync(
+    path.join(root, bundleManifest(result, bundle).outDir, asset.file),
+    "utf8",
+  );
 }
 
 function importEntry(root, result, bundle = "main") {
@@ -87,8 +90,7 @@ test("bare package CSS import resolves through the package style field", async (
 test("CSS module namespace import exposes scoped class names", async (t) => {
   // Arrange
   const root = makeProject(t, {
-    "src/index.js":
-      'import * as styles from "./styles.module.css";\nexport const out = styles;\n',
+    "src/index.js": 'import * as styles from "./styles.module.css";\nexport const out = styles;\n',
     "src/styles.module.css": ".box { color: red; }\n",
   });
 
@@ -221,10 +223,7 @@ test("local url() references emit a fingerprinted asset and are rewritten", asyn
 
   // Assert
   assert.ok(match, css);
-  const emitted = fs.readFileSync(
-    path.join(root, bundleManifest(result).outDir, match[1]),
-    "utf8",
-  );
+  const emitted = fs.readFileSync(path.join(root, bundleManifest(result).outDir, match[1]), "utf8");
   assert.equal(emitted, "PNGDATA");
 });
 
@@ -234,8 +233,8 @@ test("external url() references are left untouched", async (t) => {
     "src/index.js": 'import "./main.css";\nexport const out = "ran";\n',
     "src/main.css":
       '.a { background: url("https://example.com/a.png"); }\n' +
-      '.b { background: url(data:image/png;base64,AAAA); }\n' +
-      '.c { background: url(//example.com/c.png); }\n',
+      ".b { background: url(data:image/png;base64,AAAA); }\n" +
+      ".c { background: url(//example.com/c.png); }\n",
   });
 
   // Act
@@ -369,9 +368,15 @@ test("React style preinit runs on server-entry and client transforms", async (t)
   assert.deepEqual(serverCalls.map(([href]) => href).sort(), assetFiles);
   assert.ok(serverCalls.every(([, precedence]) => precedence === "default"));
   const counterAsset = `/${browser.cssAssets.find((asset) => asset.id.includes("counter.module.css")).file}`;
-  assert.deepEqual(clientCalls.map(([href]) => href), [counterAsset]);
+  assert.deepEqual(
+    clientCalls.map(([href]) => href),
+    [counterAsset],
+  );
   assert.ok(clientCalls.every(([, precedence]) => precedence === "default"));
-  assert.deepEqual(ssrCalls.map(([href]) => href), [counterAsset]);
+  assert.deepEqual(
+    ssrCalls.map(([href]) => href),
+    [counterAsset],
+  );
   assert.ok(ssrCalls.every(([, precedence]) => precedence === "default"));
   const counterCss = readAsset(
     root,
@@ -496,8 +501,7 @@ test("CSS directly imported beside a server entry belongs to that server entry",
 test("global/local wrappers are stripped, nested pseudos inherit mode", async (t) => {
   // Arrange
   const root = makeProject(t, {
-    "src/index.js":
-      'import * as styles from "./styles.module.css";\nexport const out = styles;\n',
+    "src/index.js": 'import * as styles from "./styles.module.css";\nexport const out = styles;\n',
     "src/styles.module.css":
       ".local { color: red; }\n" +
       ":global(.reset) { margin: 0; }\n" +
@@ -537,8 +541,7 @@ test("global/local wrappers are stripped, nested pseudos inherit mode", async (t
 test("bare and block global/local switches scope by complex selector", async (t) => {
   // Arrange
   const root = makeProject(t, {
-    "src/index.js":
-      'import * as styles from "./styles.module.css";\nexport const out = styles;\n',
+    "src/index.js": 'import * as styles from "./styles.module.css";\nexport const out = styles;\n',
     "src/styles.module.css":
       ":global .a .b { color: red; }\n" +
       ".c { color: blue; }\n" +
@@ -564,15 +567,7 @@ test("bare and block global/local switches scope by complex selector", async (t)
 
   // Assert: .g is local again after the comma; .inner
   // inherits the global switch of its parent selector.
-  assert.deepEqual(Object.keys(entry.out).sort(), [
-    "c",
-    "e",
-    "g",
-    "i",
-    "k",
-    "nested",
-    "parent",
-  ]);
+  assert.deepEqual(Object.keys(entry.out).sort(), ["c", "e", "g", "i", "k", "nested", "parent"]);
   assert.ok(!/:global|:local/i.test(css), css);
   for (const globalClass of ["a", "b", "f", "h", "j", "upper-block", "child", "wrap", "inner"]) {
     assert.ok(css.includes(`.${globalClass}`), `${globalClass}: ${css}`);
@@ -586,8 +581,7 @@ test("bare and block global/local switches scope by complex selector", async (t)
 test("class-like text in strings, comments, and attributes is not a class", async (t) => {
   // Arrange
   const root = makeProject(t, {
-    "src/index.js":
-      'import * as styles from "./styles.module.css";\nexport const out = styles;\n',
+    "src/index.js": 'import * as styles from "./styles.module.css";\nexport const out = styles;\n',
     "src/styles.module.css":
       '[data-x=".phantom"] .real { color: red; }\n' +
       '[title=":global(.phantom2)"] .real2 { color: blue; }\n' +
@@ -603,14 +597,7 @@ test("class-like text in strings, comments, and attributes is not a class", asyn
   const css = readAsset(root, result, bundleManifest(result).cssAssets[0]);
 
   // Assert
-  assert.deepEqual(Object.keys(entry.out).sort(), [
-    "a",
-    "b",
-    "real",
-    "real2",
-    "real3",
-    "real4",
-  ]);
+  assert.deepEqual(Object.keys(entry.out).sort(), ["a", "b", "real", "real2", "real3", "real4"]);
   assert.ok(css.includes('[data-x=".phantom"]'), css);
   assert.ok(css.includes('[title=":global(.phantom2)"]'), css);
   assert.ok(css.includes('content:".phantom6 :global(.phantom7)"'), css);
@@ -619,8 +606,7 @@ test("class-like text in strings, comments, and attributes is not a class", asyn
 test("keyframes are scoped, exported, and animation references rewritten", async (t) => {
   // Arrange
   const root = makeProject(t, {
-    "src/index.js":
-      'import * as styles from "./styles.module.css";\nexport const out = styles;\n',
+    "src/index.js": 'import * as styles from "./styles.module.css";\nexport const out = styles;\n',
     "src/styles.module.css":
       ".box { animation: spin 1s ease infinite, fade 2s linear; }\n" +
       ".other { animation-name: spin, none, external; ANIMATION: pulse 1s; }\n" +
@@ -650,15 +636,10 @@ test("keyframes are scoped, exported, and animation references rewritten", async
   assert.ok(css.includes(`@-webkit-keyframes ${entry.out.fade}{`), css);
   assert.ok(css.includes(`@KEYFRAMES ${entry.out.pulse}{`), css);
   assert.ok(
-    css.includes(
-      `animation:${entry.out.spin} 1s ease infinite,${entry.out.fade} 2s linear`,
-    ),
+    css.includes(`animation:${entry.out.spin} 1s ease infinite,${entry.out.fade} 2s linear`),
     css,
   );
-  assert.ok(
-    css.includes(`animation-name:${entry.out.spin},none,external;`),
-    css,
-  );
+  assert.ok(css.includes(`animation-name:${entry.out.spin},none,external;`), css);
   assert.ok(css.includes(`ANIMATION:${entry.out.pulse} 1s`), css);
   // Global keyframes and references to them stay global; a
   // global rule's animation reference is not rewritten.
@@ -687,11 +668,7 @@ test("kebab and reserved classes are string-named exports, default is not export
   const css = readAsset(root, result, bundleManifest(result).cssAssets[0]);
 
   // Assert
-  assert.deepEqual(Object.keys(entry.out.styles).sort(), [
-    "--custom",
-    "class",
-    "foo-bar",
-  ]);
+  assert.deepEqual(Object.keys(entry.out.styles).sort(), ["--custom", "class", "foo-bar"]);
   assert.equal(entry.out.fooBar, entry.out.styles["foo-bar"]);
   assert.equal(entry.out.className, entry.out.styles["class"]);
   assert.ok(css.includes(`.${entry.out.fooBar}{color:red}`), css);
@@ -704,8 +681,7 @@ test("kebab and reserved classes are string-named exports, default is not export
 test("default import from a CSS module with a .default class still fails", async (t) => {
   // Arrange
   const root = makeProject(t, {
-    "src/index.js":
-      'import styles from "./styles.module.css";\nexport const out = styles;\n',
+    "src/index.js": 'import styles from "./styles.module.css";\nexport const out = styles;\n',
     "src/styles.module.css": ".default { color: green; }\n",
   });
 
@@ -716,8 +692,7 @@ test("default import from a CSS module with a .default class still fails", async
 test("CSS escapes decode in class names, @import, and url()", async (t) => {
   // Arrange
   const root = makeProject(t, {
-    "src/index.js":
-      'import * as styles from "./styles.module.css";\nexport const out = styles;\n',
+    "src/index.js": 'import * as styles from "./styles.module.css";\nexport const out = styles;\n',
     "src/styles.module.css":
       '@import "./ba\\73 e.css";\n' +
       ".foo\\:bar { color: red; }\n" +
@@ -730,9 +705,7 @@ test("CSS escapes decode in class names, @import, and url()", async (t) => {
   // Act
   const result = await buildMain(root);
   const entry = await importEntry(root, result);
-  const asset = bundleManifest(result).cssAssets.find((a) =>
-    a.id.includes("styles.module.css"),
-  );
+  const asset = bundleManifest(result).cssAssets.find((a) => a.id.includes("styles.module.css"));
   const css = readAsset(root, result, asset);
 
   // Assert
@@ -748,19 +721,15 @@ test("CSS escapes decode in class names, @import, and url()", async (t) => {
 test("BOM before @import is handled and not emitted mid-asset", async (t) => {
   // Arrange
   const root = makeProject(t, {
-    "src/index.js":
-      'import * as styles from "./styles.module.css";\nexport const out = styles;\n',
-    "src/styles.module.css":
-      "\uFEFF@import \"./base.css\";\n.box { color: red; }\n",
+    "src/index.js": 'import * as styles from "./styles.module.css";\nexport const out = styles;\n',
+    "src/styles.module.css": '\uFEFF@import "./base.css";\n.box { color: red; }\n',
     "src/base.css": ".base { color: blue; }\n",
   });
 
   // Act
   const result = await buildMain(root);
   const entry = await importEntry(root, result);
-  const asset = bundleManifest(result).cssAssets.find((a) =>
-    a.id.includes("styles.module.css"),
-  );
+  const asset = bundleManifest(result).cssAssets.find((a) => a.id.includes("styles.module.css"));
   const css = readAsset(root, result, asset);
 
   // Assert
@@ -786,20 +755,12 @@ test("@import layer, supports, and media conditions nest in order", async (t) =>
 
   // Act
   const result = await buildMain(root);
-  const asset = bundleManifest(result).cssAssets.find((a) =>
-    a.id.includes("src/main.css"),
-  );
+  const asset = bundleManifest(result).cssAssets.find((a) => a.id.includes("src/main.css"));
   const css = readAsset(root, result, asset);
 
   // Assert
-  assert.match(
-    css,
-    /@layer base\{@supports \(display:grid\)\{@media screen\{\.a\{color:red\}/,
-  );
-  assert.match(
-    css,
-    /@layer\{@supports \(display:flex\)\{\.b\{color:blue\}/,
-  );
+  assert.match(css, /@layer base\{@supports \(display:grid\)\{@media screen\{\.a\{color:red\}/);
+  assert.match(css, /@layer\{@supports \(display:flex\)\{\.b\{color:blue\}/);
   assert.match(
     css,
     /@layer utilities\{@supports \(display:block\)\{@media print\{\.c\{color:green\}/,
@@ -823,9 +784,7 @@ test("duplicate @import dedupes by condition, keeping cascade position", async (
 
   // Act
   const result = await buildMain(root);
-  const asset = bundleManifest(result).cssAssets.find((a) =>
-    a.id.includes("src/main.css"),
-  );
+  const asset = bundleManifest(result).cssAssets.find((a) => a.id.includes("src/main.css"));
   const css = readAsset(root, result, asset);
 
   // Assert: the unconditional .a appears once, after .b

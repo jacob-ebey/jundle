@@ -34,9 +34,7 @@ export function reactActions() {
   });
 }
 
-export function reactRenderer(
-  Layout?: React.ComponentType<{ children?: React.ReactNode }>,
-) {
+export function reactRenderer(Layout?: React.ComponentType<{ children?: React.ReactNode }>) {
   return createMiddleware<{
     Variables: {
       callActionResult?: CallActionResult;

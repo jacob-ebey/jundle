@@ -15,6 +15,7 @@ blindly.
 default on) → chunk → emit. Returns `{graph, chunks, manifest}`.
 
 Config resolution:
+
 - Plugins filtered to non-null objects; each plugin's `config` hook runs
   in order, result replaces config if truthy.
 - `root` defaults to cwd. `clientBundle` default `"browser"`,
@@ -34,6 +35,7 @@ Config resolution:
   `moduleSideEffects`; otherwise enabled.
 
 Resolution context (per bundle root + per environment):
+
 - Default conditions: node `["node","import","default"]`, cloudflare
   `["workerd","import","default"]`, else `["import","default"]`.
   A `"..."` condition expands to the platform defaults in place.
@@ -137,6 +139,7 @@ chain ancestors → return key immediately (cycle back-edge, edge still
 recorded by caller; ESM cycles legal). Else cached/shared build.
 
 Load order per module:
+
 1. context.load.
 2. Parse module/commonjs content (analyze, module, no parens, no
    semantic errors); AST content passes through.
@@ -155,6 +158,7 @@ generated local `__jundle_ns_export_<n>` for non-identifier exported,
 skips type-only) — both always run, dirty ORed.
 
 Directive scan (top-level, sequential, first routing directive wins):
+
 - `"use client-entry"`: non-client bundle → load in client bundle
   (env undefined), addEntry there, install client-entry reference node
   here, return. Client bundle → strip, continue.

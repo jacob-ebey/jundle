@@ -79,8 +79,7 @@ const permSkip =
   process.platform === "win32" || process.getuid?.() === 0
     ? "POSIX permissions (skipped on win32/root)"
     : false;
-const symlinkSkip =
-  process.platform === "win32" ? "POSIX symlinks (skipped on win32)" : false;
+const symlinkSkip = process.platform === "win32" ? "POSIX symlinks (skipped on win32)" : false;
 
 function permTest(name, fn) {
   test(name, { skip: permSkip }, fn);
@@ -176,8 +175,7 @@ test("unexported package subpaths fail with a detailed error", async (t) => {
   // Arrange
   const root = makeProject(t, {
     "src/index.js": 'import { x } from "pkg/loose";\nexport const out = x;\n',
-    "node_modules/pkg/package.json":
-      '{"name":"pkg","type":"module","exports":{".":"./index.js"}}',
+    "node_modules/pkg/package.json": '{"name":"pkg","type":"module","exports":{".":"./index.js"}}',
     "node_modules/pkg/index.js": "export const x = 1;\n",
     "node_modules/pkg/loose.js": "export const x = 2;\n",
   });
@@ -187,7 +185,7 @@ test("unexported package subpaths fail with a detailed error", async (t) => {
     message:
       'src/index.js:1:19: Failed to resolve "pkg/loose" from "src/index.js": ' +
       '"./loose" is not exported from package "pkg" under conditions ' +
-      "[node, import, default] (see \"exports\" in node_modules/pkg/package.json).",
+      '[node, import, default] (see "exports" in node_modules/pkg/package.json).',
   });
 });
 
@@ -213,8 +211,7 @@ test("imports field resolves internal specifiers and patterns", async (t) => {
 test("a package can import itself by name through its exports", async (t) => {
   // Arrange
   const root = makeProject(t, {
-    "package.json":
-      '{"name":"rootpkg","type":"module","exports":{".":"./src/self.js"}}',
+    "package.json": '{"name":"rootpkg","type":"module","exports":{".":"./src/self.js"}}',
     "src/index.js": 'import { value } from "rootpkg";\nexport const out = value;\n',
     "src/self.js": 'export const value = "self";\n',
   });
@@ -292,7 +289,7 @@ test("alias config rewrites prefix and exact requests", async (t) => {
 
   // Act
   const result = await buildMain(root, {
-    alias: { "@": "./src", "exact$": "./src/exact.js" },
+    alias: { "@": "./src", exact$: "./src/exact.js" },
   });
   const entry = await importEntry(root, result);
 
@@ -339,7 +336,7 @@ test("exact alias wins over a prefix alias listed before it", async (t) => {
 
   // Act
   const result = await buildMain(root, {
-    alias: { thing: "./src/prefix", "thing$": "./src/exact.js" },
+    alias: { thing: "./src/prefix", thing$: "./src/exact.js" },
   });
   const entry = await importEntry(root, result);
 
@@ -379,7 +376,7 @@ test("exact aliases chain through bare targets", async (t) => {
 
   // Act
   const result = await buildMain(root, {
-    alias: { "first$": "second", "second$": "./src/final.js" },
+    alias: { first$: "second", second$: "./src/final.js" },
   });
   const entry = await importEntry(root, result);
 
@@ -395,7 +392,7 @@ test("exact alias loops are a detailed error", async (t) => {
 
   // Act / Assert
   await assert.rejects(
-    buildMain(root, { alias: { "first$": "second", "second$": "first" } }),
+    buildMain(root, { alias: { first$: "second", second$: "first" } }),
     /too many alias\/imports redirects/,
   );
 });
@@ -409,7 +406,7 @@ test("exact alias accepts an absolute target", async (t) => {
 
   // Act
   const result = await buildMain(root, {
-    alias: { "abs$": path.join(root, "src/abs.js") },
+    alias: { abs$: path.join(root, "src/abs.js") },
   });
   const entry = await importEntry(root, result);
 
@@ -441,11 +438,7 @@ test("symlinked modules canonicalize to one module identity", async (t) => {
       'import { a } from "./link/thing.js";\nimport { b } from "./real/thing.js";\nexport const out = [a, b];\n',
     "src/real/thing.js": 'export const a = "thing";\nexport const b = "thing";\n',
   });
-  fs.symlinkSync(
-    path.join(root, "src/real"),
-    path.join(root, "src/link"),
-    "junction",
-  );
+  fs.symlinkSync(path.join(root, "src/real"), path.join(root, "src/link"), "junction");
 
   // Act
   const result = await buildMain(root);
@@ -453,18 +446,14 @@ test("symlinked modules canonicalize to one module identity", async (t) => {
 
   // Assert
   assert.deepEqual(entry.out, ["thing", "thing"]);
-  assert.deepEqual(entryChunk(result).modules, [
-    "main::src/index.js",
-    "main::src/real/thing.js",
-  ]);
+  assert.deepEqual(entryChunk(result).modules, ["main::src/index.js", "main::src/real/thing.js"]);
 });
 
 test("module type comes from the nearest package.json type", async (t) => {
   // Arrange
   const root = makeProject(t, {
     "src/index.js": 'import { answer } from "cjspkg";\nexport const out = answer;\n',
-    "node_modules/cjspkg/package.json":
-      '{"name":"cjspkg","type":"commonjs","main":"index.js"}',
+    "node_modules/cjspkg/package.json": '{"name":"cjspkg","type":"commonjs","main":"index.js"}',
     "node_modules/cjspkg/index.js": "exports.answer = 42;\n",
   });
 
@@ -525,8 +514,7 @@ test("NODE_PATH directories are searched for packages", async (t) => {
   // Arrange
   const root = makeProject(t, {
     "src/index.js": 'import { value } from "vendored";\nexport const out = value;\n',
-    "vendor/vendored/package.json":
-      '{"name":"vendored","type":"module","main":"index.js"}',
+    "vendor/vendored/package.json": '{"name":"vendored","type":"module","main":"index.js"}',
     "vendor/vendored/index.js": 'export const value = "vendored";\n',
   });
   const previous = process.env.NODE_PATH;
@@ -547,8 +535,7 @@ test("NODE_PATH directories are searched for packages", async (t) => {
 test("tsconfig paths wildcard resolves against baseUrl", async (t) => {
   // Arrange
   const root = makeProject(t, {
-    "tsconfig.json":
-      '{"compilerOptions":{"baseUrl":".","paths":{"@/*":["./src/*"]}}}',
+    "tsconfig.json": '{"compilerOptions":{"baseUrl":".","paths":{"@/*":["./src/*"]}}}',
     "src/index.js": 'import { msg } from "@/msg";\nexport const out = msg;\n',
     "src/msg.js": 'export const msg = "from-paths";\n',
   });
@@ -566,8 +553,7 @@ test("tsconfig paths exact pattern beats a wildcard pattern", async (t) => {
   const root = makeProject(t, {
     "tsconfig.json":
       '{"compilerOptions":{"baseUrl":".","paths":{"@/*":["./src/*"],"@/special":["./src/exact.js"]}}}',
-    "src/index.js":
-      'import { msg } from "@/special";\nexport const out = msg;\n',
+    "src/index.js": 'import { msg } from "@/special";\nexport const out = msg;\n',
     "src/special.js": 'export const msg = "wildcard";\n',
     "src/exact.js": 'export const msg = "exact";\n',
   });
@@ -585,8 +571,7 @@ test("tsconfig paths longest wildcard prefix wins", async (t) => {
   const root = makeProject(t, {
     "tsconfig.json":
       '{"compilerOptions":{"baseUrl":".","paths":{"@/*":["./src/*"],"@/lib/*":["./vendor/*"]}}}',
-    "src/index.js":
-      'import { msg } from "@/lib/thing.js";\nexport const out = msg;\n',
+    "src/index.js": 'import { msg } from "@/lib/thing.js";\nexport const out = msg;\n',
     "src/lib/thing.js": 'export const msg = "src";\n',
     "vendor/thing.js": 'export const msg = "vendor";\n',
   });
@@ -604,8 +589,7 @@ test("tsconfig paths substitutions are tried in order", async (t) => {
   const root = makeProject(t, {
     "tsconfig.json":
       '{"compilerOptions":{"baseUrl":".","paths":{"@/*":["./missing/*","./src/*"]}}}',
-    "src/index.js":
-      'import { msg } from "@/msg.js";\nexport const out = msg;\n',
+    "src/index.js": 'import { msg } from "@/msg.js";\nexport const out = msg;\n',
     "src/msg.js": 'export const msg = "second-substitution";\n',
   });
 
@@ -621,8 +605,7 @@ test("tsconfig paths without baseUrl resolve relative to the tsconfig", async (t
   // Arrange
   const root = makeProject(t, {
     "tsconfig.json": '{"compilerOptions":{"paths":{"@/*":["./src/*"]}}}',
-    "src/index.js":
-      'import { msg } from "@/msg.js";\nexport const out = msg;\n',
+    "src/index.js": 'import { msg } from "@/msg.js";\nexport const out = msg;\n',
     "src/msg.js": 'export const msg = "no-base-url";\n',
   });
 
@@ -637,11 +620,9 @@ test("tsconfig paths without baseUrl resolve relative to the tsconfig", async (t
 test("tsconfig paths fall through to node_modules when the file is missing", async (t) => {
   // Arrange
   const root = makeProject(t, {
-    "tsconfig.json":
-      '{"compilerOptions":{"baseUrl":".","paths":{"pkg":["./src/pkg.js"]}}}',
+    "tsconfig.json": '{"compilerOptions":{"baseUrl":".","paths":{"pkg":["./src/pkg.js"]}}}',
     "src/index.js": 'import { msg } from "pkg";\nexport const out = msg;\n',
-    "node_modules/pkg/package.json":
-      '{"name":"pkg","type":"module","main":"index.js"}',
+    "node_modules/pkg/package.json": '{"name":"pkg","type":"module","main":"index.js"}',
     "node_modules/pkg/index.js": 'export const msg = "node-modules";\n',
   });
 
@@ -656,10 +637,8 @@ test("tsconfig paths fall through to node_modules when the file is missing", asy
 test("tsconfig paths take precedence over alias config", async (t) => {
   // Arrange
   const root = makeProject(t, {
-    "tsconfig.json":
-      '{"compilerOptions":{"baseUrl":".","paths":{"@/*":["./src/*"]}}}',
-    "src/index.js":
-      'import { msg } from "@/msg.js";\nexport const out = msg;\n',
+    "tsconfig.json": '{"compilerOptions":{"baseUrl":".","paths":{"@/*":["./src/*"]}}}',
+    "src/index.js": 'import { msg } from "@/msg.js";\nexport const out = msg;\n',
     "src/msg.js": 'export const msg = "paths";\n',
     "other/msg.js": 'export const msg = "alias";\n',
   });
@@ -692,10 +671,8 @@ test("tsconfig paths are inherited through extends", async (t) => {
   // Arrange
   const root = makeProject(t, {
     "tsconfig.json": '{"extends":"./config/tsconfig.base.json"}',
-    "config/tsconfig.base.json":
-      '{"compilerOptions":{"baseUrl":"..","paths":{"@/*":["./src/*"]}}}',
-    "src/index.js":
-      'import { msg } from "@/msg.js";\nexport const out = msg;\n',
+    "config/tsconfig.base.json": '{"compilerOptions":{"baseUrl":"..","paths":{"@/*":["./src/*"]}}}',
+    "src/index.js": 'import { msg } from "@/msg.js";\nexport const out = msg;\n',
     "src/msg.js": 'export const msg = "inherited";\n',
   });
 
@@ -710,10 +687,8 @@ test("tsconfig paths are inherited through extends", async (t) => {
 test("tsconfig paths do not apply to relative imports", async (t) => {
   // Arrange
   const root = makeProject(t, {
-    "tsconfig.json":
-      '{"compilerOptions":{"baseUrl":".","paths":{"./msg.js":["./src/other.js"]}}}',
-    "src/index.js":
-      'import { msg } from "./msg.js";\nexport const out = msg;\n',
+    "tsconfig.json": '{"compilerOptions":{"baseUrl":".","paths":{"./msg.js":["./src/other.js"]}}}',
+    "src/index.js": 'import { msg } from "./msg.js";\nexport const out = msg;\n',
     "src/msg.js": 'export const msg = "relative";\n',
     "src/other.js": 'export const msg = "paths";\n',
   });
@@ -738,8 +713,7 @@ test("browser object map remaps bare specifiers, false is an empty module", asyn
       'import { format } from "util";\n' +
       "export const out = { fsDefault, fsNs, readFileSync, join, format };\n",
     "src/path-shim.js": 'export const join = "path-shim";\n',
-    "node_modules/util-shim/package.json":
-      '{"name":"util-shim","type":"module","main":"index.js"}',
+    "node_modules/util-shim/package.json": '{"name":"util-shim","type":"module","main":"index.js"}',
     "node_modules/util-shim/index.js": 'export const format = "util-shim";\n',
   });
 
@@ -761,13 +735,9 @@ test("browser object map remaps bare specifiers, false is an empty module", asyn
   // namespace is exactly { default }.
   const dynamicRoot = makeProject(t, {
     "package.json": '{"type":"module","browser":{"fs":false}}',
-    "src/index.js":
-      'export async function loadFs() { return import("fs"); }\n',
+    "src/index.js": 'export async function loadFs() { return import("fs"); }\n',
   });
-  const dynamicEntry = await importEntry(
-    dynamicRoot,
-    await buildBrowser(dynamicRoot),
-  );
+  const dynamicEntry = await importEntry(dynamicRoot, await buildBrowser(dynamicRoot));
   const dynamic = await dynamicEntry.loadFs();
   assert.deepEqual(Object.keys(dynamic), ["default"]);
   assert.deepEqual(dynamic.default, {});
@@ -783,11 +753,9 @@ test("browser object map applies from the importer's package scope", async (t) =
     "node_modules/pkg/index.js":
       'import { value } from "./lib/inner.js";\nexport const out = value;\n',
     "node_modules/pkg/lib/inner.js":
-      'import fs from "fs";\nimport { dep } from "dep";\n' +
-      "export const value = [fs, dep];\n",
+      'import fs from "fs";\nimport { dep } from "dep";\n' + "export const value = [fs, dep];\n",
     "node_modules/pkg/shim.js": 'export const dep = "pkg-shim";\n',
-    "node_modules/dep/package.json":
-      '{"name":"dep","type":"module","main":"index.js"}',
+    "node_modules/dep/package.json": '{"name":"dep","type":"module","main":"index.js"}',
     "node_modules/dep/index.js": 'export const dep = "real-dep";\n',
   });
 
@@ -821,11 +789,9 @@ test("browser object map relative keys remap resolved files", async (t) => {
       '"browser":{"./feature":"./feature-browser.js","./lib":"./lib/browser-index.js"}}',
     "node_modules/pkg2/index.js": 'export const main = "pkg2";\n',
     "node_modules/pkg2/feature.js": 'export const feature = "feature-server";\n',
-    "node_modules/pkg2/feature-browser.js":
-      'export const feature = "feature-browser";\n',
+    "node_modules/pkg2/feature-browser.js": 'export const feature = "feature-browser";\n',
     "node_modules/pkg2/lib/index.js": 'export const lib = "lib-server";\n',
-    "node_modules/pkg2/lib/browser-index.js":
-      'export const lib = "lib-browser";\n',
+    "node_modules/pkg2/lib/browser-index.js": 'export const lib = "lib-browser";\n',
   });
 
   // Act
@@ -848,8 +814,7 @@ test("node platform ignores the browser object map", async (t) => {
     "src/index.js":
       'import { value } from "mydep";\nimport { where } from "pkg";\n' +
       "export const out = [value, where];\n",
-    "node_modules/mydep/package.json":
-      '{"name":"mydep","type":"module","main":"index.js"}',
+    "node_modules/mydep/package.json": '{"name":"mydep","type":"module","main":"index.js"}',
     "node_modules/mydep/index.js": 'export const value = "real-mydep";\n',
     "node_modules/pkg/package.json":
       '{"name":"pkg","type":"module","main":"server.js","browser":{"./server.js":"./browser.js"}}',
@@ -881,10 +846,7 @@ test("string browser field is a default main field on browser platform", async (
   const explicitRoot = makeProject(t, files);
 
   // Act
-  const browserEntry = await importEntry(
-    browserRoot,
-    await buildBrowser(browserRoot),
-  );
+  const browserEntry = await importEntry(browserRoot, await buildBrowser(browserRoot));
   const nodeEntry = await importEntry(nodeRoot, await buildMain(nodeRoot));
   const explicitEntry = await importEntry(
     explicitRoot,
@@ -903,21 +865,18 @@ test("browser map duplicate keys keep the last value in both extraction paths", 
   // fallback. Both must agree: last duplicate wins.
   const root = makeProject(t, {
     "src/index.js":
-      'import { a } from "pkg-a";\nimport { b } from "pkg-b";\n' +
-      "export const out = [a, b];\n",
+      'import { a } from "pkg-a";\nimport { b } from "pkg-b";\n' + "export const out = [a, b];\n",
     "node_modules/pkg-a/package.json":
       '{"name":"pkg-a","type":"module","main":"index.js",' +
       '"browser":{"thing":"./first.js","thing":"./second.js"}}',
-    "node_modules/pkg-a/index.js":
-      'import { value } from "thing";\nexport const a = value;\n',
+    "node_modules/pkg-a/index.js": 'import { value } from "thing";\nexport const a = value;\n',
     "node_modules/pkg-a/first.js": 'export const value = "first";\n',
     "node_modules/pkg-a/second.js": 'export const value = "second";\n',
     "node_modules/pkg-b/package.json":
       '{"name":"pkg-b","name":"pkg-b","type":"module","main":"index.js",' +
       '"browser":{"thing":"./first.js"},' +
       '"browser":{"thing":"./first.js","thing":"./second.js"}}',
-    "node_modules/pkg-b/index.js":
-      'import { value } from "thing";\nexport const b = value;\n',
+    "node_modules/pkg-b/index.js": 'import { value } from "thing";\nexport const b = value;\n',
     "node_modules/pkg-b/first.js": 'export const value = "first";\n',
     "node_modules/pkg-b/second.js": 'export const value = "second";\n',
   });
@@ -933,8 +892,7 @@ test("browser map duplicate keys keep the last value in both extraction paths", 
 test("browser map bare remaps chain and loops are depth-capped", async (t) => {
   // Arrange
   const chain = makeProject(t, {
-    "package.json":
-      '{"type":"module","browser":{"a":"b","b":"./src/shim.js"}}',
+    "package.json": '{"type":"module","browser":{"a":"b","b":"./src/shim.js"}}',
     "src/index.js": 'import { value } from "a";\nexport const out = value;\n',
     "src/shim.js": 'export const value = "chained";\n',
   });
@@ -954,19 +912,14 @@ test("browser map bare remaps chain and loops are depth-capped", async (t) => {
   const entry = await importEntry(chain, await buildBrowser(chain));
   assert.equal(entry.out, "chained");
   await assert.rejects(buildBrowser(loop), /too many browser field redirects/);
-  await assert.rejects(
-    buildBrowser(relativeLoop),
-    /too many browser field redirects/,
-  );
+  await assert.rejects(buildBrowser(relativeLoop), /too many browser field redirects/);
 });
 
 test("alias and tsconfig paths take precedence over the browser map", async (t) => {
   // Arrange
   const root = makeProject(t, {
-    "package.json":
-      '{"type":"module","browser":{"aliased":false,"pathed":false}}',
-    "tsconfig.json":
-      '{"compilerOptions":{"baseUrl":".","paths":{"pathed":["./src/pathed.js"]}}}',
+    "package.json": '{"type":"module","browser":{"aliased":false,"pathed":false}}',
+    "tsconfig.json": '{"compilerOptions":{"baseUrl":".","paths":{"pathed":["./src/pathed.js"]}}}',
     "src/index.js":
       'import { a } from "aliased";\nimport { b } from "pathed";\n' +
       "export const out = [a, b];\n",
@@ -987,8 +940,7 @@ test("alias and tsconfig paths take precedence over the browser map", async (t) 
 test("browser map remap to a missing file fails with a detailed error", async (t) => {
   // Arrange
   const root = makeProject(t, {
-    "package.json":
-      '{"type":"module","browser":{"thing":"./src/missing.js"}}',
+    "package.json": '{"type":"module","browser":{"thing":"./src/missing.js"}}',
     "src/index.js": 'import { value } from "thing";\nexport const out = value;\n',
   });
 
@@ -1009,8 +961,7 @@ test("empty module named re-export and cross-chunk import are undefined", async 
       'export { readFileSync } from "fs";\n' +
       'export async function load() { return (await import("./lazy.js")).out; }\n',
     "src/lazy.js":
-      'import fs, { readFileSync } from "fs";\n' +
-      "export const out = [fs, readFileSync];\n",
+      'import fs, { readFileSync } from "fs";\n' + "export const out = [fs, readFileSync];\n",
   });
 
   // Act
@@ -1033,31 +984,22 @@ permTest("unreadable nearer package.json fails instead of index or farther packa
   // Arrange: bare import with a valid farther package.
   const bareRoot = makeProject(t, {
     "src/index.js": 'import { value } from "pkg";\nexport const out = value;\n',
-    "src/node_modules/pkg/package.json":
-      '{"name":"pkg","type":"module","main":"index.js"}',
+    "src/node_modules/pkg/package.json": '{"name":"pkg","type":"module","main":"index.js"}',
     "src/node_modules/pkg/index.js": 'export const value = "nearer";\n',
-    "node_modules/pkg/package.json":
-      '{"name":"pkg","type":"module","main":"index.js"}',
+    "node_modules/pkg/package.json": '{"name":"pkg","type":"module","main":"index.js"}',
     "node_modules/pkg/index.js": 'export const value = "farther";\n',
   });
 
   // Act / Assert: EACCES is not absence, so neither the
   // index nor the farther package is used.
   await withChmod(path.join(dirRoot, "src/pkg/package.json"), 0o000, 0o644, () =>
-    assert.rejects(
-      buildMain(dirRoot),
-      /EACCES: permission denied, open 'src\/pkg\/package\.json'/,
-    ),
+    assert.rejects(buildMain(dirRoot), /EACCES: permission denied, open 'src\/pkg\/package\.json'/),
   );
-  await withChmod(
-    path.join(bareRoot, "src/node_modules/pkg/package.json"),
-    0o000,
-    0o644,
-    () =>
-      assert.rejects(
-        buildMain(bareRoot),
-        /EACCES: permission denied, open 'src\/node_modules\/pkg\/package\.json'/,
-      ),
+  await withChmod(path.join(bareRoot, "src/node_modules/pkg/package.json"), 0o000, 0o644, () =>
+    assert.rejects(
+      buildMain(bareRoot),
+      /EACCES: permission denied, open 'src\/node_modules\/pkg\/package\.json'/,
+    ),
   );
 });
 
@@ -1072,19 +1014,14 @@ permTest("unreadable type package.json fails instead of ancestor type", async (t
 
   // Act / Assert
   await withChmod(path.join(root, "src/package.json"), 0o000, 0o644, () =>
-    assert.rejects(
-      buildMain(root),
-      /EACCES: permission denied, open 'src\/package\.json'/,
-    ),
+    assert.rejects(buildMain(root), /EACCES: permission denied, open 'src\/package\.json'/),
   );
 });
 
 test("oversize package.json fails detailed instead of index fallback", async (t) => {
   // Arrange: valid JSON past the 16 MiB package.json limit.
   const oversize =
-    '{"name":"pkg","type":"module","main":"index.js","pad":"' +
-    "x".repeat(16 * 1024 * 1024) +
-    '"}';
+    '{"name":"pkg","type":"module","main":"index.js","pad":"' + "x".repeat(16 * 1024 * 1024) + '"}';
   const root = makeProject(t, {
     "src/index.js": 'import { value } from "pkg";\nexport const out = value;\n',
     "node_modules/pkg/package.json": oversize,
@@ -1134,17 +1071,14 @@ permTest("no-permission directory fails detailed instead of farther package", as
   // all; a valid farther pkg must not be used.
   const bareRoot = makeProject(t, {
     "src/index.js": 'import { value } from "pkg";\nexport const out = value;\n',
-    "src/node_modules/pkg/package.json":
-      '{"name":"pkg","type":"module","main":"index.js"}',
+    "src/node_modules/pkg/package.json": '{"name":"pkg","type":"module","main":"index.js"}',
     "src/node_modules/pkg/index.js": 'export const value = "nearer";\n',
-    "node_modules/pkg/package.json":
-      '{"name":"pkg","type":"module","main":"index.js"}',
+    "node_modules/pkg/package.json": '{"name":"pkg","type":"module","main":"index.js"}',
     "node_modules/pkg/index.js": 'export const value = "farther";\n',
   });
   // Arrange: relative import through a no-permission dir.
   const relRoot = makeProject(t, {
-    "src/index.js":
-      'import { value } from "./locked/thing.js";\nexport const out = value;\n',
+    "src/index.js": 'import { value } from "./locked/thing.js";\nexport const out = value;\n',
     "src/locked/thing.js": 'export const value = "thing";\n',
   });
 
@@ -1156,10 +1090,7 @@ permTest("no-permission directory fails detailed instead of farther package", as
     ),
   );
   await withChmod(path.join(relRoot, "src/locked"), 0o000, 0o755, () =>
-    assert.rejects(
-      buildMain(relRoot),
-      /EACCES: permission denied, stat 'src\/locked\/thing\.js'/,
-    ),
+    assert.rejects(buildMain(relRoot), /EACCES: permission denied, stat 'src\/locked\/thing\.js'/),
   );
 });
 
@@ -1180,8 +1111,7 @@ symlinkTest("symlink loop fails with ELOOP instead of missing", async (t) => {
 symlinkTest("dangling symlink is still missing", async (t) => {
   // Arrange
   const root = makeProject(t, {
-    "src/index.js":
-      'import { value } from "./dangling.js";\nexport const out = value;\n',
+    "src/index.js": 'import { value } from "./dangling.js";\nexport const out = value;\n',
   });
   fs.symlinkSync("gone.js", path.join(root, "src/dangling.js"));
 
@@ -1192,20 +1122,15 @@ symlinkTest("dangling symlink is still missing", async (t) => {
 test("missing and ENOTDIR imports are still missing", async (t) => {
   // Arrange
   const missingRoot = makeProject(t, {
-    "src/index.js":
-      'import { value } from "./missing.js";\nexport const out = value;\n',
+    "src/index.js": 'import { value } from "./missing.js";\nexport const out = value;\n',
   });
   const notDirRoot = makeProject(t, {
-    "src/index.js":
-      'import { value } from "./file.js/thing.js";\nexport const out = value;\n',
+    "src/index.js": 'import { value } from "./file.js/thing.js";\nexport const out = value;\n',
     "src/file.js": 'export const value = "file";\n',
   });
 
   // Act / Assert
-  await assert.rejects(
-    buildMain(missingRoot),
-    /no such file or directory: src\/missing\.js/,
-  );
+  await assert.rejects(buildMain(missingRoot), /no such file or directory: src\/missing\.js/);
   await assert.rejects(
     buildMain(notDirRoot),
     /no such file or directory: src\/file\.js\/thing\.js/,
@@ -1221,20 +1146,16 @@ permTest("nearer success does not surface farther candidate errors", async (t) =
   // success.
   const pkgRoot = makeProject(t, {
     "src/index.js": 'import { value } from "pkg";\nexport const out = value;\n',
-    "src/node_modules/pkg/package.json":
-      '{"name":"pkg","type":"module","main":"index.js"}',
+    "src/node_modules/pkg/package.json": '{"name":"pkg","type":"module","main":"index.js"}',
     "src/node_modules/pkg/index.js": 'export const value = "nearer";\n',
-    "node_modules/pkg/package.json":
-      '{"name":"pkg","type":"module","main":"index.js"}',
+    "node_modules/pkg/package.json": '{"name":"pkg","type":"module","main":"index.js"}',
     "node_modules/pkg/index.js": 'export const value = "farther";\n',
   });
   const statRoot = makeProject(t, {
     "src/index.js": 'import { value } from "pkg";\nexport const out = value;\n',
-    "src/node_modules/pkg/package.json":
-      '{"name":"pkg","type":"module","main":"index.js"}',
+    "src/node_modules/pkg/package.json": '{"name":"pkg","type":"module","main":"index.js"}',
     "src/node_modules/pkg/index.js": 'export const value = "nearer";\n',
-    "node_modules/pkg/package.json":
-      '{"name":"pkg","type":"module","main":"index.js"}',
+    "node_modules/pkg/package.json": '{"name":"pkg","type":"module","main":"index.js"}',
     "node_modules/pkg/index.js": 'export const value = "farther";\n',
   });
 
@@ -1245,11 +1166,8 @@ permTest("nearer success does not surface farther candidate errors", async (t) =
     0o644,
     async () => importEntry(pkgRoot, await buildMain(pkgRoot)),
   );
-  const statEntry = await withChmod(
-    path.join(statRoot, "node_modules"),
-    0o000,
-    0o755,
-    async () => importEntry(statRoot, await buildMain(statRoot)),
+  const statEntry = await withChmod(path.join(statRoot, "node_modules"), 0o000, 0o755, async () =>
+    importEntry(statRoot, await buildMain(statRoot)),
   );
 
   // Assert
@@ -1262,25 +1180,20 @@ permTest("deferred candidate stat error surfaces when the walk reaches it", asyn
   // be stat-ed because node_modules has no permissions.
   const root = makeProject(t, {
     "src/index.js": 'import { value } from "pkg";\nexport const out = value;\n',
-    "node_modules/pkg/package.json":
-      '{"name":"pkg","type":"module","main":"index.js"}',
+    "node_modules/pkg/package.json": '{"name":"pkg","type":"module","main":"index.js"}',
     "node_modules/pkg/index.js": 'export const value = "farther";\n',
   });
 
   // Act / Assert: detailed EACCES, not "cannot find package".
   await withChmod(path.join(root, "node_modules"), 0o000, 0o755, () =>
-    assert.rejects(
-      buildMain(root),
-      /EACCES: permission denied, stat 'node_modules\/pkg'/,
-    ),
+    assert.rejects(buildMain(root), /EACCES: permission denied, stat 'node_modules\/pkg'/),
   );
 });
 
 permTest("unreadable module file fails with a detailed load error", async (t) => {
   // Arrange
   const root = makeProject(t, {
-    "src/index.js":
-      'import { value } from "./secret.js";\nexport const out = value;\n',
+    "src/index.js": 'import { value } from "./secret.js";\nexport const out = value;\n',
     "src/secret.js": 'export const value = "secret";\n',
   });
 

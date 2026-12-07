@@ -36,6 +36,11 @@
   "scripts": {
     "build": "tsc"
   },
+  "dependencies": {
+    "client-only": "catalog:",
+    "react-error-boundary": "catalog:",
+    "react-server-dom-jundle": "workspace:"
+  },
   "devDependencies": {
     "@tsconfig/node-ts": "catalog:",
     "@tsconfig/node26": "catalog:",
@@ -45,11 +50,6 @@
     "jundle": "workspace:",
     "navigation-api-types": "catalog:",
     "typescript": "catalog:"
-  },
-  "dependencies": {
-    "client-only": "catalog:",
-    "react-error-boundary": "catalog:",
-    "react-server-dom-jundle": "workspace:"
   },
   "peerDependencies": {
     "hono": "catalog:",

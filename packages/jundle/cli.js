@@ -23,11 +23,7 @@ const { values } = parseArgs({
   },
 });
 
-if (
-  values.mode !== undefined &&
-  values.mode !== "development" &&
-  values.mode !== "production"
-) {
+if (values.mode !== undefined && values.mode !== "development" && values.mode !== "production") {
   console.error(
     `Invalid --mode ${JSON.stringify(values.mode)}: expected "development" or "production".`,
   );

@@ -124,7 +124,7 @@ test("arbitrary and dynamic CJS export shapes are detailed build errors", async 
       /has a setter, which cannot be converted/,
     ],
     [
-      'const name = globalThis.name;\nexports[name] = 1;\n',
+      "const name = globalThis.name;\nexports[name] = 1;\n",
       /assignment to exports\[<computed>\] has a dynamic export name/,
     ],
     [
@@ -249,7 +249,8 @@ test("chained whole assignments and re-aliasing keep exports live", async (t) =>
       "  typeof realiasDef, realiasFoo, realiasDef.foo, moduleEqFoo,\n" +
       "  chainedPlainFoo, chainedReqFoo, chainedReqDef.foo];\n",
     "src/chained.cjs": "module.exports = exports = function () {};\nexports.foo = 1;\n",
-    "src/realias.cjs": "module.exports = function () {};\nexports = module.exports;\nexports.foo = 2;\n",
+    "src/realias.cjs":
+      "module.exports = function () {};\nexports = module.exports;\nexports.foo = 2;\n",
     "src/module-eq-exports.cjs": "exports = { foo: 3 };\nmodule.exports = exports;\n",
     "src/chained-plain.cjs": "module.exports = exports = { foo: 4 };\n",
     "src/chained-require.cjs": 'module.exports = exports = require("./dep.cjs");\n',
@@ -300,7 +301,8 @@ test("dead alias reads see the diverged object, not the final exports", async (t
 
 test("shadowed exports parameter is not converted", async (t) => {
   const root = makeProject(t, {
-    "src/index.js": 'import { foo, out as libOut } from "./lib.cjs";\nexport const out = [foo, libOut];\n',
+    "src/index.js":
+      'import { foo, out as libOut } from "./lib.cjs";\nexport const out = [foo, libOut];\n',
     "src/lib.cjs":
       "exports.foo = 1;\n" +
       "function g(exports) { exports.foo = 99; return exports.foo; }\n" +

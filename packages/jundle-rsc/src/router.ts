@@ -10,10 +10,7 @@ export type RouterOptions = {
   optOut?: OptOutFunction;
 };
 
-export function installRouter(
-  hydrated: Hydrated,
-  { optOut }: RouterOptions = {},
-) {
+export function installRouter(hydrated: Hydrated, { optOut }: RouterOptions = {}) {
   const controller = new AbortController();
   window.navigation.addEventListener(
     "navigate",
@@ -33,10 +30,7 @@ export function installRouter(
       if (optOut?.(event)) return;
 
       const source = event.sourceElement;
-      if (
-        source instanceof Element &&
-        source.closest('[data-router="false"]')
-      ) {
+      if (source instanceof Element && source.closest('[data-router="false"]')) {
         return;
       }
 

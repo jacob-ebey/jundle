@@ -56,8 +56,7 @@ for (let i = 0; i < runs; i++) {
 times.sort((a, b) => a - b);
 const median = times[Math.floor(times.length / 2)];
 const summaryModules = Number(summary.match(/^(\d+) modules/)?.[1] ?? 0);
-const medianModulesPerSec =
-  summaryModules > 0 ? Math.round(summaryModules / (median / 1000)) : 0;
+const medianModulesPerSec = summaryModules > 0 ? Math.round(summaryModules / (median / 1000)) : 0;
 console.log(
   `\n${summary}\nmedian ${median.toFixed(1)}ms  min ${times[0].toFixed(1)}ms  max ${times[times.length - 1].toFixed(1)}ms  (${runs} runs, ${warmup} warmup)` +
     (medianModulesPerSec

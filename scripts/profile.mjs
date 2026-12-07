@@ -47,7 +47,9 @@ function parseProfile(stderr) {
 function distHash() {
   const hash = createHash("sha256");
   const walk = (dir) => {
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+    for (const entry of fs
+      .readdirSync(dir, { withFileTypes: true })
+      .sort((a, b) => a.name.localeCompare(b.name))) {
       const file = path.join(dir, entry.name);
       if (entry.isDirectory()) walk(file);
       else {
@@ -100,7 +102,11 @@ for (let round = 0; round < runs; round++) {
   for (const modeName of order) samples[modeName].push(runOnce(modeName));
 }
 
-const hashes = new Set(Object.values(samples).flat().map((s) => s.hash));
+const hashes = new Set(
+  Object.values(samples)
+    .flat()
+    .map((s) => s.hash),
+);
 for (const modeName of modes) {
   const list = samples[modeName];
   const walls = list.map((s) => s.wall);
@@ -120,7 +126,12 @@ for (const modeName of modes) {
   if (counts.length > 0) {
     console.log(
       "  counts: " +
-        counts.map((k) => `${k.replace(/^(core|host)\./, "").replace(/_count$/, "")}=${list[0].metrics[k]}`).join(" "),
+        counts
+          .map(
+            (k) =>
+              `${k.replace(/^(core|host)\./, "").replace(/_count$/, "")}=${list[0].metrics[k]}`,
+          )
+          .join(" "),
     );
   }
 }
@@ -128,7 +139,9 @@ for (const modeName of modes) {
 if (modes.length > 1) {
   const seq = median(samples.sequential.map((s) => s.wall));
   const auto = median(samples.auto.map((s) => s.wall));
-  console.log(`\nparallel speedup: ${(seq / auto).toFixed(2)}x (${seq.toFixed(1)}ms -> ${auto.toFixed(1)}ms)`);
+  console.log(
+    `\nparallel speedup: ${(seq / auto).toFixed(2)}x (${seq.toFixed(1)}ms -> ${auto.toFixed(1)}ms)`,
+  );
 }
 console.log(`output hashes identical across all runs: ${hashes.size === 1 ? "yes" : "NO"}`);
 if (hashes.size !== 1) process.exitCode = 1;

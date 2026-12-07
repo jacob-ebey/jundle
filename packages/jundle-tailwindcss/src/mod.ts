@@ -29,8 +29,7 @@ export type TailwindcssOptions = {
 // prose mentioning "@apply" does not trigger compilation; the
 // import check needs the specifier string, so it runs on
 // comment-stripped text only.
-const TAILWIND_IMPORT =
-  /@import\s+(?:url\(\s*)?["']tailwindcss(?:\/[^"'\s)]*)?["']/;
+const TAILWIND_IMPORT = /@import\s+(?:url\(\s*)?["']tailwindcss(?:\/[^"'\s)]*)?["']/;
 const TAILWIND_DIRECTIVE =
   /@(tailwind|apply|theme|utility|custom-variant|source|reference|config|plugin)(?![\w-])/;
 
@@ -45,8 +44,7 @@ function stripStrings(css: string): string {
 function isTailwindCss(css: string): boolean {
   const withoutComments = stripComments(css);
   return (
-    TAILWIND_IMPORT.test(withoutComments) ||
-    TAILWIND_DIRECTIVE.test(stripStrings(withoutComments))
+    TAILWIND_IMPORT.test(withoutComments) || TAILWIND_DIRECTIVE.test(stripStrings(withoutComments))
   );
 }
 
@@ -61,19 +59,12 @@ const pluginRequire = createRequire(import.meta.url);
  * inlines relative `@import`s during compilation — before
  * jundle core's own `@import` handling sees the result.
  */
-async function resolveTailwindCss(
-  id: string,
-  base: string,
-): Promise<string | undefined> {
+async function resolveTailwindCss(id: string, base: string): Promise<string | undefined> {
   if (id !== "tailwindcss" && !id.startsWith("tailwindcss/")) {
     return undefined;
   }
   const specifier =
-    id === "tailwindcss"
-      ? "tailwindcss/index.css"
-      : path.extname(id)
-        ? id
-        : `${id}.css`;
+    id === "tailwindcss" ? "tailwindcss/index.css" : path.extname(id) ? id : `${id}.css`;
   try {
     return createRequire(path.join(base, "noop.js")).resolve(specifier);
   } catch {
@@ -139,9 +130,7 @@ export function tailwindcss(options: TailwindcssOptions = {}): JundlePlugin {
       sources: rootSources.concat(compiler.sources),
     }).scan();
     const generated = compiler.build(candidates);
-    return options.optimize
-      ? optimize(generated, { file: id }).code
-      : generated;
+    return options.optimize ? optimize(generated, { file: id }).code : generated;
   }
 
   return {
@@ -160,8 +149,7 @@ export function tailwindcss(options: TailwindcssOptions = {}): JundlePlugin {
       if (!pending) {
         pending = compileCss(id, content).catch((error: unknown) => {
           cache.delete(key);
-          const message =
-            error instanceof Error ? error.message : String(error);
+          const message = error instanceof Error ? error.message : String(error);
           throw new Error(`Tailwind CSS compilation failed for ${id}: ${message}`);
         });
         cache.set(key, pending);

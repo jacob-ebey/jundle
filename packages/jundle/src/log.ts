@@ -2,12 +2,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 
-import type {
-  BuildResult,
-  BundleManifest,
-  ChunkManifestEntry,
-  JundleConfig,
-} from "jundle";
+import type { BuildResult, BundleManifest, ChunkManifestEntry, JundleConfig } from "jundle";
 
 type Size = { raw: number; gzip: number };
 type Row = {
@@ -19,10 +14,7 @@ type Row = {
   client: string;
 };
 
-export function logBuildResult(
-  result: BuildResult,
-  config: JundleConfig = {},
-): void {
+export function logBuildResult(result: BuildResult, config: JundleConfig = {}): void {
   const kb = (n: number): string => `${Math.round(n / 1024)}kb`;
   const bundles = Object.entries(result.manifest.bundles);
 
@@ -36,10 +28,7 @@ export function logBuildResult(
   });
 
   // Static-dependency closure (dynamic deps are not initial load).
-  const closure = (
-    bundle: BundleManifest,
-    roots: ChunkManifestEntry[],
-  ): ChunkManifestEntry[] => {
+  const closure = (bundle: BundleManifest, roots: ChunkManifestEntry[]): ChunkManifestEntry[] => {
     const byId = new Map(bundle.chunks.map((c) => [c.id, c]));
     const seen = new Map<string, ChunkManifestEntry>();
     const visit = (chunk: ChunkManifestEntry | undefined): void => {
@@ -50,10 +39,7 @@ export function logBuildResult(
     roots.forEach(visit);
     return [...seen.values()];
   };
-  const chunkSize = (
-    bundle: BundleManifest,
-    chunks: ChunkManifestEntry[],
-  ): Size =>
+  const chunkSize = (bundle: BundleManifest, chunks: ChunkManifestEntry[]): Size =>
     chunks.reduce((acc, c) => add(acc, fileSize(bundle, c.file)), {
       raw: 0,
       gzip: 0,
@@ -62,8 +48,7 @@ export function logBuildResult(
     bundles.reduce<Size>(
       (acc, [, bundle]) => {
         for (const asset of bundle.cssAssets) {
-          if (assetIds.includes(asset.id))
-            acc = add(acc, fileSize(bundle, asset.file));
+          if (assetIds.includes(asset.id)) acc = add(acc, fileSize(bundle, asset.file));
         }
         return acc;
       },
@@ -73,8 +58,8 @@ export function logBuildResult(
   // "browser::src/home.tsx" -> "src/home.tsx"
   const label = (key: string): string => key.slice(key.indexOf("::") + 2);
   const isBrowser = (name: string): boolean =>
-    (config.bundles?.[name]?.platform ??
-      (name === "browser" ? "browser" : undefined)) === "browser";
+    (config.bundles?.[name]?.platform ?? (name === "browser" ? "browser" : undefined)) ===
+    "browser";
 
   // The client bundle holds the chunks server entries reference.
   const clientBundle = bundles
@@ -115,16 +100,12 @@ export function logBuildResult(
         // a server entry; components with the same server-entry usage
         // merge into one chunk), sized by what it adds beyond the
         // entries' static closure — shared deps are counted above.
-        const entryChunkIds = new Set(
-          closure(bundle, entries).map((c) => c.id),
-        );
+        const entryChunkIds = new Set(closure(bundle, entries).map((c) => c.id));
         const clientModules = bundle.chunks.filter(
           (c) => c.isSplitPoint && c.clientEntryPoints.length > 0,
         );
         for (const chunk of clientModules) {
-          const chunks = closure(bundle, [chunk]).filter(
-            (c) => !entryChunkIds.has(c.id),
-          );
+          const chunks = closure(bundle, [chunk]).filter((c) => !entryChunkIds.has(c.id));
           let size = chunkSize(bundle, chunks);
           const cssIds = bundle.cssAssets
             .filter((asset) => chunks.some((c) => c.modules.includes(asset.id)))
@@ -132,9 +113,7 @@ export function logBuildResult(
           size = add(size, cssSize(cssIds));
           rows.push({
             bundle: name,
-            entry: chunk.id.startsWith("client-group:")
-              ? chunk.file
-              : label(chunk.id),
+            entry: chunk.id.startsWith("client-group:") ? chunk.file : label(chunk.id),
             chunks: chunks.length,
             size: kb(size.raw),
             gzip: `${kb(size.gzip)} gzip`,
@@ -146,9 +125,7 @@ export function logBuildResult(
     }
 
     for (const serverEntry of serverEntries) {
-      const ownChunk = bundle.chunks.find((c) =>
-        c.modules.includes(serverEntry),
-      );
+      const ownChunk = bundle.chunks.find((c) => c.modules.includes(serverEntry));
       const ownChunks = ownChunk ? closure(bundle, [ownChunk]) : [];
       const own = chunkSize(bundle, ownChunks);
 
@@ -161,10 +138,7 @@ export function logBuildResult(
         );
         client = chunkSize(clientBundle, closure(clientBundle, roots));
       }
-      client = add(
-        client,
-        cssSize(bundle.cssAssetsByServerEntry[serverEntry] ?? []),
-      );
+      client = add(client, cssSize(bundle.cssAssetsByServerEntry[serverEntry] ?? []));
 
       rows.push({
         bundle: name,
@@ -177,8 +151,7 @@ export function logBuildResult(
     }
   }
 
-  const width = (key: keyof Row): number =>
-    Math.max(...rows.map((r) => String(r[key]).length));
+  const width = (key: keyof Row): number => Math.max(...rows.map((r) => String(r[key]).length));
   const [entryW, chunksW, sizeW, gzipW] = [
     width("entry"),
     width("chunks"),

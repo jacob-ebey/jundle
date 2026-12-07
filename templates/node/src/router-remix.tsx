@@ -1,10 +1,6 @@
 import "server-only";
 
-import {
-  ReactSecurityPolicy,
-  reactActions,
-  reactRenderer,
-} from "@jundle/rsc/remix";
+import { ReactSecurityPolicy, reactActions, reactRenderer } from "@jundle/rsc/remix";
 import { createRouter, type RouterContext } from "remix/router";
 import { cop } from "remix/middleware/cop";
 
@@ -14,8 +10,6 @@ import "./styles.css";
 import { Document } from "./components/document.tsx";
 import { About } from "./routes/about.tsx";
 import { Home } from "./routes/home.tsx";
-
-console.log(process.env.NODE_ENV);
 
 const router = createRouter({
   middleware: [

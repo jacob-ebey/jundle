@@ -157,10 +157,7 @@ test("with statements bail mangling for the module", async (t) => {
   });
   const manifest = result.manifest.bundles.main;
   const entry = manifest.chunks.find((chunk) => chunk.isEntry);
-  const code = fs.readFileSync(
-    path.join(root, manifest.outDir, entry.file),
-    "utf8",
-  );
+  const code = fs.readFileSync(path.join(root, manifest.outDir, entry.file), "utf8");
   assert.ok(code.includes("fallbackValue"));
   assert.ok(code.includes("scopeObject"));
 });
@@ -381,7 +378,13 @@ test("compress transforms preserve behavior", async (t) => {
     `,
   });
   assert.deepEqual(minified.mod.out, [
-    "yes-value", "no-value", 2, 10, true, "undefined", "second error",
+    "yes-value",
+    "no-value",
+    2,
+    10,
+    true,
+    "undefined",
+    "second error",
   ]);
 });
 
@@ -477,9 +480,7 @@ test("source maps remain valid JSON with names array", async (t) => {
   const mapFile = fs
     .readdirSync(path.join(root, manifest.outDir))
     .find((file) => file.endsWith(".map"));
-  const map = JSON.parse(
-    fs.readFileSync(path.join(root, manifest.outDir, mapFile), "utf8"),
-  );
+  const map = JSON.parse(fs.readFileSync(path.join(root, manifest.outDir, mapFile), "utf8"));
   assert.equal(map.version, 3);
   assert.ok(Array.isArray(map.names));
   assert.ok(typeof map.mappings === "string" && map.mappings.length > 0);
@@ -508,14 +509,9 @@ test("mangling candidate probes stay near-linear in module count", async (t) => 
   for (let i = 0; i < modules; i++) {
     const kids = [2 * i + 1, 2 * i + 2].filter((k) => k < modules);
     const imports = kids
-      .map(
-        (k, j) =>
-          `import { value${k} as childValue${j}For${i} } from "./m${k}.js";`,
-      )
+      .map((k, j) => `import { value${k} as childValue${j}For${i} } from "./m${k}.js";`)
       .join("\n");
-    const kidSum = kids.length
-      ? kids.map((k, j) => `childValue${j}For${i}`).join(" + ")
-      : "0";
+    const kidSum = kids.length ? kids.map((k, j) => `childValue${j}For${i}`).join(" + ") : "0";
     files[`src/m${i}.js`] = `${imports}
       const firstConstant${i} = ${i % 97};
       const secondConstant${i} = firstConstant${i} + 3;
@@ -528,13 +524,9 @@ test("mangling candidate probes stay near-linear in module count", async (t) => 
       export const value${i} = helperFunction${i}(${kidSum}, 2) + multiplierValue${i};
     `;
   }
-  files["src/index.js"] =
-    'import { value0 } from "./m0.js";\nexport const out = value0;\n';
+  files["src/index.js"] = 'import { value0 } from "./m0.js";\nexport const out = value0;\n';
   const root = makeProject(t, files);
-  const buildUrl = new URL(
-    "../packages/jundle/dist/node/mod.js",
-    import.meta.url,
-  ).href;
+  const buildUrl = new URL("../packages/jundle/dist/node/mod.js", import.meta.url).href;
   fs.writeFileSync(
     path.join(root, "build.mjs"),
     `import { build } from ${JSON.stringify(buildUrl)};

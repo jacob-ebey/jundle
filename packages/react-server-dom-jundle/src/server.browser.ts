@@ -12,10 +12,7 @@ import {
   // @ts-ignore
 } from "react-server-dom-webpack/server.browser";
 
-import {
-  createClientManifest,
-  createServerManifest,
-} from "./server-manifest.ts";
+import { createClientManifest, createServerManifest } from "./server-manifest.ts";
 
 export { loadServerFunction } from "./load-server-function.ts";
 export { getNonceRef, NonceProvider } from "./nonce.tsx";
@@ -45,26 +42,15 @@ export type Prerendered = {
   prelude: ReadableStream<Uint8Array>;
 };
 
-export function prerender(
-  model: unknown,
-  options: EncodeOptions,
-): Promise<Prerendered> {
+export function prerender(model: unknown, options: EncodeOptions): Promise<Prerendered> {
   return RSDSPrerender(model, createClientManifest(), options);
 }
 
-export function registerClientReference<T>(
-  proxy: T,
-  id: string,
-  name: string,
-): T {
+export function registerClientReference<T>(proxy: T, id: string, name: string): T {
   return RSDSRegisterClientReference(proxy, id, name);
 }
 
-export function registerServerReference<T>(
-  ref: T,
-  id: string,
-  name: string,
-): T {
+export function registerServerReference<T>(ref: T, id: string, name: string): T {
   return RSDSRegisterServerReference(ref, id, name);
 }
 
@@ -73,10 +59,7 @@ export type DecodeOptions = {
   arraySizeLimit?: number;
 };
 
-export function decodeReply(
-  body: string | FormData,
-  options?: DecodeOptions,
-): Promise<unknown[]> {
+export function decodeReply(body: string | FormData, options?: DecodeOptions): Promise<unknown[]> {
   return RSDSDecodeReply(body, createServerManifest(), options);
 }
 

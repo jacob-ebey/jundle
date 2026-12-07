@@ -25,11 +25,10 @@ for (const target of selected) {
   if (!zigTarget) throw new Error(`unsupported host target ${target}`);
   const exe = target.startsWith("win32") ? "jundle.exe" : "jundle";
   const prefix = path.join(root, "packages", `jundle-${target}`, ".zig-out");
-  execFileSync(
-    "zig",
-    ["build", `-Dtarget=${zigTarget}`, "-p", prefix],
-    { cwd: root, stdio: "inherit" },
-  );
+  execFileSync("zig", ["build", `-Dtarget=${zigTarget}`, "-p", prefix], {
+    cwd: root,
+    stdio: "inherit",
+  });
   const built = path.join(prefix, "bin", exe);
   const dest = path.join(root, "packages", `jundle-${target}`, exe);
   fs.copyFileSync(built, dest);

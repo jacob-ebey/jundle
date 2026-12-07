@@ -27,9 +27,7 @@ export async function renderHtml(
   const [streamA, streamB] = stream.tee();
   let payloadPromise: Promise<Payload>;
   function Component() {
-    payloadPromise ??= Promise.resolve(
-      createFromReadableStream<Payload>(streamA),
-    );
+    payloadPromise ??= Promise.resolve(createFromReadableStream<Payload>(streamA));
     const payload = use(payloadPromise);
     return payload.root;
   }

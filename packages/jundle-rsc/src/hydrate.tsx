@@ -1,9 +1,5 @@
 import { startTransition, StrictMode, use, useState } from "react";
-import {
-  hydrateRoot,
-  type HydrationOptions,
-  type Root,
-} from "react-dom/client";
+import { hydrateRoot, type HydrationOptions, type Root } from "react-dom/client";
 import {
   createFromFetch,
   createFromReadableStream,
@@ -64,9 +60,7 @@ export async function hydrate({
       }),
   );
 
-  let initialPromise = Promise.resolve(
-    createFromReadableStream<Payload>(rscStream),
-  );
+  let initialPromise = Promise.resolve(createFromReadableStream<Payload>(rscStream));
   function Component() {
     const [payloadPromise, setPayloadPromise_] = useState(initialPromise);
     setPayloadPromise = setPayloadPromise_;

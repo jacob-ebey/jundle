@@ -1,22 +1,13 @@
-import React from 'react'
-  import I from '@iconify-icons/material-symbols/flip-camera-android-sharp'
-  import { Icon } from '@iconify/react/dist/offline';
-  
-  function Component() {
-  
-    return (
-      <div className="">
-        
-        
+import React from "react";
+import I from "@iconify-icons/material-symbols/flip-camera-android-sharp";
+import { Icon } from "@iconify/react/dist/offline";
 
-				<Icon
-					icon={I}
-				/>
+function Component() {
+  return (
+    <div className="">
+      <Icon icon={I} />
+    </div>
+  );
+}
 
-
-
-      </div>
-    )
-  }
-  
-  export default Component
+export default Component;

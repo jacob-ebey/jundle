@@ -25,9 +25,7 @@ export function reactActions(): Middleware {
   };
 }
 
-export function reactRenderer(
-  Layout?: React.ComponentType<{ children?: React.ReactNode }>,
-) {
+export function reactRenderer(Layout?: React.ComponentType<{ children?: React.ReactNode }>) {
   return renderWith(
     (
       c,
@@ -45,13 +43,11 @@ export function reactRenderer(
       (root, { headers: headers_, ...options } = {}) => {
         let callActionResult: CallActionResult | undefined;
         try {
-          callActionResult = c.get(CallActionResult) as
-            CallActionResult | undefined;
+          callActionResult = c.get(CallActionResult) as CallActionResult | undefined;
         } catch {}
         let securityPolicy: ReactSecurityPolicy | undefined;
         try {
-          securityPolicy = c.get(ReactSecurityPolicy) as
-            ReactSecurityPolicy | undefined;
+          securityPolicy = c.get(ReactSecurityPolicy) as ReactSecurityPolicy | undefined;
         } catch {}
         const headers = new Headers(headers_);
         if (securityPolicy?.csp && !headers.has("Content-Security-Policy")) {

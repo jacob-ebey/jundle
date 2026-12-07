@@ -48,10 +48,8 @@ test("utilities are generated from JSX and HTML candidates", async (t) => {
   // Arrange
   const root = makeProject(t, {
     "src/index.js": 'import "./app.css";\nexport const out = "ran";\n',
-    "src/app.css":
-      '@import "tailwindcss";\n@theme { --color-brand: #123456; }\n',
-    "src/App.jsx":
-      'export const App = () => <div className="p-4 hover:bg-red-500" />;\n',
+    "src/app.css": '@import "tailwindcss";\n@theme { --color-brand: #123456; }\n',
+    "src/App.jsx": 'export const App = () => <div className="p-4 hover:bg-red-500" />;\n',
     "index.html": '<div class="w-[10px] bg-brand"></div>\n',
   });
 
@@ -92,8 +90,7 @@ test("non-Tailwind CSS is left untouched", async (t) => {
   // Arrange
   const root = makeProject(t, {
     "src/index.js": 'import "./app.css";\nexport const out = "ran";\n',
-    "src/app.css":
-      "/* mentions @apply and @theme in prose */\n.plain { color: red; }\n",
+    "src/app.css": "/* mentions @apply and @theme in prose */\n.plain { color: red; }\n",
   });
 
   // Act
@@ -110,8 +107,7 @@ test("CSS modules are unaffected, including @reference @apply", async (t) => {
     "src/index.js":
       'import * as styles from "./styles.module.css";\n' +
       'import "./plain.module.css";\nexport const out = styles;\n',
-    "src/styles.module.css":
-      '@reference "tailwindcss";\n.btn { @apply p-4; }\n',
+    "src/styles.module.css": '@reference "tailwindcss";\n.btn { @apply p-4; }\n',
     "src/plain.module.css": ".box { color: red; }\n",
   });
 
@@ -139,10 +135,7 @@ test("generated CSS is minified by default and readable with minify false", asyn
 
   // Act
   const [minified] = readCssAssets(minifiedRoot, await buildMain(minifiedRoot));
-  const [readable] = readCssAssets(
-    readableRoot,
-    await buildMain(readableRoot, { minify: false }),
-  );
+  const [readable] = readCssAssets(readableRoot, await buildMain(readableRoot, { minify: false }));
 
   // Assert
   assert.ok(!minified.includes("\n  "), minified.slice(0, 200));
@@ -170,8 +163,7 @@ test("local url() in Tailwind CSS is rewritten by the core", async (t) => {
   // Arrange
   const root = makeProject(t, {
     "src/index.js": 'import "./app.css";\nexport const out = "ran";\n',
-    "src/app.css":
-      '@import "tailwindcss";\n.hero { background: url("./dot.png"); }\n',
+    "src/app.css": '@import "tailwindcss";\n.hero { background: url("./dot.png"); }\n',
     "src/dot.png": "PNGDATA",
     "index.html": '<div class="p-4"></div>\n',
   });
@@ -214,8 +206,7 @@ test("compile failures name the stylesheet", async (t) => {
   // Arrange
   const root = makeProject(t, {
     "src/index.js": 'import "./app.css";\nexport const out = "ran";\n',
-    "src/app.css":
-      '@import "tailwindcss";\n.btn { @apply no-such-utility; }\n',
+    "src/app.css": '@import "tailwindcss";\n.btn { @apply no-such-utility; }\n',
   });
 
   // Act / Assert

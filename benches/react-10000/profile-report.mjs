@@ -102,9 +102,7 @@ export function printPhaseProfile(stderr, wallMs, medianMs) {
   const coreUserMs = get("core.user_ms");
   const coreSystemMs = get("core.system_ms");
   const coreCpuMs =
-    coreUserMs !== undefined && coreSystemMs !== undefined
-      ? coreUserMs + coreSystemMs
-      : undefined;
+    coreUserMs !== undefined && coreSystemMs !== undefined ? coreUserMs + coreSystemMs : undefined;
   const busyCores = coreCpuMs !== undefined && coreMs > 0 ? coreCpuMs / coreMs : undefined;
 
   console.log(`\nphase profile (one JUNDLE_PROFILE=1 build, wall ${wallMs.toFixed(1)}ms):`);
@@ -172,9 +170,7 @@ export function printPhaseProfile(stderr, wallMs, medianMs) {
       ]
         .filter(Boolean)
         .join(" ");
-      console.log(
-        `    ${row.label.padEnd(28)} ${row.ms.toFixed(1).padStart(8)}ms  ${extras}`,
-      );
+      console.log(`    ${row.label.padEnd(28)} ${row.ms.toFixed(1).padStart(8)}ms  ${extras}`);
     }
   }
 
@@ -187,9 +183,7 @@ export function printPhaseProfile(stderr, wallMs, medianMs) {
     .filter((row) => row.ms !== undefined && row.ms >= 0.05)
     .sort((a, b) => b.ms - a.ms);
   if (workRows.length > 0) {
-    console.log(
-      "\n  cumulative work (summed across threads; avg/thread uses configured threads):",
-    );
+    console.log("\n  cumulative work (summed across threads; avg/thread uses configured threads):");
     for (const row of workRows) {
       const extras = [
         `${(row.ms / threads).toFixed(1)}ms/thread`,
@@ -222,18 +216,10 @@ export function printPhaseProfile(stderr, wallMs, medianMs) {
     ms: get(`core.file_load_${part}_ms`),
     count: get(`core.file_load_${part}_count`),
   }));
-  if (
-    fileLoadMs !== undefined &&
-    fileLoadParts.some((part) => part.ms !== undefined)
-  ) {
-    const attributedMs = fileLoadParts.reduce(
-      (sum, part) => sum + (part.ms ?? 0),
-      0,
-    );
+  if (fileLoadMs !== undefined && fileLoadParts.some((part) => part.ms !== undefined)) {
+    const attributedMs = fileLoadParts.reduce((sum, part) => sum + (part.ms ?? 0), 0);
     const residualMs = Math.max(0, fileLoadMs - attributedMs);
-    console.log(
-      "\n  file_load breakdown (cumulative thread-ms; disjoint submetrics):",
-    );
+    console.log("\n  file_load breakdown (cumulative thread-ms; disjoint submetrics):");
     for (const part of fileLoadParts) {
       if (part.ms === undefined) continue;
       const extras = [
@@ -249,9 +235,7 @@ export function printPhaseProfile(stderr, wallMs, medianMs) {
     }
     console.log(
       `    ${"residual/other".padEnd(28)} ${residualMs.toFixed(1).padStart(8)} thread-ms  ` +
-        (fileLoadMs > 0
-          ? `${((residualMs / fileLoadMs) * 100).toFixed(1)}%`
-          : ""),
+        (fileLoadMs > 0 ? `${((residualMs / fileLoadMs) * 100).toFixed(1)}%` : ""),
     );
   }
 
@@ -301,9 +285,7 @@ export function printPhaseProfile(stderr, wallMs, medianMs) {
         if (part.ms === undefined) continue;
         console.log(
           `    ${part.label.padEnd(28)} ${part.ms.toFixed(1).padStart(8)}ms  ` +
-            (minifyRootMs > 0
-              ? `${((part.ms / minifyRootMs) * 100).toFixed(1)}% of root`
-              : ""),
+            (minifyRootMs > 0 ? `${((part.ms / minifyRootMs) * 100).toFixed(1)}% of root` : ""),
         );
       }
     }
@@ -394,18 +376,10 @@ export function printPhaseProfile(stderr, wallMs, medianMs) {
       );
     }
     if (
-      [
-        dirOpenRoot,
-        dirOpenShared,
-        dirOpenLoad,
-        dirOpenListing,
-      ].some((value) => value !== undefined)
+      [dirOpenRoot, dirOpenShared, dirOpenLoad, dirOpenListing].some((value) => value !== undefined)
     ) {
       const accounted =
-        (dirOpenRoot ?? 0) +
-        (dirOpenShared ?? 0) +
-        (dirOpenLoad ?? 0) +
-        (dirOpenListing ?? 0);
+        (dirOpenRoot ?? 0) + (dirOpenShared ?? 0) + (dirOpenLoad ?? 0) + (dirOpenListing ?? 0);
       console.log(
         `    dir open by site: root=${formatCount(dirOpenRoot)} ` +
           `shared-handle=${formatCount(dirOpenShared)} ` +
@@ -432,12 +406,9 @@ export function printPhaseProfile(stderr, wallMs, medianMs) {
       );
     }
     if (
-      [
-        dirListingCacheHit,
-        dirListingCacheMiss,
-        dirListingCacheWait,
-        dirListingUncached,
-      ].some((value) => value !== undefined)
+      [dirListingCacheHit, dirListingCacheMiss, dirListingCacheWait, dirListingUncached].some(
+        (value) => value !== undefined,
+      )
     ) {
       console.log(
         `    dir listing cache: hit=${formatCount(dirListingCacheHit)} ` +

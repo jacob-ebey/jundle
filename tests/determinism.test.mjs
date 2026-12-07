@@ -25,7 +25,8 @@ function makeProject(t) {
       'import "./global.css";\n' +
       'import { Page } from "./page.js";\n' +
       "export { Page };\n",
-    "src/browser.js": '"use client-entry";\nimport { Counter } from "./counter.js";\nexport { Counter };\n',
+    "src/browser.js":
+      '"use client-entry";\nimport { Counter } from "./counter.js";\nexport { Counter };\n',
     "src/global.css": "html { color: darkblue; }\n",
     "src/page.js":
       '"use server-entry";\n' +
@@ -83,7 +84,8 @@ function makeProject(t) {
     { length: 120 },
     (_, i) => `import { use${i} } from "./mod${i}.js";\n`,
   ).join("");
-  files["src/page.js"] += `export const uses = [${Array.from({ length: 120 }, (_, i) => `use${i}`).join(", ")}];\n`;
+  files["src/page.js"] +=
+    `export const uses = [${Array.from({ length: 120 }, (_, i) => `use${i}`).join(", ")}];\n`;
   for (const [file, contents] of Object.entries(files)) {
     const dest = path.join(root, file);
     fs.mkdirSync(path.dirname(dest), { recursive: true });
@@ -97,7 +99,9 @@ function snapshot(root, result) {
   for (const bundle of Object.values(result.manifest.bundles)) {
     const outDir = path.join(root, bundle.outDir);
     const walk = (dir) => {
-      for (const entry of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      for (const entry of fs
+        .readdirSync(dir, { withFileTypes: true })
+        .sort((a, b) => a.name.localeCompare(b.name))) {
         const full = path.join(dir, entry.name);
         if (entry.isDirectory()) walk(full);
         else files[path.relative(root, full)] = fs.readFileSync(full);

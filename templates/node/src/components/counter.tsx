@@ -25,9 +25,7 @@ function CounterForm({ countReducer, initialCount }: CounterProps) {
 
   const handleSubmit = (event: React.SubmitEvent) => {
     startTransition(() => {
-      const parsed = parseCounterForm(
-        new FormData(event.target, event.submitter),
-      );
+      const parsed = parseCounterForm(new FormData(event.target, event.submitter));
       setOptimisticCount(parsed.intent === "decrement" ? count - 1 : count + 1);
     });
   };

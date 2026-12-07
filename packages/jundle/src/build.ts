@@ -107,21 +107,14 @@ function pluginIdToCore(root: string, id: string): string {
 }
 
 /** Core id -> id handed to plugin hooks. */
-function coreIdToHook(
-  root: string,
-  id: string,
-  virtualIds: ReadonlySet<string>,
-): string {
+function coreIdToHook(root: string, id: string, virtualIds: ReadonlySet<string>): string {
   if (isVirtualId(id) || virtualIds.has(id)) return id;
   return path.resolve(root, id);
 }
 
 /** Whether a plugin resolve result id is virtual (not a path). */
 function isVirtualPluginId(id: string): boolean {
-  return (
-    isVirtualId(id) ||
-    (!path.isAbsolute(id) && !id.startsWith("./") && !id.startsWith("../"))
-  );
+  return isVirtualId(id) || (!path.isAbsolute(id) && !id.startsWith("./") && !id.startsWith("../"));
 }
 
 /** Parse JSONC (tsconfig): strip comments and trailing commas. */
@@ -164,22 +157,14 @@ function readTsConfigFile(file: string): TsConfig | null {
   }
 }
 
-function resolveExtends(
-  root: string,
-  fromDir: string,
-  spec: string,
-): string | null {
+function resolveExtends(root: string, fromDir: string, spec: string): string | null {
   const candidates =
     spec.startsWith(".") || path.isAbsolute(spec)
       ? [path.resolve(fromDir, spec)]
       : (() => {
           const req = createRequire(path.join(root, "package.json"));
           const found: string[] = [];
-          for (const candidate of [
-            spec,
-            `${spec}.json`,
-            `${spec}/tsconfig.json`,
-          ]) {
+          for (const candidate of [spec, `${spec}.json`, `${spec}/tsconfig.json`]) {
             try {
               found.push(req.resolve(candidate));
             } catch {
@@ -189,11 +174,7 @@ function resolveExtends(
           return found;
         })();
   for (const candidate of candidates) {
-    for (const file of [
-      candidate,
-      `${candidate}.json`,
-      path.join(candidate, "tsconfig.json"),
-    ]) {
+    for (const file of [candidate, `${candidate}.json`, path.join(candidate, "tsconfig.json")]) {
       if (fs.existsSync(file) && fs.statSync(file).isFile()) return file;
     }
   }
@@ -259,12 +240,9 @@ function readTsConfig(root: string): {
   };
   const { options, origins } = visit(path.join(root, "tsconfig.json"));
 
-  const baseUrl =
-    typeof options.baseUrl === "string" ? options.baseUrl : undefined;
+  const baseUrl = typeof options.baseUrl === "string" ? options.baseUrl : undefined;
   const rawPaths =
-    options.paths != null &&
-    typeof options.paths === "object" &&
-    !Array.isArray(options.paths)
+    options.paths != null && typeof options.paths === "object" && !Array.isArray(options.paths)
       ? (options.paths as Record<string, unknown>)
       : undefined;
   let tsconfigPaths: TsConfigPaths | undefined;
@@ -277,9 +255,7 @@ function readTsConfig(root: string): {
     const patterns: TsConfigPaths["patterns"] = [];
     for (const [pattern, substitutions] of Object.entries(rawPaths ?? {})) {
       if (!Array.isArray(substitutions)) continue;
-      const strings = substitutions.filter(
-        (entry): entry is string => typeof entry === "string",
-      );
+      const strings = substitutions.filter((entry): entry is string => typeof entry === "string");
       if (strings.length > 0) patterns.push({ pattern, substitutions: strings });
     }
     tsconfigPaths = { base, baseUrl: baseUrl !== undefined, patterns };
@@ -312,9 +288,7 @@ function serializeResolution(
   return {
     conditions: resolution.conditions,
     externals: resolution.externals?.map((external) =>
-      typeof external === "string"
-        ? external
-        : { regex: external.source, flags: external.flags },
+      typeof external === "string" ? external : { regex: external.source, flags: external.flags },
     ),
     context: resolution.context,
     extensions: resolution.extensions,
@@ -373,8 +347,7 @@ async function serializeConfig(config: JundleConfig): Promise<{
   let resolved = config;
   const pluginsOf = (cfg: JundleConfig) =>
     (cfg.plugins ?? []).filter(
-      (plugin): plugin is JundlePlugin =>
-        typeof plugin === "object" && plugin !== null,
+      (plugin): plugin is JundlePlugin => typeof plugin === "object" && plugin !== null,
     );
   // Config hooks may be async and may replace the config (including
   // the plugin list); re-read the list after each hook so plugins
@@ -388,17 +361,13 @@ async function serializeConfig(config: JundleConfig): Promise<{
   }
   const plugins = pluginsOf(resolved);
   if (resolved.output?.chunkFileNames) {
-    throw new Error(
-      "output.chunkFileNames is not supported by the Zig core yet.",
-    );
+    throw new Error("output.chunkFileNames is not supported by the Zig core yet.");
   }
   if (
     typeof resolved.treeshake === "object" &&
     typeof resolved.treeshake.moduleSideEffects === "function"
   ) {
-    throw new Error(
-      "treeshake.moduleSideEffects function is not supported by the Zig core yet.",
-    );
+    throw new Error("treeshake.moduleSideEffects function is not supported by the Zig core yet.");
   }
   if (
     resolved.mode !== undefined &&
@@ -415,22 +384,18 @@ async function serializeConfig(config: JundleConfig): Promise<{
   const openConcurrency = envNonNegativeInt("JUNDLE_OPEN_CONCURRENCY");
   const json = JSON.stringify({
     root,
-    nodePath: (process.env.NODE_PATH ?? "")
-      .split(path.delimiter)
-      .filter(Boolean),
+    nodePath: (process.env.NODE_PATH ?? "").split(path.delimiter).filter(Boolean),
     profile: envBool("JUNDLE_PROFILE") ?? false,
     threads: threads !== undefined && threads > 0 ? threads : undefined,
     // Internal only (not public config): directory listings
     // cache per build run by default;
     // JUNDLE_CACHE_DIR_LISTINGS=0 selects the uncached mode
     // kept for future dev/watch modes.
-    internalCacheDirListings:
-      envBool("JUNDLE_CACHE_DIR_LISTINGS") ?? true,
+    internalCacheDirListings: envBool("JUNDLE_CACHE_DIR_LISTINGS") ?? true,
     // Internal only: file contents cache per build run by
     // default; JUNDLE_CACHE_FILE_LOADS=0 selects uncached
     // mode kept for future dev/watch modes.
-    internalCacheFileLoads:
-      envBool("JUNDLE_CACHE_FILE_LOADS") ?? true,
+    internalCacheFileLoads: envBool("JUNDLE_CACHE_FILE_LOADS") ?? true,
     // Internal only: cap concurrent openat syscalls in the
     // core (macOS kernel contention); unset defaults in the
     // core to max(1, cpus/2), =0 selects unlimited.
@@ -472,7 +437,9 @@ async function serializeConfig(config: JundleConfig): Promise<{
       minify: bundle.minify,
     })),
     pluginHooks: {
-      resolve: plugins.some((p) => !["jundle:cjs-to-esm", "jundle:react"].includes(p.name) && p.resolve),
+      resolve: plugins.some(
+        (p) => !["jundle:cjs-to-esm", "jundle:react"].includes(p.name) && p.resolve,
+      ),
       load: plugins.some((p) => !["jundle:cjs-to-esm", "jundle:react"].includes(p.name) && p.load),
       transform: plugins.some(
         (p) =>
@@ -508,9 +475,7 @@ function encodeFrame(tag: string, fields: (string | Buffer)[]): Buffer {
   return Buffer.concat([header, Buffer.from(tag), ...parts]);
 }
 
-export async function build(
-  config: JundleConfig,
-): Promise<{ manifest: BuildManifest }> {
+export async function build(config: JundleConfig): Promise<{ manifest: BuildManifest }> {
   const profileEnabled = envBool("JUNDLE_PROFILE") ?? false;
   const profileStart = performance.now();
   // JS host CPU only (the core reports its own user/system);
@@ -602,9 +567,7 @@ export async function build(
     child.stdin.on("error", () => {});
 
     const respond = (value: string | Buffer | null) => {
-      child.stdin.write(
-        value === null ? encodeFrame("n", []) : encodeFrame("r", [value]),
-      );
+      child.stdin.write(value === null ? encodeFrame("n", []) : encodeFrame("r", [value]));
     };
     const respondError = (error: unknown) => {
       const message = error instanceof Error ? error.message : String(error);
@@ -649,13 +612,8 @@ export async function build(
     // moduleSideEffects. Transform is invoked per plugin by the
     // core (payload names the plugin), so ordering matches the
     // built-in plugins interleaved in the plugin list.
-    const runPluginHooks = async (
-      hook: string,
-      payload: string,
-    ): Promise<string | null> => {
-      const userPlugins = plugins.filter(
-        (plugin) => !builtinNames.has(plugin.name),
-      );
+    const runPluginHooks = async (hook: string, payload: string): Promise<string | null> => {
+      const userPlugins = plugins.filter((plugin) => !builtinNames.has(plugin.name));
       if (hook === "resolve") {
         const args = JSON.parse(payload) as {
           request: string;
@@ -667,9 +625,7 @@ export async function build(
           try {
             pluginResult = await plugin.resolve?.(
               args.request,
-              args.importer
-                ? coreIdToHook(root, args.importer, virtualIds)
-                : undefined,
+              args.importer ? coreIdToHook(root, args.importer, virtualIds) : undefined,
               args.attributes ?? {},
             );
           } catch (error) {
@@ -847,9 +803,7 @@ export async function build(
       .map(([tag, stat]) => `rpc_${tag}_ms=${stat.ms.toFixed(3)} rpc_${tag}_count=${stat.count}`)
       .join(" ");
     const cpu = process.resourceUsage();
-    const userMs = profileCpuStart
-      ? (cpu.userCPUTime - profileCpuStart.userCPUTime) / 1000
-      : 0;
+    const userMs = profileCpuStart ? (cpu.userCPUTime - profileCpuStart.userCPUTime) / 1000 : 0;
     const systemMs = profileCpuStart
       ? (cpu.systemCPUTime - profileCpuStart.systemCPUTime) / 1000
       : 0;

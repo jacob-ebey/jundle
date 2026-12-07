@@ -268,10 +268,7 @@ test("development mode enables source maps by default on all platforms", async (
 test("source maps point back to the source file", async (t) => {
   // Arrange
   const root = makeProject(t, {
-    "src/index.js":
-      "export function boom() {\n" +
-      '  throw new Error("oops");\n' +
-      "}\n",
+    "src/index.js": "export function boom() {\n" + '  throw new Error("oops");\n' + "}\n",
   });
 
   // Act
@@ -435,9 +432,7 @@ test("createSondaReport groups bundles, sub-graphs, chunks, and modules", () => 
     ],
   );
   assert.deepEqual(
-    report.resources
-      .filter((r) => r.kind === "filesystem")
-      .map((r) => [r.name, r.uncompressed]),
+    report.resources.filter((r) => r.kind === "filesystem").map((r) => [r.name, r.uncompressed]),
     [
       ["node_modules/react/index.js", 2000],
       ["src/browser.js", 200],
@@ -465,16 +460,13 @@ test("createSondaReport groups bundles, sub-graphs, chunks, and modules", () => 
       original: null,
     },
   ]);
-  assert.deepEqual(report.dependencies, [
-    { name: "react", paths: ["node_modules/react"] },
-  ]);
+  assert.deepEqual(report.dependencies, [{ name: "react", paths: ["node_modules/react"] }]);
 });
 
 test("CLI --sonda writes a Sonda JSON report to the given filepath", async (t) => {
   // Arrange
   const root = makeProject(t, {
-    "src/index.js":
-      "export const out = " + JSON.stringify("x".repeat(500)) + ";\n",
+    "src/index.js": "export const out = " + JSON.stringify("x".repeat(500)) + ";\n",
     "jundle.config.js":
       "export default {\n" +
       '  bundles: { main: { entries: ["./src/index.js"], platform: "browser" } },\n' +
@@ -491,21 +483,13 @@ test("CLI --sonda writes a Sonda JSON report to the given filepath", async (t) =
 
   // Assert
   assert.equal(run.status, 0, run.stderr);
-  const report = JSON.parse(
-    fs.readFileSync(path.join(root, "reports/sonda.json"), "utf8"),
-  );
+  const report = JSON.parse(fs.readFileSync(path.join(root, "reports/sonda.json"), "utf8"));
   assert.equal(report.metadata.gzip, true);
   assert.equal(report.metadata.brotli, true);
-  const asset = report.resources.find(
-    (r) => r.kind === "asset" && r.name.startsWith("main/root/"),
-  );
+  const asset = report.resources.find((r) => r.kind === "asset" && r.name.startsWith("main/root/"));
   assert.ok(asset.gzip > 0 && asset.gzip < asset.uncompressed);
   assert.ok(asset.brotli > 0 && asset.brotli < asset.uncompressed);
-  assert.ok(
-    report.resources.some(
-      (r) => r.kind === "chunk" && r.name === "src/index.js",
-    ),
-  );
+  assert.ok(report.resources.some((r) => r.kind === "chunk" && r.name === "src/index.js"));
 });
 
 test("CLI --mode overrides the config mode", async (t) => {
@@ -529,10 +513,14 @@ test("CLI --mode overrides the config mode", async (t) => {
       .join("");
 
   // Act
-  const dev = spawnSync(process.execPath, [cli, "-c", "jundle.config.js", "--mode", "development"], {
-    cwd: root,
-    encoding: "utf8",
-  });
+  const dev = spawnSync(
+    process.execPath,
+    [cli, "-c", "jundle.config.js", "--mode", "development"],
+    {
+      cwd: root,
+      encoding: "utf8",
+    },
+  );
   const devCode = readOutput();
   fs.rmSync(path.join(root, "dist"), { recursive: true, force: true });
   const prod = spawnSync(process.execPath, [cli, "-c", "jundle.config.js", "--mode=production"], {
@@ -659,11 +647,7 @@ test("JSX text keeps spaces adjacent to expressions", async (t) => {
   const root = makeProject(t, {
     "src/index.js": 'export { el } from "./view.jsx";\n',
     "src/view.jsx":
-      "export const el = (\n" +
-      "  <div>\n" +
-      "    Count: {42} items\n" +
-      "  </div>\n" +
-      ");\n",
+      "export const el = (\n" + "  <div>\n" + "    Count: {42} items\n" + "  </div>\n" + ");\n",
     "node_modules/react/package.json":
       '{"name":"react","type":"module","exports":{"./jsx-runtime":"./jsx-runtime.js"}}',
     "node_modules/react/jsx-runtime.js":
@@ -706,9 +690,7 @@ test("url imports emit the asset into the named bundle", async (t) => {
   const browser = result.manifest.bundles.browser;
   assert.equal(browser.assets.length, 1);
   assert.equal("/" + browser.assets[0].file, entry.out);
-  const emitted = fs.readFileSync(
-    path.join(root, browser.outDir, browser.assets[0].file),
-  );
+  const emitted = fs.readFileSync(path.join(root, browser.outDir, browser.assets[0].file));
   assert.deepEqual([...emitted], [0x89, 0x50, 0x4e, 0x47, 0x00, 0xff]);
 });
 
@@ -741,9 +723,7 @@ test("url imports run asset transformation plugins", async (t) => {
   // Assert
   const asset = result.manifest.bundles.main.assets[0];
   assert.equal("/" + asset.file, entry.out);
-  const emitted = fs.readFileSync(
-    path.join(root, result.manifest.bundles.main.outDir, asset.file),
-  );
+  const emitted = fs.readFileSync(path.join(root, result.manifest.bundles.main.outDir, asset.file));
   assert.deepEqual([...emitted], [254, 253, 252]);
 });
 
@@ -780,8 +760,7 @@ test("url imports require a known bundle attribute", async (t) => {
   // Arrange
   const missing = makeProject(t, {
     "src/index.js":
-      'import imgUrl from "./img.png" with { type: "url" };\n' +
-      "export const out = imgUrl;\n",
+      'import imgUrl from "./img.png" with { type: "url" };\n' + "export const out = imgUrl;\n",
     "src/img.png": "png",
   });
   const unknown = makeProject(t, {
@@ -903,7 +882,7 @@ test("client components merge into chunks by server-entry usage", async (t) => {
     "src/x.js":
       '"use client";\nimport { shared } from "./shared.js";\n' +
       "export function X() { return shared; }\n" +
-      'export const unusedX = "UNUSED_X_MARKER";\n', 
+      'export const unusedX = "UNUSED_X_MARKER";\n',
     "src/y.js": '"use client";\nexport function Y() { return "y"; }\n',
     "src/z.js":
       '"use client";\nimport { shared } from "./shared.js";\n' +
@@ -911,10 +890,8 @@ test("client components merge into chunks by server-entry usage", async (t) => {
     "src/dyn.js":
       '"use client";\nexport function Dyn() { return "dyn"; }\n' +
       'export const unusedDyn = "UNUSED_DYN_MARKER";\n',
-    "src/orphan-a.js":
-      '"use client";\nexport function OrphanA() { return "a"; }\n',
-    "src/orphan-b.js":
-      '"use client";\nexport function OrphanB() { return "b"; }\n',
+    "src/orphan-a.js": '"use client";\nexport function OrphanA() { return "a"; }\n',
+    "src/orphan-b.js": '"use client";\nexport function OrphanB() { return "b"; }\n',
     "node_modules/react/package.json":
       '{"name":"react","type":"module","exports":{".":"./index.js","./jsx-runtime":"./jsx-runtime.js"}}',
     "node_modules/react/index.js":
@@ -1060,10 +1037,9 @@ test("unresolvable imports fail with a located error", async (t) => {
 test("esModuleInterop default import of CJS is module.exports", async (t) => {
   // Arrange
   const root = makeProject(t, {
-    "tsconfig.json":
-      '{ "compilerOptions": { "esModuleInterop": true } }',
+    "tsconfig.json": '{ "compilerOptions": { "esModuleInterop": true } }',
     "src/index.js": 'import lib from "./lib.cjs";\nexport const out = lib;\n',
-    "src/lib.cjs": "exports.answer = 42;\nexports.name = \"lib\";\n",
+    "src/lib.cjs": 'exports.answer = 42;\nexports.name = "lib";\n',
   });
 
   // Act
@@ -1078,8 +1054,7 @@ test("esModuleInterop is inherited through tsconfig extends", async (t) => {
   // Arrange
   const root = makeProject(t, {
     "tsconfig.json": '{ "extends": "./tsconfig.base.json" }',
-    "tsconfig.base.json":
-      '{ // comment\n  "compilerOptions": { "esModuleInterop": true, }, }',
+    "tsconfig.base.json": '{ // comment\n  "compilerOptions": { "esModuleInterop": true, }, }',
     "src/index.js": 'import lib from "./lib.cjs";\nexport const out = lib.answer;\n',
     "src/lib.cjs": "module.exports = { answer: 42 };\n",
   });
@@ -1138,10 +1113,7 @@ test("plugin virtual ids reach the load hook verbatim and key the manifest", asy
   // Assert
   assert.equal(entry.out, "virtual");
   assert.deepEqual(loadedIds, ["virtual:thing"]);
-  assert.deepEqual(entryChunk(result).modules, [
-    "main::src/index.js",
-    "main::virtual:thing",
-  ]);
+  assert.deepEqual(entryChunk(result).modules, ["main::src/index.js", "main::virtual:thing"]);
 });
 
 test("null-prefixed plugin ids are virtual modules", async (t) => {
@@ -1169,10 +1141,7 @@ test("null-prefixed plugin ids are virtual modules", async (t) => {
 
   // Assert
   assert.equal(entry.out, "null-virtual");
-  assert.deepEqual(entryChunk(result).modules, [
-    "main::src/index.js",
-    "main::\0thing",
-  ]);
+  assert.deepEqual(entryChunk(result).modules, ["main::src/index.js", "main::\0thing"]);
 });
 
 test("CommonJS without the cjs plugin fails with a hint to add it", async (t) => {
@@ -1297,7 +1266,7 @@ test("text import attribute gives the file contents as default export", async (t
   const root = makeProject(t, {
     "src/index.js":
       'import text from "./note.txt" with { type: "text" };\nexport const out = text;\n',
-    "src/note.txt": "hello\n\"quoted\" \\ text\n",
+    "src/note.txt": 'hello\n"quoted" \\ text\n',
   });
 
   // Act
@@ -1305,7 +1274,7 @@ test("text import attribute gives the file contents as default export", async (t
   const entry = await importEntry(root, result);
 
   // Assert
-  assert.equal(entry.out, "hello\n\"quoted\" \\ text\n");
+  assert.equal(entry.out, 'hello\n"quoted" \\ text\n');
 });
 
 test("same file imported as JSON and as text is two modules", async (t) => {
@@ -1344,7 +1313,7 @@ test("unknown import attribute type fails with a located error", async (t) => {
     message:
       'src/index.js:1:45: unsupported import attribute type "yaml": supported types ' +
       'are "json" (JSON modules), "text" (import text), and "url" (asset URL). ' +
-      'Remove the type ' +
+      "Remove the type " +
       "attribute to import the module as JavaScript.",
   });
 });
@@ -1384,8 +1353,7 @@ test("dynamic import with JSON type attribute resolves to the parsed value", asy
 test("dynamic import with text type attribute resolves to the contents", async (t) => {
   // Arrange
   const root = makeProject(t, {
-    "src/index.js":
-      'export const load = () => import("./note.txt", { with: { type: "text" } });\n',
+    "src/index.js": 'export const load = () => import("./note.txt", { with: { type: "text" } });\n',
     "src/note.txt": "dynamic text",
   });
 

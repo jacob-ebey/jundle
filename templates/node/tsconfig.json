@@ -1,12 +1,9 @@
 {
-  "extends": [
-    "@tsconfig/node26/tsconfig.json",
-    "@tsconfig/node-ts/tsconfig.json",
-  ],
+  "extends": ["@tsconfig/node26/tsconfig.json", "@tsconfig/node-ts/tsconfig.json"],
   "compilerOptions": {
     "lib": ["DOM", "DOM.Iterable", "ES2024"],
     "jsx": "react-jsx",
     "noEmit": true,
-    "skipLibCheck": true,
-  },
+    "skipLibCheck": true
+  }
 }

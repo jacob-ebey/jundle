@@ -7,10 +7,7 @@ export type { SondaConnection, SondaReport, SondaResource } from "./sonda.ts";
 export * from "./types.ts";
 
 export function defineConfig(
-  config:
-    | JundleConfig
-    | Promise<JundleConfig>
-    | (() => JundleConfig | Promise<JundleConfig>),
+  config: JundleConfig | Promise<JundleConfig> | (() => JundleConfig | Promise<JundleConfig>),
 ) {
   return config;
 }

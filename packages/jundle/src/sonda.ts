@@ -62,10 +62,7 @@ export type SondaConnection = {
  * emitted files are read from disk and compressed, with each
  * module's share allocated proportionally to its emitted size.
  */
-export function createSondaReport(
-  result: BuildResult,
-  config: JundleConfig = {},
-): SondaReport {
+export function createSondaReport(result: BuildResult, config: JundleConfig = {}): SondaReport {
   const resources: SondaResource[] = [];
   const connections: SondaConnection[] = [];
   const dependencies = new Map<string, Set<string>>();
@@ -149,8 +146,7 @@ export function createSondaReport(
     file: string,
   ): { gzip: number; brotli: number } => {
     const platform =
-      config.bundles?.[bundleName]?.platform ??
-      (bundleName === "browser" ? "browser" : undefined);
+      config.bundles?.[bundleName]?.platform ?? (bundleName === "browser" ? "browser" : undefined);
     if (platform !== "browser") return { gzip: 0, brotli: 0 };
     try {
       const contents = readFileSync(join(config.root ?? ".", bundle.outDir, file));
@@ -175,9 +171,7 @@ export function createSondaReport(
         noteDependency(file);
       });
       const assetNames: string[] = [];
-      const chunkTotal = [...bySubgraph.values()]
-        .flat()
-        .reduce((sum, m) => sum + m.size, 0);
+      const chunkTotal = [...bySubgraph.values()].flat().reduce((sum, m) => sum + m.size, 0);
       const chunkCompressed = compressedSizes(bundleName, bundle, chunk.file);
       const share = (size: number, total: number): number =>
         chunkTotal > 0 ? Math.round((total * size) / chunkTotal) : 0;
