@@ -33,9 +33,6 @@ const router = createRouter({
   ],
 } as const);
 
-router.route("ANY", "/", async (c) => c.render(<Home />));
-router.route("ANY", "/about", async (c) => c.render(<About />));
-
 if (import.meta.env.DEV) {
   router.get("/.well-known/appspecific/com.chrome.devtools.json", () =>
     Response.json({
@@ -44,6 +41,9 @@ if (import.meta.env.DEV) {
     }),
   );
 }
+
+router.route("ANY", "/", async (c) => c.render(<Home />));
+router.route("ANY", "/about", async (c) => c.render(<About />));
 
 export type AppContext = RouterContext<typeof router>;
 

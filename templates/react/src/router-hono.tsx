@@ -24,9 +24,6 @@ const app = new Hono().use(csrf()).use(reactActions(), reactRenderer(Document), 
   await next();
 });
 
-app.all("/", async (c) => c.render(<Home />));
-app.all("/about", async (c) => c.render(<About />));
-
 if (import.meta.env.DEV) {
   app.get("/.well-known/appspecific/com.chrome.devtools.json", () =>
     Response.json({
@@ -35,5 +32,8 @@ if (import.meta.env.DEV) {
     }),
   );
 }
+
+app.all("/", async (c) => c.render(<Home />));
+app.all("/about", async (c) => c.render(<About />));
 
 export default app;
