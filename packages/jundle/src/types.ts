@@ -402,6 +402,11 @@ export type BundleManifest = {
    * page needs loaded, in load order (entry-point chunks first).
    */
   clientChunksByServerEntry: Record<string, string[]>;
+  /**
+   * Fingerprinted asset files emitted into this bundle
+   * (url imports and CSS url() references).
+   */
+  assets: { file: string; source: string; size: number }[];
 };
 
 export type BuildManifest = {

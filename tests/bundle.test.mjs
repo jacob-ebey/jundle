@@ -331,6 +331,7 @@ test("createSondaReport groups bundles, sub-graphs, chunks, and modules", () => 
             },
           ],
           cssAssets: [],
+          assets: [],
           cssAssetsByEntry: {},
           cssAssetsByServerEntry: {},
           clientChunksByServerEntry: {},
@@ -677,6 +678,58 @@ test("JSX text keeps spaces adjacent to expressions", async (t) => {
 
   // Assert
   assert.deepEqual(entry.el.props.children, ["Count: ", 42, " items"]);
+});
+
+test("url imports emit the asset into the named bundle", async (t) => {
+  // Arrange: a server bundle importing an image URL for the
+  // browser bundle.
+  const root = makeProject(t, {
+    "src/index.js":
+      'import imgUrl from "./img.png" with { type: "url", bundle: "browser" };\n' +
+      "export const out = imgUrl;\n",
+    "src/browser.js": "export const boot = true;\n",
+    "src/img.png": Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0xff]),
+  });
+
+  // Act
+  const result = await build({
+    root,
+    bundles: {
+      main: { entries: ["./src/index.js"], platform: "node" },
+      browser: { entries: ["./src/browser.js"], platform: "browser" },
+    },
+  });
+  const entry = await importEntry(root, result);
+
+  // Assert
+  assert.match(entry.out, /^\/img-[0-9a-f]{8}\.png$/);
+  const browser = result.manifest.bundles.browser;
+  assert.equal(browser.assets.length, 1);
+  assert.equal("/" + browser.assets[0].file, entry.out);
+  const emitted = fs.readFileSync(
+    path.join(root, browser.outDir, browser.assets[0].file),
+  );
+  assert.deepEqual([...emitted], [0x89, 0x50, 0x4e, 0x47, 0x00, 0xff]);
+});
+
+test("url imports require a known bundle attribute", async (t) => {
+  // Arrange
+  const missing = makeProject(t, {
+    "src/index.js":
+      'import imgUrl from "./img.png" with { type: "url" };\n' +
+      "export const out = imgUrl;\n",
+    "src/img.png": "png",
+  });
+  const unknown = makeProject(t, {
+    "src/index.js":
+      'import imgUrl from "./img.png" with { type: "url", bundle: "nope" };\n' +
+      "export const out = imgUrl;\n",
+    "src/img.png": "png",
+  });
+
+  // Act + Assert
+  await assert.rejects(buildMain(missing), /url imports require a bundle attribute/);
+  await assert.rejects(buildMain(unknown), /unknown bundle "nope" in url import/);
 });
 
 test("RSC client and server references are registered", async (t) => {
@@ -1226,7 +1279,8 @@ test("unknown import attribute type fails with a located error", async (t) => {
   await assert.rejects(buildMain(root), {
     message:
       'src/index.js:1:45: unsupported import attribute type "yaml": supported types ' +
-      'are "json" (JSON modules) and "text" (import text). Remove the type ' +
+      'are "json" (JSON modules), "text" (import text), and "url" (asset URL). ' +
+      'Remove the type ' +
       "attribute to import the module as JavaScript.",
   });
 });
