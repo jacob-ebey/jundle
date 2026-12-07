@@ -1,6 +1,11 @@
 <script setup lang="ts">
+import { defineAsyncComponent } from "vue";
+
 import Counter from "../components/counter.vue";
-import SecondsPassed from "../components/seconds-passed.vue";
+
+const SecondsPassed = defineAsyncComponent(
+  () => import("../components/seconds-passed.vue"),
+);
 </script>
 
 <template>
