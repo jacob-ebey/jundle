@@ -5,7 +5,7 @@ import { countReducer } from "#components/counter.actions.ts";
 
 export async function Home() {
   return (
-    <main className="m-6">
+    <main className="m-6 font-mono">
       <title>Jundle Template</title>
       <h1 className="text-4xl font-bold tracking-tight">Jundle React</h1>
       <p>Hello world!</p>

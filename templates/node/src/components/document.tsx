@@ -11,7 +11,7 @@ export function Document({ children }: { children?: React.ReactNode }) {
         <meta name="viewport" content="width=device-width, initial-scale=1.0" />
         <link rel="icon" type="image/png" sizes="32x32" href={favicon} />
       </head>
-      <body className="font-mono">
+      <body>
         <ErrorBoundary fallback={<DocumentError />}>
           <Suspense>{children}</Suspense>
         </ErrorBoundary>
