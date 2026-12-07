@@ -8,6 +8,9 @@ allowBuilds:
 catalogMode: strict
 catalogPrune: true
 catalog:
+  "@solidjs/compiler": ^2.0.4
+  "@solidjs/router": ^2.0.1
+  "@solidjs/web": ^2.0.5
   "@hono/node-server": ^2.1.11
   "@iconify-icons/material-symbols": "^2.0.5"
   "@iconify/react": ^6.0.2
@@ -33,6 +36,7 @@ catalog:
   remix: ^3.4.0
   rsc-html-stream: 0.0.8
   server-only: "0.0.1"
+  solid-js: ^2.0.5
   sonda: 0.14.0
   svelte: ^5.60.2
   tailwindcss: ^4.3.5
