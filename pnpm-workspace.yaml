@@ -10,6 +10,8 @@ catalogPrune: true
 catalog:
   "@angular/common": ^22.3.2
   "@angular/compiler": ^22.3.2
+  "@angular/compiler-cli": ^22.3.2
+  "@babel/core": 8.1.0
   "@angular/core": ^22.3.2
   "@angular/platform-browser": ^22.3.2
   "@angular/platform-server": ^22.3.2

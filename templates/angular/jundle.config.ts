@@ -3,7 +3,7 @@ import { tailwindcss } from "@jundle/tailwindcss";
 import { defineConfig } from "jundle";
 import { cjsToEsm } from "jundle/plugins/cjs-to-esm";
 
-const externals = ["@angular", "@hono/node-server", "hono", "remix", "rxjs", "tslib", "..."];
+const externals = ["@hono/node-server", "hono", "remix", "rxjs", "tslib", "..."];
 
 export default defineConfig({
   clientBundle: "browser",

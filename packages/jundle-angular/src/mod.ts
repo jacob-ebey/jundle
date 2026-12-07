@@ -1,5 +1,6 @@
-import { readFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { existsSync, readdirSync } from "node:fs";
+import { createRequire } from "node:module";
+import { dirname, join, relative, resolve } from "node:path";
 
 import type { JundlePlugin } from "jundle";
 
@@ -18,44 +19,167 @@ export type AngularOptions = {
   injectAssets?: boolean;
 };
 
+// The Angular compiler (ngtsc) and linker load lazily on
+// first transform; their types target TypeScript 6, which
+// the plugin carries as its own dependency.
+const require = createRequire(import.meta.url);
+
 /**
- * Angular support as a jundle plugin, JIT-compiled (import
- * `@angular/compiler` in the browser and server entries):
+ * Angular support as a jundle plugin, AOT-compiled with
+ * ngtsc (`@angular/compiler-cli`):
  *
- * - Class decorators (`@Component`, `@Directive`, `@Pipe`,
- *   `@Injectable`, `@NgModule`) compile to plain decorator
- *   calls after the class — no runtime supports decorator
- *   syntax yet. Member/parameter decorators are a loud
- *   error; use `input()` / `inject()` instead.
- * - `templateUrl` / `styleUrl` / `styleUrls` resources are
- *   inlined from disk relative to the component file.
+ * - Project TypeScript compiles through a whole-program
+ *   ngtsc compilation (full compilation mode, resources
+ *   inlined), so components emit `ɵcmp` definitions and no
+ *   `@angular/compiler` ships to the browser or server.
+ * - Partially compiled libraries in node_modules run
+ *   through the Angular linker, converting
+ *   `ɵɵngDeclare*` declarations to their definitions.
  * - `ngDevMode` follows the jundle mode (overrideable via
- *   `dev`); `ngJitMode` is defined true.
- * - Every module importing `@angular/*` gets
- *   `import "@angular/compiler"` prepended: partially
- *   compiled Angular libraries need the JIT compiler facade
- *   registered before their static initializers run, and
- *   chunk concatenation does not preserve the entry's
- *   import order.
+ *   `dev`); `ngJitMode` is defined false.
+ * - Asset injection is declared per transform result on
+ *   Angular server entries (see `@jundle/angular/server`).
  */
 export function angular(options: AngularOptions = {}): JundlePlugin {
   let dev = options.dev ?? false;
+  let root = process.cwd();
+  let emitted: Map<string, string> | null = null;
+
+  function compileProgram(): Map<string, string> {
+    if (emitted) return emitted;
+    const ngc = require("@angular/compiler-cli");
+    const ts = require("typescript");
+    const files: string[] = [];
+    const walk = (dir: string) => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        if (entry.name === "node_modules" || entry.name === "dist") continue;
+        if (entry.name.startsWith(".")) continue;
+        const path = join(dir, entry.name);
+        if (entry.isDirectory()) walk(path);
+        else if (/\.tsx?$/.test(entry.name) && !entry.name.endsWith(".d.ts")) {
+          files.push(path);
+        }
+      }
+    };
+    walk(root);
+    const compilerOptions = {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.ESNext,
+      moduleResolution: ts.ModuleResolutionKind.Bundler,
+      experimentalDecorators: true,
+      allowImportingTsExtensions: true,
+      noEmit: false,
+      declaration: false,
+      sourceMap: false,
+      skipLibCheck: true,
+      strict: false,
+      lib: ["lib.dom.d.ts", "lib.dom.iterable.d.ts", "lib.es2022.d.ts"],
+      enableResourceInlining: true,
+      compilationMode: "full",
+    };
+    const out = new Map<string, string>();
+    const result = ngc.performCompilation({
+      rootNames: files,
+      options: compilerOptions,
+      host: ngc.createCompilerHost({ options: compilerOptions }),
+      forceEmit: true,
+      emitFlags: ngc.EmitFlags.JS,
+      // Angular diagnostics are errors; plain TypeScript
+      // diagnostics are the project's own tsc gate.
+      gatherDiagnostics: (program: unknown) =>
+        ngc
+          .defaultGatherDiagnostics(program)
+          .filter((diagnostic: { source?: string }) => diagnostic.source === "angular"),
+      emitCallback: (args: {
+        program: {
+          emit: (
+            target: unknown,
+            writeFile: (fileName: string, data: string) => void,
+            cancellationToken: unknown,
+            emitOnlyDtsFiles: unknown,
+            customTransformers: unknown,
+          ) => unknown;
+        };
+        targetSourceFile?: unknown;
+        cancellationToken?: unknown;
+        emitOnlyDtsFiles?: unknown;
+        customTransformers?: unknown;
+      }) =>
+        args.program.emit(
+          args.targetSourceFile,
+          (fileName: string, data: string) => {
+            out.set(fileName.replace(/\.js$/, ".ts"), data);
+          },
+          args.cancellationToken,
+          args.emitOnlyDtsFiles,
+          args.customTransformers,
+        ),
+    });
+    if (result.diagnostics.length > 0) {
+      throw new Error(
+        `Angular AOT compilation failed:\n${ngc.formatDiagnostics(result.diagnostics)}`,
+      );
+    }
+    emitted = out;
+    return out;
+  }
+
+  function link(content: string, id: string): string {
+    const babel = require("@babel/core");
+    const { createEs2015LinkerPlugin } = require("@angular/compiler-cli/linker/babel");
+    const result = babel.transformSync(content, {
+      filename: id,
+      configFile: false,
+      babelrc: false,
+      plugins: [
+        createEs2015LinkerPlugin({
+          fileSystem: {
+            resolve: (...paths: string[]) => resolve(...paths),
+            exists: existsSync,
+            dirname,
+            relative,
+            readFile: () => "",
+          },
+          logger: {
+            level: 1,
+            debug: () => {},
+            info: () => {},
+            warn: console.warn,
+            error: console.error,
+          },
+          sourceMapping: false,
+          linkerJitMode: false,
+        }),
+      ],
+    });
+    return result.code;
+  }
+
   return {
     name: "@jundle/angular",
     config(userConfig) {
       if (options.dev === undefined) {
         dev = userConfig.mode === "development";
       }
+      root = resolve(userConfig.root ?? process.cwd());
       for (const bundle of Object.values(userConfig.bundles ?? {})) {
         bundle.define ??= {};
         bundle.define["ngDevMode"] ??= dev ? "true" : "false";
-        bundle.define["ngJitMode"] ??= "true";
+        bundle.define["ngJitMode"] ??= "false";
         bundle.define["ngI18nClosureMode"] ??= "false";
       }
       return null;
     },
     transform(moduleType, content, id) {
       if (moduleType !== "module" || typeof content !== "string") return null;
+      const cleanId = id.split("?")[0];
+      // Partially compiled Angular libraries: link
+      // ɵɵngDeclare* declarations to definitions.
+      if (cleanId.includes("/node_modules/")) {
+        if (!content.includes("ɵɵngDeclare")) return null;
+        return { content: link(content, cleanId), moduleType: "module" };
+      }
+      if (!/\.tsx?$/.test(cleanId)) return null;
       // Declare asset injection on Angular server entries
       // (per transform result, so frameworks can mix).
       const assets =
@@ -64,209 +188,29 @@ export function angular(options: AngularOptions = {}): JundlePlugin {
         /from\s*["'](?:@angular\/|@jundle\/angular\/server["'])/.test(content)
           ? { register: "@jundle/angular/server" }
           : undefined;
-      const withCompiler =
-        /from\s*["']@angular\//.test(content) &&
-        !/import\s*["']@angular\/compiler["']/.test(content)
-          ? `import "@angular/compiler";\n${content}`
-          : content;
-      if (!/@(Component|Directive|Pipe|Injectable|NgModule)\b/.test(content)) {
-        return assets || withCompiler !== content
-          ? { content: withCompiler, moduleType: "module", assets }
-          : null;
+      const compiled = compileProgram().get(cleanId);
+      if (compiled === undefined) {
+        if (/@(Component|Directive|Pipe|Injectable|NgModule)\b/.test(content)) {
+          throw new Error(
+            `Angular AOT compilation did not emit ${cleanId}; ` +
+              `is it under the project root (${root})?`,
+          );
+        }
+        return assets ? { content, moduleType: "module", assets } : null;
       }
-      const cleanId = id.split("?")[0];
-      try {
-        return { content: transformAngular(withCompiler, cleanId), moduleType: "module", assets };
-      } catch (error) {
-        throw new Error(
-          `Angular compilation failed for ${cleanId}: ${(error as Error).message ?? error}`,
-        );
-      }
+      // ngtsc output bypasses core's define fold (plugin
+      // transforms run after it); fold import.meta.env here.
+      const folded = compiled
+        .replace(/import\.meta\.env\.PROD/g, dev ? "false" : "true")
+        .replace(/import\.meta\.env\.DEV/g, dev ? "true" : "false")
+        .replace(/import\.meta\.env\.MODE/g, JSON.stringify(dev ? "development" : "production"))
+        // ngtsc emits bare ngDevMode references (signal
+        // debug names) that core's define fold never sees.
+        .replace(/(?<![\w$.])ngDevMode(?![\w$])/g, dev ? "true" : "false")
+        .replace(/(?<![\w$.])ngJitMode(?![\w$])/g, "false");
+      return { content: folded, moduleType: "module", assets };
     },
   };
 }
 
 export default angular;
-
-function transformAngular(source: string, id: string): string {
-  const compiled = compileClassDecorators(inlineResources(source, id), id);
-  if (findDecorator(compiled, 0, true) !== -1) {
-    throw new Error(
-      "only class decorators are supported; use input()/output()/inject() " +
-        "instead of member or parameter decorators",
-    );
-  }
-  return compiled;
-}
-
-/** Inline templateUrl/styleUrl/styleUrls resource files. */
-function inlineResources(source: string, id: string): string {
-  const dir = dirname(id);
-  const read = (spec: string) => readFileSync(resolve(dir, spec), "utf8");
-  let out = source.replace(
-    /\btemplateUrl\s*:\s*(["'])([^"']+)\1/g,
-    (_match, _quote, spec: string) => `template: ${JSON.stringify(read(spec))}`,
-  );
-  out = out.replace(/\bstyleUrls\s*:\s*\[([^\]]*)\]/g, (_match, list: string) => {
-    const specs = [...list.matchAll(/(["'])([^"']+)\1/g)].map((m) => m[2]);
-    return `styles: [${specs.map((spec) => JSON.stringify(read(spec))).join(", ")}]`;
-  });
-  out = out.replace(
-    /\bstyleUrl\s*:\s*(["'])([^"']+)\1/g,
-    (_match, _quote, spec: string) => `styles: [${JSON.stringify(read(spec))}]`,
-  );
-  return out;
-}
-
-/**
- * `@Component({...}) export class Foo {}` becomes
- * `export class Foo {} Foo = Component({...})(Foo) || Foo;`
- * for each stacked decorator, innermost first.
- */
-function compileClassDecorators(source: string, id: string): string {
-  let out = "";
-  let index = 0;
-  while (index < source.length) {
-    const at = findDecorator(source, index);
-    if (at === -1) {
-      out += source.slice(index);
-      break;
-    }
-    out += source.slice(index, at);
-    const decorators: string[] = [];
-    let cursor = at;
-    while (source[cursor] === "@") {
-      const end = decoratorEnd(source, cursor);
-      decorators.push(source.slice(cursor + 1, end));
-      cursor = skipWhitespace(source, end);
-    }
-    const classMatch =
-      /^(export\s+default\s+|export\s+)?(abstract\s+)?class\s+([A-Za-z_$][\w$]*)/.exec(
-        source.slice(cursor),
-      );
-    if (!classMatch) {
-      throw new Error(
-        "only class decorators are supported; use input()/output()/inject() " +
-          "instead of member or parameter decorators",
-      );
-    }
-    const name = classMatch[3];
-    const bodyStart = source.indexOf("{", cursor + classMatch[0].length);
-    if (bodyStart === -1) throw new Error(`class ${name} has no body`);
-    const bodyEnd = matchingBrace(source, bodyStart);
-    out += source.slice(cursor, bodyEnd + 1);
-    for (const decorator of decorators.reverse()) {
-      out += `\n${name} = ${decorator}(${name}) || ${name};`;
-    }
-    index = bodyEnd + 1;
-  }
-  void id;
-  return out;
-}
-
-/** Next `@` starting a decorator at statement position. */
-function findDecorator(source: string, from: number, anyPosition = false): number {
-  let index = from;
-  while (index < source.length) {
-    const char = source[index];
-    if (char === '"' || char === "'" || char === "`") {
-      index = skipString(source, index);
-    } else if (char === "/" && source[index + 1] === "/") {
-      const newline = source.indexOf("\n", index);
-      index = newline === -1 ? source.length : newline;
-    } else if (char === "/" && source[index + 1] === "*") {
-      const close = source.indexOf("*/", index + 2);
-      index = close === -1 ? source.length : close + 2;
-    } else if (char === "@" && /[A-Za-z_$]/.test(source[index + 1] ?? "")) {
-      // Statement position: previous non-whitespace is a
-      // statement boundary or start of file. Member and
-      // parameter decorators sit inside the class body and
-      // are caught when their class is compiled only if
-      // they precede it; bare ones are left for the loud
-      // error in the class-decorator scan below.
-      let prev = index - 1;
-      while (prev >= 0 && /\s/.test(source[prev])) prev--;
-      if (anyPosition || prev < 0 || ";{}".includes(source[prev])) return index;
-      index++;
-    } else {
-      index++;
-    }
-  }
-  return -1;
-}
-
-/** End index (exclusive) of the decorator expression at `@`. */
-function decoratorEnd(source: string, at: number): number {
-  let index = at + 1;
-  while (/[\w$.]/.test(source[index] ?? "")) index++;
-  index = skipWhitespace(source, index);
-  if (source[index] !== "(") return index;
-  let depth = 0;
-  while (index < source.length) {
-    const char = source[index];
-    if (char === '"' || char === "'" || char === "`") {
-      index = skipString(source, index);
-      continue;
-    }
-    if (char === "(" || char === "[" || char === "{") depth++;
-    if (char === ")" || char === "]" || char === "}") {
-      depth--;
-      if (depth === 0) return index + 1;
-    }
-    index++;
-  }
-  throw new Error("unterminated decorator expression");
-}
-
-function matchingBrace(source: string, open: number): number {
-  let depth = 0;
-  let index = open;
-  while (index < source.length) {
-    const char = source[index];
-    if (char === '"' || char === "'" || char === "`") {
-      index = skipString(source, index);
-      continue;
-    }
-    if (char === "/" && source[index + 1] === "/") {
-      const newline = source.indexOf("\n", index);
-      index = newline === -1 ? source.length : newline;
-      continue;
-    }
-    if (char === "/" && source[index + 1] === "*") {
-      const close = source.indexOf("*/", index + 2);
-      index = close === -1 ? source.length : close + 2;
-      continue;
-    }
-    if (char === "{") depth++;
-    if (char === "}") {
-      depth--;
-      if (depth === 0) return index;
-    }
-    index++;
-  }
-  throw new Error("unterminated class body");
-}
-
-function skipString(source: string, start: number): number {
-  const quote = source[start];
-  let index = start + 1;
-  while (index < source.length) {
-    const char = source[index];
-    if (char === "\\") {
-      index += 2;
-      continue;
-    }
-    if (quote === "`" && char === "$" && source[index + 1] === "{") {
-      index = matchingBrace(source, index + 1) + 1;
-      continue;
-    }
-    if (char === quote) return index + 1;
-    index++;
-  }
-  return index;
-}
-
-function skipWhitespace(source: string, index: number): number {
-  while (/\s/.test(source[index] ?? "")) index++;
-  return index;
-}

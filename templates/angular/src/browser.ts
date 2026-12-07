@@ -1,6 +1,5 @@
 "use client-entry";
 
-import "@angular/compiler";
 import { enableProdMode, provideZonelessChangeDetection } from "@angular/core";
 import { bootstrapApplication, provideClientHydration } from "@angular/platform-browser";
 import { provideRouter } from "@angular/router";

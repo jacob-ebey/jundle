@@ -1,8 +1,7 @@
-import { Component, signal } from "@angular/core";
+import { Component, input, signal } from "@angular/core";
 
 @Component({
   selector: "app-counter",
-  inputs: ["initialCount"],
   template: `
     <div
       class="counter -mx-4 mt-4 rounded-sm border border-dashed border-sky-400 p-4 [font-variant-numeric:tabular-nums]"
@@ -26,10 +25,10 @@ import { Component, signal } from "@angular/core";
   `,
 })
 export class Counter {
-  initialCount = 0;
+  initialCount = input(0);
   count = signal(0);
 
   ngOnInit() {
-    this.count.set(this.initialCount);
+    this.count.set(this.initialCount());
   }
 }

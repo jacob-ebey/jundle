@@ -20,6 +20,12 @@
   "scripts": {
     "build": "tsc"
   },
+  "dependencies": {
+    "@angular/compiler": "catalog:",
+    "@angular/compiler-cli": "catalog:",
+    "@babel/core": "catalog:",
+    "typescript": "npm:typescript@~6.0.3"
+  },
   "devDependencies": {
     "@tsconfig/node-ts": "catalog:",
     "@tsconfig/node26": "catalog:",

@@ -1,6 +1,5 @@
 "use server-entry";
 
-import "@angular/compiler";
 import { assetTags, withAssets } from "@jundle/angular/server";
 import { CSP_NONCE, enableProdMode, provideZonelessChangeDetection } from "@angular/core";
 import { bootstrapApplication } from "@angular/platform-browser";
@@ -56,9 +55,7 @@ export async function render(url: string): Promise<Response> {
 
 export function cspHeader(nonce: string): string {
   return [
-    // Angular JIT compiles templates with the Function
-    // constructor, so script-src needs 'unsafe-eval'.
-    `script-src 'self' 'nonce-${nonce}' 'unsafe-eval'`,
+    `script-src 'self' 'nonce-${nonce}'`,
     `style-src 'self' 'nonce-${nonce}' https://fonts.googleapis.com`,
     `font-src 'self' https://fonts.gstatic.com`,
   ].join("; ");
