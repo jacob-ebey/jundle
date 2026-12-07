@@ -296,6 +296,8 @@ const Bundle = struct {
 const Plugin = struct {
     name: []const u8,
     server_dom: []const u8 = "react-server-dom-jundle",
+    /// @jundle/vue injectAssets option; defaults true.
+    inject_assets: bool = true,
 };
 
 const Mode = enum { development, production };
@@ -366,6 +368,13 @@ fn contextFor(bundle: usize, env: ?[]const u8) ?[]const u8 {
 fn hasPlugin(name: []const u8) bool {
     for (config.plugins) |plugin| {
         if (std.mem.eql(u8, plugin.name, name)) return true;
+    }
+    return false;
+}
+
+fn vueInjectsAssets() bool {
+    for (config.plugins) |plugin| {
+        if (std.mem.eql(u8, plugin.name, "@jundle/vue")) return plugin.inject_assets;
     }
     return false;
 }
@@ -652,6 +661,7 @@ fn parseConfig(root: Json) BuildError!Config {
             .name = name,
             .server_dom = jsonString(jsonGet(options orelse .null, "serverDom")) orelse
                 "react-server-dom-jundle",
+            .inject_assets = jsonBool(jsonGet(options orelse .null, "injectAssets"), true),
         });
     }
 
@@ -4248,7 +4258,7 @@ fn buildParsedModule(
     // React asset transforms (PORT.md §6). Style preinit
     // runs on BOTH server and client transforms: components
     // render in both places and both need their styles.
-    if (is_server_entry and hasPlugin("@jundle/vue")) {
+    if (is_server_entry and vueInjectsAssets()) {
         try assetTransform(index, bundle, env, file, .vue_server_entry);
     } else if (reactPlugin() != null) {
         if (is_server_entry) {

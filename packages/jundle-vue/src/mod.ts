@@ -12,6 +12,12 @@ import type { JundlePlugin } from "jundle";
 export type VueOptions = {
   /** Production mode for the SFC compiler (hashed CSS vars, no dev warnings). */
   isProd?: boolean;
+  /**
+   * Inject required assets (client entry scripts, preloads,
+   * styles) into "use server-entry" modules. Defaults to
+   * true; set false to handle assets yourself.
+   */
+  injectAssets?: boolean;
 };
 
 const STYLE_QUERY = "?vue&type=style&index=";
@@ -175,6 +181,7 @@ export function vue(options: VueOptions = {}): JundlePlugin {
 
   return {
     name: "@jundle/vue",
+    ...({ options: { injectAssets: options.injectAssets ?? true } } as object),
     resolve(request) {
       if (styles.has(request)) {
         return { external: false, id: request, moduleType: "css" };

@@ -781,6 +781,47 @@ test("unknown-extension modules are transformed by plugins pre-parse", async (t)
   await assert.rejects(buildMain(root), /no plugin handled the "\.foo" module type/);
 });
 
+test("vue injectAssets false skips the server-entry assets transform", async (t) => {
+  // Arrange
+  const files = {
+    "src/render.js":
+      '"use server-entry";\nimport "./browser.js";\nexport function render() { return "ok"; }\n',
+    "src/browser.js": '"use client-entry";\nexport const boot = true;\n',
+    "node_modules/@jundle/vue/package.json":
+      '{"name":"@jundle/vue","type":"module","exports":{".":"./index.js","./server":"./server.js"}}',
+    "node_modules/@jundle/vue/index.js": "export {};\n",
+    "node_modules/@jundle/vue/server.js":
+      "export function registerAssets(assets) { (globalThis.__vueAssets ??= []).push(assets); }\n",
+  };
+  const config = (root, injectAssets) => ({
+    root,
+    clientBundle: "browser",
+    serverBundle: "node",
+    bundles: {
+      browser: {},
+      node: { entries: ["./src/render.js"] },
+    },
+    plugins: [{ name: "@jundle/vue", options: { injectAssets } }],
+  });
+
+  // Act
+  const onRoot = makeProject(t, files);
+  const on = await build(config(onRoot, true));
+  const onEntry = await importEntry(onRoot, on, "node");
+  const offRoot = makeProject(t, files);
+  const off = await build(config(offRoot, false));
+  const offEntry = await importEntry(offRoot, off, "node");
+
+  // Assert: rendering registers assets only when enabled.
+  globalThis.__vueAssets = [];
+  assert.equal(onEntry.render(), "ok");
+  assert.equal(globalThis.__vueAssets.length, 1);
+  assert.match(globalThis.__vueAssets[0].scripts[0], /^\/browser-.*\.js$/);
+  globalThis.__vueAssets = [];
+  assert.equal(offEntry.render(), "ok");
+  assert.equal(globalThis.__vueAssets.length, 0);
+});
+
 test("css url imports point at the transformed CSS asset", async (t) => {
   // Arrange: the stylesheet is also imported normally, so
   // exactly one transformed asset should exist.
