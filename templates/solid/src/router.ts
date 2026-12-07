@@ -1,4 +1,4 @@
-import { createRouter, defineRoutes, memoryHistory } from "@solidjs/router";
+import { createRouter, defineRoutes } from "@solidjs/router";
 import { lazy } from "solid-js";
 
 export const routes = defineRoutes([
@@ -16,9 +16,6 @@ export const routes = defineRoutes([
 
 export const Router = createRouter({ routes });
 
-export function createServerRouter(url: string) {
-  return createRouter({ routes, history: memoryHistory(url) });
-}
 
 export function titleFor(url: string): string {
   const match = Router.match(url)?.at(-1);

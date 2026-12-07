@@ -4,7 +4,7 @@ import { assetTags, withAssets } from "@jundle/solid/server";
 import { renderToStream } from "@solidjs/web";
 
 import Document from "./components/document.tsx";
-import { createServerRouter, titleFor } from "./router.ts";
+import { Router, titleFor } from "./router.ts";
 
 // The client entry and global styles: the Solid plugin
 // auto-injects the assets this server-entry reaches
@@ -14,7 +14,6 @@ import "./styles.css";
 
 export async function render(url: string): Promise<Response> {
   const nonce = crypto.randomUUID();
-  const ServerRouter = createServerRouter(url);
   // The document shell is a Solid component; assets inject
   // into its head before any content.
   const { result, assets } = await withAssets(async () =>
@@ -22,7 +21,7 @@ export async function render(url: string): Promise<Response> {
     renderToStream(
       () => (
         <Document title={titleFor(url)} nonce={nonce}>
-          <ServerRouter>{(props) => <>{props.children}</>}</ServerRouter>
+          <Router url={url}>{(props) => <>{props.children}</>}</Router>
         </Document>
       ),
       // Lazy route assets are handled by jundle's asset
