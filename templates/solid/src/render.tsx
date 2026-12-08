@@ -1,6 +1,6 @@
 "use server-entry";
 
-import { assetTags, withAssets } from "@jundle/solid/server";
+import { assetTags, lazyAssetManifest, withAssets } from "@jundle/solid/server";
 import { renderToStream } from "@solidjs/web";
 
 import Document from "./components/document.tsx";
@@ -24,10 +24,11 @@ export async function render(url: string): Promise<Response> {
             <Router url={url}>{(props) => <>{props.children}</>}</Router>
           </Document>
         ),
-        // Lazy route assets are handled by jundle's asset
-        // injection; Solid only needs a manifest to resolve
-        // lazy components against.
-        { nonce, manifest: () => ({ js: [], css: [] }) },
+        // The Solid plugin injects each lazy route module's
+        // $$moduleUrl (its client chunk / dev module URL);
+        // lazyAssetManifest resolves it so Solid preloads
+        // the route for hydration.
+        { nonce, manifest: lazyAssetManifest },
       ),
   );
   const html = "<!doctype html>" + result.replace("</head>", `${assetTags(assets, nonce)}</head>`);

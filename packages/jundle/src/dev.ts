@@ -83,6 +83,12 @@ export class ModuleService implements DevModuleService {
   private retainedId: number | null = null;
   private versions = new Map<string, number>();
   private hashes = new Map<string, string>();
+  /** Hash of the stylesheet text last served for a CSS
+   * module id. A CSS module's JS is only a link stub, so
+   * its text is tracked separately: a stylesheet fetched
+   * through its <link> (never imported as JS) still gets a
+   * baseline to compare the next generation against. */
+  private cssHashes = new Map<string, string>();
   private listeners: ((files: string[]) => void)[] = [];
   private updateListeners: ((update: HmrUpdate) => void)[] = [];
   private discoverListeners: (() => void)[] = [];
@@ -240,7 +246,14 @@ export class ModuleService implements DevModuleService {
   async css(id: string, generationId?: number): Promise<string> {
     const generation = this.generationById(generationId);
     if (generation.modules.has(id)) await this.ensureCoreModule(id, generation);
-    return generation.session.devCss(id);
+    const text = await generation.session.devCss(id);
+    // Record the baseline for change detection, but only
+    // from the current generation: an explicit ?g= request
+    // for a retained older generation must not rewind it.
+    if (generation.id === this.currentId) {
+      this.cssHashes.set(id, createHash("sha256").update(text).digest("hex"));
+    }
+    return text;
   }
 
   /** Asset bytes, from the requested generation's session. */
@@ -410,12 +423,38 @@ export class ModuleService implements DevModuleService {
       code = { ...code, code: await this.expandClosureTokens(generation, code.code) };
     }
     generation.code.set(cacheKey, code);
-    const hash = createHash("sha256").update(code.code).digest("hex");
-    const hashKey = id;
-    if (this.hashes.has(hashKey) && this.hashes.get(hashKey) !== hash) {
+    // A CSS module's JS is only a link stub; the stylesheet
+    // text is its real content, so hash that too. Without
+    // it a style-only edit — an external .css file, or a
+    // component <style> block whose compiled JS is
+    // unchanged — bumps no version, computes no HMR update,
+    // and the browser keeps the stale stylesheet.
+    let cssHash: string | undefined;
+    if (mod.css) {
+      const text = await generation.session.devCss(id);
+      cssHash = createHash("sha256").update(text).digest("hex");
+    }
+    const hash = createHash("sha256")
+      .update(cssHash ? `${code.code}\0${cssHash}` : code.code)
+      .digest("hex");
+    const previousHash = this.hashes.get(id);
+    const previousCssHash = this.cssHashes.get(id);
+    if (
+      (previousHash !== undefined && previousHash !== hash) ||
+      // The module was only ever fetched as a stylesheet
+      // <link>, never as JS: compare against the served
+      // text baseline instead.
+      (previousHash === undefined &&
+        cssHash !== undefined &&
+        previousCssHash !== undefined &&
+        previousCssHash !== cssHash)
+    ) {
       this.versions.set(id, this.version(id) + 1);
     }
-    this.hashes.set(hashKey, hash);
+    this.hashes.set(id, hash);
+    if (cssHash !== undefined && generation.id >= this.currentId) {
+      this.cssHashes.set(id, cssHash);
+    }
     return code;
   }
 
@@ -715,6 +754,20 @@ export class ModuleService implements DevModuleService {
       const changedFiles = new Set(
         files.map((file) => path.relative(this.root, canonicalPath(file))),
       );
+      // A virtual CSS module derived from a source file by
+      // query suffix (a component <style> block, e.g.
+      // `counter.svelte?svelte&type=style&lang.css`) is not
+      // itself the changed file, so matching modules by file
+      // alone never retransforms it: a style-only edit would
+      // compute no update at all. It is retransformed after
+      // the changed file's own modules, so the plugin state
+      // it loads from (the freshly compiled component) is
+      // already refreshed. The component JS is unchanged by
+      // a style-only edit, so only the CSS module's version
+      // bumps and the update swaps the stylesheet without
+      // re-evaluating (remounting) the component.
+      const derivedCss = (mod: GraphModule) =>
+        mod.css && [...changedFiles].some((file) => mod.file.startsWith(`${file}?`));
       const changed: string[] = [];
       try {
         // Rediscover entry roots first so closure-sensitive
@@ -771,9 +824,14 @@ export class ModuleService implements DevModuleService {
           // whose asset hints name it. Walk that frontier
           // instead of retransforming every closure-
           // sensitive module in the graph.
-          const queue = [...previous.modules.values()].filter(
-            (mod) => mod.loaded && mod.kind !== "external" && changedFiles.has(mod.file),
-          );
+          const queue = [
+            ...[...previous.modules.values()].filter(
+              (mod) => mod.loaded && mod.kind !== "external" && changedFiles.has(mod.file),
+            ),
+            ...[...previous.modules.values()].filter(
+              (mod) => mod.loaded && mod.kind !== "external" && derivedCss(mod),
+            ),
+          ];
           const processed = new Set<string>();
           while (queue.length > 0) {
             const mod = queue.shift()!;
@@ -781,6 +839,7 @@ export class ModuleService implements DevModuleService {
             processed.add(mod.id);
             const report =
               changedFiles.has(mod.file) ||
+              derivedCss(mod) ||
               mod.serverEntry ||
               mod.client ||
               mod.file === "jundle:ssr-manifest" ||
@@ -816,15 +875,28 @@ export class ModuleService implements DevModuleService {
             }
           }
         } else {
-          for (const mod of previous.modules.values()) {
-            if (!mod.loaded || mod.kind === "external") continue;
+          // Derived CSS modules go last, after the changed
+          // file's own modules refresh the plugin state they
+          // load from (see derivedCss above).
+          const mods = [...previous.modules.values()]
+            .filter(
+              (mod) =>
+                mod.kind !== "external" &&
+                // A changed file's module is retransformed
+                // even if it is only a placeholder in the
+                // previous generation; skipping it would
+                // silently drop the edit.
+                (mod.loaded || changedFiles.has(mod.file) || derivedCss(mod)),
+            )
+            .sort((a, b) => Number(derivedCss(a)) - Number(derivedCss(b)));
+          for (const mod of mods) {
             const fileChanged = changedFiles.has(mod.file);
             const closureSensitive =
               mod.serverEntry ||
               mod.client ||
               mod.file === "jundle:ssr-manifest" ||
               mod.file === "jundle:server-functions-manifest";
-            if (!fileChanged && !closureSensitive) continue;
+            if (!fileChanged && !closureSensitive && !derivedCss(mod)) continue;
             await retransform(mod, true);
           }
         }
@@ -904,7 +976,15 @@ export class ModuleService implements DevModuleService {
       }
     }
     for (const mod of previous.modules.values()) {
-      if (!generation.modules.has(mod.id)) {
+      const existing = generation.modules.get(mod.id);
+      // Entry rediscovery leaves import targets as unloaded
+      // placeholders. Seeding must replace those with the
+      // previous loaded metadata, not just fill missing ids:
+      // a placeholder left behind reads as "not loaded" to
+      // the next invalidation, which then skips the module
+      // entirely — a later edit to it computes an empty
+      // update and the browser silently keeps stale content.
+      if (!existing || (mod.loaded && !existing.loaded)) {
         generation.modules.set(mod.id, mod);
         generation.seeded.add(mod.id);
       }
@@ -937,7 +1017,12 @@ export class ModuleService implements DevModuleService {
     changed: string[],
     changedFiles: Set<string>,
   ): Promise<HmrUpdate> {
-    if (changed.length === 0) return { type: "update", updates: [] };
+    // A changed file that bumped no module version must
+    // never broadcast as an empty update: the browser would
+    // silently keep stale content. Reload instead.
+    if (changed.length === 0) {
+      return changedFiles.size === 0 ? { type: "update", updates: [] } : { type: "full-reload" };
+    }
     const clientBundle = this.config.clientBundle ?? "browser";
     const importers = new Map<string, string[]>();
     for (const gen of [previous, generation]) {
@@ -1095,7 +1180,35 @@ function connect() {
   });
   socket.addEventListener("close", () => setTimeout(connect, 1000));
 }
+function cssLinkId(link) {
+  const tagged = link.getAttribute("data-jundle-css");
+  if (tagged) return tagged;
+  // Stylesheets injected into the SSR document carry no
+  // data attribute; their href still names the CSS module.
+  try {
+    const pathname = new URL(link.href, location.href).pathname;
+    if (pathname.startsWith("/__jundle/css/")) {
+      return decodeURIComponent(pathname.slice("/__jundle/css/".length));
+    }
+  } catch {}
+  return null;
+}
 async function applyUpdate(update) {
+  // A stylesheet update swaps the <link> in place and
+  // nothing else: importing the CSS module's JS stub would
+  // only re-append a link, and no component re-evaluates,
+  // so component state survives a style-only edit.
+  if (update.id === update.acceptedId) {
+    let swapped = false;
+    for (const link of document.querySelectorAll('link[rel="stylesheet"]')) {
+      if (cssLinkId(link) === update.id) {
+        link.setAttribute("data-jundle-css", update.id);
+        link.href = "/__jundle/css/" + encodeURIComponent(update.id) + "?v=" + update.version;
+        swapped = true;
+      }
+    }
+    if (swapped) return;
+  }
   const url = "/__jundle/module/" + encodeURIComponent(update.acceptedId) + "?v=" + update.version;
   const context = contexts.get(update.acceptedId);
   const depContext = contexts.get(update.id);
@@ -1127,10 +1240,10 @@ async function applyUpdate(update) {
   for (const entry of depAcceptSnapshot) {
     if (!entry.deps) { entry.cb(mod); handled = true; }
   }
-  for (const link of document.querySelectorAll("link[data-jundle-css]")) {
-    const id = link.getAttribute("data-jundle-css");
-    if (id === update.id) {
-      link.href = "/__jundle/css/" + encodeURIComponent(id) + "?v=" + update.version;
+  for (const link of document.querySelectorAll('link[rel="stylesheet"]')) {
+    if (cssLinkId(link) === update.id) {
+      link.setAttribute("data-jundle-css", update.id);
+      link.href = "/__jundle/css/" + encodeURIComponent(update.id) + "?v=" + update.version;
       handled = true;
     }
   }

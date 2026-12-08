@@ -14,6 +14,7 @@ import { pathToFileURL } from "node:url";
 import { build, createSondaReport } from "../packages/jundle/dist/node/mod.js";
 import { cjsToEsm } from "../packages/jundle/dist/node/plugins/cjs-to-esm.js";
 import { react } from "../packages/jundle/dist/node/plugins/react.js";
+import { solid } from "../packages/jundle-solid/dist/node/mod.js";
 
 // Arrange helper: write a project to a fresh temp dir.
 function makeProject(t, files) {
@@ -918,6 +919,54 @@ test("solid injectAssets false skips the server-entry assets transform", async (
   globalThis.__solidAssets = [];
   assert.equal(offEntry.render(), "ok");
   assert.equal(globalThis.__solidAssets.length, 0);
+});
+
+test("solid lazy module $$moduleUrl names its client chunk", async (t) => {
+  // Arrange: a lazy page reached by dynamic import from both
+  // the client entry and the server entry, plus a server-only
+  // module (no client copy). Solid's lazy() preloads a
+  // server-rendered component through the loaded module's
+  // $$moduleUrl, so the plugin must inject it on server
+  // copies, expanded to the client chunk URL; the
+  // server-only module's must expand to "" instead of
+  // failing the build.
+  const root = makeProject(t, {
+    "src/browser.ts": '"use client-entry";\nexport const load = () => import("./page.ts");\n',
+    "src/page.ts": 'export default function Page() { return "hi"; }\n',
+    "src/server-only.ts": "export const serverOnly = 1;\n",
+    "src/render.ts":
+      '"use server-entry";\n' +
+      'import "./browser.ts";\n' +
+      'import * as serverOnlyModule from "./server-only.ts";\n' +
+      'export async function render() {\n' +
+      '  const page = await import("./page.ts");\n' +
+      "  return [page.$$moduleUrl, serverOnlyModule.$$moduleUrl];\n" +
+      "}\n",
+  });
+
+  // Act
+  const result = await build({
+    root,
+    clientBundle: "browser",
+    serverBundle: "node",
+    bundles: {
+      browser: { graph: { resolution: { context: "solid-client" } } },
+      node: {
+        entries: ["./src/render.ts"],
+        graph: { resolution: { context: "solid-server" } },
+      },
+    },
+    plugins: [solid()],
+  });
+  const entry = await importEntry(root, result, "node");
+  const [pageUrl, serverOnlyUrl] = await entry.render();
+
+  // Assert: the lazy page names an emitted client chunk;
+  // the server-only module has no client URL.
+  assert.match(pageUrl, /^\/page-.*\.js$/);
+  const browserOut = path.join(root, result.manifest.bundles.browser.outDir);
+  assert.equal(fs.existsSync(path.join(browserOut, pageUrl)), true);
+  assert.equal(serverOnlyUrl, "");
 });
 
 test("remix injectAssets false skips the server-entry assets transform", async (t) => {

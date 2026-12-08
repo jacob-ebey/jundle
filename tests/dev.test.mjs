@@ -9,6 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 
+import { angular } from "../packages/jundle-angular/dist/node/mod.js";
 import { dev } from "../packages/jundle/dist/node/mod.js";
 import { nodeRunner } from "../packages/jundle/dist/node/node-runner.js";
 
@@ -817,4 +818,190 @@ test("dev assets use stable URLs with ETag revalidation", async (t) => {
   assert.equal(changed.status, 200);
   assert.equal(await changed.text(), "LOGO-V2");
   assert.notEqual(changed.headers.get("etag"), etag);
+});
+
+test("style-only edit of a component updates only its derived CSS module", async (t) => {
+  // Arrange: a component whose <style> block compiles to a
+  // virtual CSS module derived by query suffix (the Svelte
+  // plugin's shape), with the component as a hot boundary.
+  const styles = new Map();
+  const plugin = {
+    name: "widget-style",
+    resolve(request) {
+      if (styles.has(request)) return { external: false, id: request, moduleType: "css" };
+      return null;
+    },
+    load(id) {
+      const css = styles.get(id);
+      if (css === undefined) return null;
+      return { content: css, moduleType: "css", dependencies: [id.split("?")[0]] };
+    },
+    transform(_type, content, id) {
+      if (!id.endsWith(".widget") || typeof content !== "string") return null;
+      const style = content.match(/<style>([\s\S]*?)<\/style>/)?.[1] ?? "";
+      const virtualId = `${id}?type=style&lang.css`;
+      styles.set(virtualId, style);
+      const body = content.replace(/<style>[\s\S]*?<\/style>/, "");
+      return {
+        content: `import ${JSON.stringify(virtualId)};\n${body}`,
+        moduleType: "module",
+        hot: { boundary: true },
+      };
+    },
+  };
+  const root = makeProject(t, {
+    ...basicFiles,
+    "src/client.js": 'import { w } from "./widget.widget";\nconsole.log(w);\n',
+    "src/widget.widget": 'export const w = "w";\n<style>.box { color: red; }</style>\n',
+  });
+  const cfg = config(root);
+  cfg.plugins = [nodeRunner({ bundles: ["node"] }), plugin];
+  const server = await dev(cfg, { port: 0 });
+  t.after(() => server.close());
+  const client = server.service.graph.modules.find((m) => m.file === "src/client.js");
+  await server.service.moduleCode(client.id);
+  const widget = server.service.graph.modules.find((m) => m.file === "src/widget.widget");
+  assert.ok(widget, "component discovered");
+  await server.service.moduleCode(widget.id);
+  const css = server.service.graph.modules.find((m) => m.css);
+  assert.ok(css, "derived CSS module discovered");
+  await server.service.moduleCode(css.id);
+  const widgetVersion = server.service.version(widget.id);
+  const cssVersion = server.service.version(css.id);
+
+  // Act: edit only the <style> block; the compiled JS is
+  // unchanged.
+  fs.writeFileSync(
+    path.join(root, "src/widget.widget"),
+    'export const w = "w";\n<style>.box { color: blue; }</style>\n',
+  );
+  const update = await server.service.invalidate([path.join(root, "src/widget.widget")]);
+
+  // Assert: the update is the CSS module alone, accepted at
+  // itself, so the browser swaps the stylesheet without
+  // re-evaluating the component; its version does not move.
+  assert.equal(update.type, "update");
+  assert.deepEqual(update.updates, [{ id: css.id, acceptedId: css.id, version: cssVersion + 1 }]);
+  assert.equal(server.service.version(widget.id), widgetVersion);
+  assert.match(
+    await (await fetch(`${server.url}/__jundle/css/${encodeURIComponent(css.id)}`)).text(),
+    /blue/,
+  );
+});
+
+test("editing an external stylesheet updates only the CSS module", async (t) => {
+  // Arrange: the client imports a stylesheet; it is fetched
+  // as a <link> (baseline served text), never as JS.
+  const root = makeProject(t, {
+    ...basicFiles,
+    "src/client.js": 'import "./styles.css";\nimport { msg } from "./msg.js";\nconsole.log(msg);\n',
+    "src/styles.css": ".box { color: red; }\n",
+  });
+  const server = await dev(config(root), { port: 0 });
+  t.after(() => server.close());
+  const client = server.service.graph.modules.find((m) => m.file === "src/client.js");
+  await server.service.moduleCode(client.id);
+  const css = server.service.graph.modules.find((m) => m.css);
+  assert.ok(css, "css module discovered");
+  assert.match(
+    await (await fetch(`${server.url}/__jundle/css/${encodeURIComponent(css.id)}`)).text(),
+    /red/,
+  );
+  const clientVersion = server.service.version(client.id);
+  const cssVersion = server.service.version(css.id);
+
+  // Act
+  fs.writeFileSync(path.join(root, "src/styles.css"), ".box { color: blue; }\n");
+  const update = await server.service.invalidate([path.join(root, "src/styles.css")]);
+
+  // Assert: a stylesheet swap, not a full reload, and the
+  // importing module is not re-evaluated.
+  assert.equal(update.type, "update");
+  assert.deepEqual(update.updates, [{ id: css.id, acceptedId: css.id, version: cssVersion + 1 }]);
+  assert.equal(server.service.version(client.id), clientVersion);
+  assert.match(
+    await (await fetch(`${server.url}/__jundle/css/${encodeURIComponent(css.id)}`)).text(),
+    /blue/,
+  );
+});
+
+test("server edit after client HMR edit/restore cycles still reloads with new content", async (t) => {
+  // Arrange: a self-accepting client module and a server-only
+  // module, both loaded.
+  const clientV1 =
+    'import { msg } from "./msg.js";\nconsole.log(msg);\nif (import.meta.hot) import.meta.hot.accept();\n';
+  const root = makeProject(t, {
+    ...basicFiles,
+    "src/client.js": clientV1,
+    "src/server-msg.js": 'export const serverMsg = "server-v1";\n',
+    "src/server.js":
+      'import { serverMsg } from "./server-msg.js";\n' +
+      "export default { fetch() { return new Response(serverMsg); } };\n",
+  });
+  const server = await dev(config(root), { port: 0 });
+  t.after(() => server.close());
+  const client = server.service.graph.modules.find((m) => m.file === "src/client.js");
+  await server.service.moduleCode(client.id);
+  assert.equal(await (await fetch(`${server.url}/`)).text(), "server-v1");
+
+  // Act: two client edit/restore cycles, each an in-place
+  // HMR update, then a server-only edit.
+  for (let cycle = 1; cycle <= 2; cycle++) {
+    fs.writeFileSync(path.join(root, "src/client.js"), clientV1.replace("msg)", `msg + ${cycle})`));
+    const edit = await server.service.invalidate([path.join(root, "src/client.js")]);
+    assert.equal(edit.type, "update", `client edit ${cycle} is an HMR update`);
+    fs.writeFileSync(path.join(root, "src/client.js"), clientV1);
+    const restore = await server.service.invalidate([path.join(root, "src/client.js")]);
+    assert.equal(restore.type, "update", `client restore ${cycle} is an HMR update`);
+  }
+  fs.writeFileSync(
+    path.join(root, "src/server-msg.js"),
+    'export const serverMsg = "server-v2";\n',
+  );
+  const serverEdit = await server.service.invalidate([path.join(root, "src/server-msg.js")]);
+
+  // Assert: the server edit still produces a full reload
+  // (flight refetch in RSC) and the runner serves the new
+  // generation's content.
+  assert.equal(serverEdit.type, "full-reload");
+  assert.equal(await (await fetch(`${server.url}/`)).text(), "server-v2");
+});
+
+test("angular HMR boundary fingerprint ignores template edits, catches logic edits", async (t) => {
+  const root = makeProject(t, {});
+  fs.symlinkSync(
+    new URL("../templates/angular/node_modules", import.meta.url).pathname,
+    path.join(root, "node_modules"),
+    "dir",
+  );
+  const counter = path.join(root, "src/counter.ts");
+  fs.mkdirSync(path.dirname(counter), { recursive: true });
+  const source = (label, add) =>
+    'import { Component, signal } from "@angular/core";\n' +
+    `@Component({ selector: "app-counter", template: \`${label}: {{ count() }}\` })\n` +
+    "export class Counter {\n  count = signal(0);\n" +
+    `  ngOnInit() { this.count.set(this.count() + ${add}); }\n}\n`;
+  const plugin = angular();
+  plugin.config({
+    mode: "development",
+    root,
+    clientBundle: "browser",
+    bundles: { browser: {}, node: {} },
+  });
+  const fingerprint = () => {
+    const content = fs.readFileSync(counter, "utf8");
+    const out = plugin.transform("module", content, counter, undefined, "browser");
+    assert.equal(out.hot?.boundary, true);
+    assert.match(out.content, /import\.meta\.hot\.invalidate\(\)/);
+    assert.match(out.content, /__jundle_defineComponent\(i0\.ɵɵdefineComponent/);
+    return /__jundle_angular_logic__ = "([0-9a-f]+)"/.exec(out.content)[1];
+  };
+  fs.writeFileSync(counter, source("Count", 0));
+  const initial = fingerprint();
+  fs.writeFileSync(counter, source("Total", 0)); // template-only
+  plugin.watchChange(counter);
+  assert.equal(fingerprint(), initial);
+  fs.writeFileSync(counter, source("Total", 100)); // method body
+  plugin.watchChange(counter);
+  assert.notEqual(fingerprint(), initial);
 });

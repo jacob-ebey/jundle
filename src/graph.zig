@@ -776,7 +776,12 @@ const ExportRef = struct {
 /// string-literal nodes are recorded here keyed by node index and
 /// expanded at emit.
 const Placeholder = union(enum) {
-    client_reference: struct { target: usize, export_name: ?[]const u8 },
+    /// Client chunk URL for the target file. `optional`
+    /// (the `jundle:client-module-url:` form, e.g. Solid's
+    /// `$$moduleUrl` injected on every server copy) expands
+    /// to "" when the file has no client copy, instead of
+    /// the loud error a real client reference gets.
+    client_reference: struct { target: usize, export_name: ?[]const u8, optional: bool },
     server_reference: struct { target: usize, export_name: ?[]const u8 },
     client_entries: usize, // server-entry node
     client_entry_deps: usize,
@@ -4813,6 +4818,17 @@ fn buildParsedModule(
         }
     }
 
+    // Plugin transforms may emit placeholder literals (e.g.
+    // the Solid plugin's `$$moduleUrl` client reference) in
+    // ordinary modules, not only in the asset/reference
+    // modules core generates itself: intern them all here,
+    // before linking. Already-interned literals are blanked,
+    // so the earlier interns above stay authoritative. The
+    // source check keeps the tree scan off modules that
+    // cannot carry a placeholder literal.
+    if (std.mem.indexOf(u8, modulePtr(index).?.source, "jundle:") != null) {
+        try internPlaceholders(index);
+    }
     try linkModule(index, bundle, env, file, chain);
     try loadCssDeps(index, bundle, file, chain);
 }
@@ -4833,8 +4849,9 @@ fn internPlaceholders(index: usize) BuildError!void {
         };
         const value = tree.string(lit.value);
         const placeholder: ?Placeholder = blk: {
-            const prefixes = [_]struct { prefix: []const u8, kind: enum { client_ref, server_ref, entries, deps, preload, css_assets } }{
+            const prefixes = [_]struct { prefix: []const u8, kind: enum { client_ref, client_module_url, server_ref, entries, deps, preload, css_assets } }{
                 .{ .prefix = "jundle:client-reference:", .kind = .client_ref },
+                .{ .prefix = "jundle:client-module-url:", .kind = .client_module_url },
                 .{ .prefix = "jundle:server-reference:", .kind = .server_ref },
                 .{ .prefix = "jundle:client-entries:", .kind = .entries },
                 .{ .prefix = "jundle:client-entry-deps:", .kind = .deps },
@@ -4848,9 +4865,10 @@ fn internPlaceholders(index: usize) BuildError!void {
                 const key = if (hash) |h| rest[0..h] else rest;
                 const target = node_by_key.get(key) orelse index;
                 break :blk switch (entry.kind) {
-                    .client_ref => .{ .client_reference = .{
+                    .client_ref, .client_module_url => .{ .client_reference = .{
                         .target = target,
                         .export_name = if (hash) |h| rest[h + 1 ..] else null,
+                        .optional = entry.kind == .client_module_url,
                     } },
                     .server_ref => .{ .server_reference = .{
                         .target = target,
@@ -5052,6 +5070,8 @@ fn placeholderLiteral(placeholder: Placeholder) BuildError![]const u8 {
     return switch (placeholder) {
         .client_reference => |ref| if (ref.export_name) |name|
             std.fmt.allocPrint(alloc(), "jundle:client-reference:{s}#{s}", .{ nodes.items[ref.target].key, name })
+        else if (ref.optional)
+            std.fmt.allocPrint(alloc(), "jundle:client-module-url:{s}", .{nodes.items[ref.target].key})
         else
             std.fmt.allocPrint(alloc(), "jundle:client-reference:{s}", .{nodes.items[ref.target].key}),
         .server_reference => |ref| if (ref.export_name) |name|
@@ -12221,7 +12241,10 @@ fn expandPlaceholders(index: usize, tree: *ast.Tree) BuildError!void {
                 const replacement: []const u8 = switch (placeholder) {
                     .client_reference => |ref| blk: {
                         const file = nodes.items[ref.target].file;
-                        const client_chunk = clientChunkForFile(file) orelse
+                        const client_chunk = clientChunkForFile(file) orelse {
+                            // Optional module-url: no client
+                            // copy, no URL (see Placeholder).
+                            if (ref.optional) break :blk "";
                             return failAt(
                                 nodes.items[index].file,
                                 module.source,
@@ -12229,6 +12252,7 @@ fn expandPlaceholders(index: usize, tree: *ast.Tree) BuildError!void {
                                 "Client reference to {s} has no chunk in client bundle \"{s}\"",
                                 .{ file, config.client_bundle },
                             );
+                        };
                         const id = try std.fmt.allocPrint(
                             alloc(),
                             "/{s}",

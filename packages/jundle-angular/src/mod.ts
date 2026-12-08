@@ -1,4 +1,5 @@
-import { existsSync, readdirSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, readdirSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, relative, resolve } from "node:path";
 
@@ -25,6 +26,71 @@ export type AngularOptions = {
 const require = createRequire(import.meta.url);
 
 /**
+ * Fingerprint of a component module's emitted code with
+ * everything `ɵɵreplaceMetadata` can hot-swap removed:
+ * imports (a template `imports:` edit adds/removes them),
+ * the `ɵcmp`/`ɵdir`/`ɵpipe` definitions (template, styles,
+ * host bindings, inputs/outputs, dependencies), and the
+ * class-metadata/debug-info registrations (which embed the
+ * decorator, template included). What remains is the class
+ * bodies and other top-level code — logic the existing
+ * instances keep running after a metadata replace. When
+ * the fingerprint changes, the HMR boundary invalidates
+ * (full reload) instead of silently serving stale logic.
+ * Node ranges come from the TypeScript parser, so strings
+ * and template literals cannot confuse the stripping.
+ */
+function logicFingerprint(emittedCode: string): string {
+  const ts = require("typescript");
+  const sourceFile = ts.createSourceFile("component.js", emittedCode, ts.ScriptTarget.ES2022, true);
+  const removals: [number, number][] = [];
+  const isMetadataCall = (node: { expression?: unknown }): boolean => {
+    const expr = node.expression as { kind?: unknown; name?: { text?: string } } | undefined;
+    return (
+      expr !== undefined &&
+      expr.kind === ts.SyntaxKind.PropertyAccessExpression &&
+      (expr.name?.text === "ɵsetClassMetadata" || expr.name?.text === "ɵsetClassDebugInfo")
+    );
+  };
+  const visit = (node: {
+    kind: unknown;
+    name?: { text?: string };
+    expression?: unknown;
+    body?: unknown;
+    forEachChild: (cb: (child: never) => void) => void;
+    getStart: (sf: unknown) => number;
+    getEnd: () => number;
+  }) => {
+    if (node.kind === ts.SyntaxKind.ImportDeclaration) {
+      removals.push([node.getStart(sourceFile), node.getEnd()]);
+      return;
+    }
+    if (
+      node.kind === ts.SyntaxKind.PropertyDeclaration &&
+      (node.name?.text === "ɵcmp" || node.name?.text === "ɵdir" || node.name?.text === "ɵpipe")
+    ) {
+      removals.push([node.getStart(sourceFile), node.getEnd()]);
+      return;
+    }
+    if (node.kind === ts.SyntaxKind.CallExpression && isMetadataCall(node)) {
+      removals.push([node.getStart(sourceFile), node.getEnd()]);
+      return;
+    }
+    node.forEachChild(visit as (child: never) => void);
+  };
+  visit(sourceFile);
+  let fingerprint = "";
+  let cursor = 0;
+  for (const [start, end] of removals.sort((a, b) => a[0] - b[0])) {
+    if (start < cursor) continue;
+    fingerprint += emittedCode.slice(cursor, start);
+    cursor = end;
+  }
+  fingerprint += emittedCode.slice(cursor);
+  return createHash("sha256").update(fingerprint).digest("hex").slice(0, 16);
+}
+
+/**
  * Angular support as a jundle plugin, AOT-compiled with
  * ngtsc (`@angular/compiler-cli`):
  *
@@ -49,33 +115,57 @@ export function angular(options: AngularOptions = {}): JundlePlugin {
   // from scratch on every edit.
   let oldProgram: unknown = undefined;
   let lastEmitted: Map<string, string> | null = null;
-  // Content-keyed SourceFile cache: ngtsc incremental
-  // change detection is SourceFile identity, so unchanged
-  // files must return the identical SourceFile across
-  // programs or every edit recompiles whole-program.
-  const sourceFileCache = new Map<string, { text: string; sourceFile: unknown }>();
+  // Stat-keyed SourceFile cache: ngtsc incremental change
+  // detection is SourceFile identity, so unchanged files
+  // must return the identical SourceFile across programs or
+  // every edit recompiles whole-program. Keying on
+  // (mtimeNs, size) avoids re-reading and re-comparing
+  // every lib/@angular .d.ts on every edit.
+  const sourceFileCache = new Map<string, { mtimeNs: bigint; size: bigint; sourceFile: unknown }>();
   const modifiedResourceFiles = new Set<string>();
   let resourceDependencies: string[] = [];
   let clientBundle: string | undefined;
   let programFiles: string[] = [];
+  // Project file list, re-walked only when watchChange
+  // reports a TypeScript file outside the list (created)
+  // or a listed file that no longer exists (deleted).
+  let programFileList: string[] | null = null;
+  // Linked node_modules output by content hash. The host
+  // drops this plugin's transform cache on any file change
+  // (watchChange plugins manage their own state), so
+  // without this every edit re-runs the Babel linker over
+  // every partially compiled Angular fesm file.
+  const linkCache = new Map<string, string>();
+  let linkerPlugin: unknown = null;
+  // Per-module transform results keyed by source+emit
+  // identity: unchanged modules skip the define folds and
+  // fingerprint hashing on every edit.
+  const transformCache = new Map<
+    string,
+    { source: string; emitted: string; code: string; assets: unknown; hot: boolean }
+  >();
 
   function compileProgram(): Map<string, string> {
     if (emitted) return emitted;
     const ngc = require("@angular/compiler-cli");
     const ts = require("typescript");
-    const files: string[] = [];
-    const walk = (dir: string) => {
-      for (const entry of readdirSync(dir, { withFileTypes: true })) {
-        if (entry.name === "node_modules" || entry.name === "dist") continue;
-        if (entry.name.startsWith(".")) continue;
-        const path = join(dir, entry.name);
-        if (entry.isDirectory()) walk(path);
-        else if (/\.tsx?$/.test(entry.name) && !entry.name.endsWith(".d.ts")) {
-          files.push(path);
+    if (!programFileList) {
+      const files: string[] = [];
+      const walk = (dir: string) => {
+        for (const entry of readdirSync(dir, { withFileTypes: true })) {
+          if (entry.name === "node_modules" || entry.name === "dist") continue;
+          if (entry.name.startsWith(".")) continue;
+          const path = join(dir, entry.name);
+          if (entry.isDirectory()) walk(path);
+          else if (/\.tsx?$/.test(entry.name) && !entry.name.endsWith(".d.ts")) {
+            files.push(path);
+          }
         }
-      }
-    };
-    walk(root);
+      };
+      walk(root);
+      programFileList = files;
+    }
+    const files = programFileList;
     const compilerOptions = {
       target: ts.ScriptTarget.ES2022,
       module: ts.ModuleKind.ESNext,
@@ -111,12 +201,22 @@ export function angular(options: AngularOptions = {}): JundlePlugin {
       if (shouldCreateNewSourceFile) {
         return delegateGetSourceFile(fileName, languageVersion, onError, shouldCreateNewSourceFile);
       }
+      let stat: { mtimeNs: bigint; size: bigint } | undefined;
+      try {
+        stat = statSync(fileName, { bigint: true });
+      } catch {
+        stat = undefined;
+      }
+      const hit = sourceFileCache.get(fileName);
+      if (stat && hit && hit.mtimeNs === stat.mtimeNs && hit.size === stat.size) {
+        return hit.sourceFile;
+      }
       const text = host.readFile(fileName);
       if (text === undefined) return undefined;
-      const hit = sourceFileCache.get(fileName);
-      if (hit && hit.text === text) return hit.sourceFile;
       const sourceFile = ts.createSourceFile(fileName, text, languageVersion, true);
-      sourceFileCache.set(fileName, { text, sourceFile });
+      if (stat) {
+        sourceFileCache.set(fileName, { mtimeNs: stat.mtimeNs, size: stat.size, sourceFile });
+      }
       return sourceFile;
     };
     const result = ngc.performCompilation({
@@ -146,8 +246,14 @@ export function angular(options: AngularOptions = {}): JundlePlugin {
     resourceDependencies = [];
     const compiler = result.program?.compiler;
     if (compiler?.getResourceDependencies) {
-      for (const sourceFile of result.program.getTsProgram().getSourceFiles()) {
-        resourceDependencies.push(...compiler.getResourceDependencies(sourceFile));
+      // Only project files own resources; iterating every
+      // SourceFile (libs, @angular .d.ts) is wasted work.
+      const tsProgram = result.program.getTsProgram();
+      for (const file of files) {
+        const sourceFile = tsProgram.getSourceFile(file);
+        if (sourceFile) {
+          resourceDependencies.push(...compiler.getResourceDependencies(sourceFile));
+        }
       }
     }
     emitted = out;
@@ -158,33 +264,38 @@ export function angular(options: AngularOptions = {}): JundlePlugin {
   }
 
   function link(content: string, id: string): string {
+    const cacheKey = `${id}\0${createHash("sha256").update(content).digest("hex")}`;
+    const cached = linkCache.get(cacheKey);
+    if (cached !== undefined) return cached;
     const babel = require("@babel/core");
-    const { createEs2015LinkerPlugin } = require("@angular/compiler-cli/linker/babel");
+    if (!linkerPlugin) {
+      const { createEs2015LinkerPlugin } = require("@angular/compiler-cli/linker/babel");
+      linkerPlugin = createEs2015LinkerPlugin({
+        fileSystem: {
+          resolve: (...paths: string[]) => resolve(...paths),
+          exists: existsSync,
+          dirname,
+          relative,
+          readFile: () => "",
+        },
+        logger: {
+          level: 1,
+          debug: () => {},
+          info: () => {},
+          warn: console.warn,
+          error: console.error,
+        },
+        sourceMapping: false,
+        linkerJitMode: false,
+      });
+    }
     const result = babel.transformSync(content, {
       filename: id,
       configFile: false,
       babelrc: false,
-      plugins: [
-        createEs2015LinkerPlugin({
-          fileSystem: {
-            resolve: (...paths: string[]) => resolve(...paths),
-            exists: existsSync,
-            dirname,
-            relative,
-            readFile: () => "",
-          },
-          logger: {
-            level: 1,
-            debug: () => {},
-            info: () => {},
-            warn: console.warn,
-            error: console.error,
-          },
-          sourceMapping: false,
-          linkerJitMode: false,
-        }),
-      ],
+      plugins: [linkerPlugin],
     });
+    linkCache.set(cacheKey, result.code);
     return result.code;
   }
 
@@ -195,6 +306,7 @@ export function angular(options: AngularOptions = {}): JundlePlugin {
         dev = userConfig.mode === "development";
       }
       root = resolve(userConfig.root ?? process.cwd());
+      programFileList = null;
       clientBundle = userConfig.clientBundle;
       for (const bundle of Object.values(userConfig.bundles ?? {})) {
         bundle.define ??= {};
@@ -214,6 +326,9 @@ export function angular(options: AngularOptions = {}): JundlePlugin {
       // as logically changing their owning components.
       emitted = null;
       if (!/\.tsx?$/.test(id)) modifiedResourceFiles.add(id);
+      else if (programFileList && (!programFileList.includes(id) || !existsSync(id))) {
+        programFileList = null;
+      }
     },
     transform(moduleType, content, id, _environment, bundleName) {
       if (moduleType !== "module" || typeof content !== "string") return null;
@@ -242,6 +357,17 @@ export function angular(options: AngularOptions = {}): JundlePlugin {
           );
         }
         return assets ? { content, moduleType: "module", assets } : null;
+      }
+      const cacheKey = `${dev}\0${bundleName}\0${cleanId}`;
+      const cached = transformCache.get(cacheKey);
+      if (cached && cached.emitted === compiled && cached.source === content) {
+        return {
+          content: cached.code,
+          moduleType: "module",
+          assets: cached.assets as typeof assets,
+          dependencies: [...programFiles, ...resourceDependencies],
+          ...(cached.hot ? { hot: { boundary: true } } : {}),
+        };
       }
       // ngtsc output bypasses core's define fold (plugin
       // transforms run after it); fold import.meta.env here.
@@ -286,25 +412,65 @@ export function angular(options: AngularOptions = {}): JundlePlugin {
         /@(Injectable|Service)\b/.test(content);
       let code = folded;
       if (componentClasses.length > 0) {
+        // Swap metadata on the live (first-evaluation) type
+        // from the registry, not this evaluation's class:
+        // after the first replace, later evaluations' classes
+        // were never instantiated, so replaceMetadata on
+        // them finds no tView and recreates nothing.
         const swaps = componentClasses
           .map(
             ({ name, isDefault }) =>
-              `if (${name}.\u0275cmp && mod.${isDefault ? "default" : name}?.\u0275cmp) ` +
-              `__jundle_replaceMetadata(${name}, (type) => { type.\u0275cmp = mod.${isDefault ? "default" : name}.\u0275cmp; }, [], []);`,
+              `{ const live = globalThis.__jundleAngularComponentTypes?.get(${JSON.stringify(`${cleanId}#${name}`)}); ` +
+              `if (live?.\u0275cmp && mod.${isDefault ? "default" : name}?.\u0275cmp) ` +
+              `__jundle_replaceMetadata(live, (type) => { type.\u0275cmp = mod.${isDefault ? "default" : name}.\u0275cmp; }, [], []); }`,
           )
           .join("\n    ");
+        // Logic guard: replaceMetadata only swaps the
+        // component definition; existing instances keep the
+        // old class body. If anything outside the metadata
+        // changed (methods, fields, factory, top-level
+        // code), invalidate for a full reload instead of
+        // silently running stale logic. The fingerprint
+        // rides on the module so the previous evaluation's
+        // accept callback can compare against the new one.
+        const logic = logicFingerprint(folded);
+        // NG0912 guard: re-evaluating this module creates a
+        // new class object, and ɵɵdefineComponent generates
+        // the same component ID for it, warning about a
+        // collision with the previous generation's type.
+        // Angular's own HMR applies new metadata to the
+        // existing type (mergeWithExistingDefinition keeps
+        // it regardless), so define the replacement against
+        // the previous type object for this file+class.
+        code = code.replace(
+          /static \u0275cmp = (?:\/\*@__PURE__\*\/ )?([\w$]+)\.\u0275\u0275defineComponent\(/g,
+          "static \u0275cmp = __jundle_defineComponent($1.\u0275\u0275defineComponent, ",
+        );
         code +=
-          `\nimport { \u0275\u0275replaceMetadata as __jundle_replaceMetadata } from "@angular/core";\n` +
-          `if (import.meta.hot) {\n  import.meta.hot.accept((mod) => {\n    if (!mod) return;\n    ${swaps}\n  });\n}\n`;
+          `\nexport const __jundle_angular_logic__ = ${JSON.stringify(logic)};\n` +
+          `import { \u0275\u0275replaceMetadata as __jundle_replaceMetadata } from "@angular/core";\n` +
+          `function __jundle_defineComponent(define, def) {\n` +
+          `  const registry = (globalThis.__jundleAngularComponentTypes ??= new Map());\n` +
+          `  const key = ${JSON.stringify(cleanId)} + "#" + def.type.name;\n` +
+          `  const previous = registry.get(key);\n` +
+          `  if (previous && previous !== def.type) return define({ ...def, type: previous });\n` +
+          `  registry.set(key, def.type);\n` +
+          `  return define(def);\n` +
+          `}\n` +
+          `if (import.meta.hot) {\n  import.meta.hot.accept((mod) => {\n    if (!mod) return;\n` +
+          `    if (mod.__jundle_angular_logic__ !== ${JSON.stringify(logic)}) {\n` +
+          `      import.meta.hot.invalidate();\n      return;\n    }\n    ${swaps}\n  });\n}\n`;
       } else if (injectable) {
         code += `\nif (import.meta.hot) {\n  import.meta.hot.accept(() => import.meta.hot.invalidate());\n}\n`;
       }
+      const hot = componentClasses.length > 0 || injectable;
+      transformCache.set(cacheKey, { source: content, emitted: compiled, code, assets, hot });
       return {
         content: code,
         moduleType: "module",
         assets,
         dependencies: [...programFiles, ...resourceDependencies],
-        ...(componentClasses.length > 0 || injectable ? { hot: { boundary: true } } : {}),
+        ...(hot ? { hot: { boundary: true } } : {}),
       };
     },
   };

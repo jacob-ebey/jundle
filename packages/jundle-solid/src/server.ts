@@ -61,6 +61,21 @@ export function assetTags(assets: SolidAssets, nonce?: string): string {
 }
 
 /**
+ * Asset manifest resolver for Solid's render options
+ * (`manifest: lazyAssetManifest`): the Solid plugin injects
+ * each server module's `$$moduleUrl` as its client chunk
+ * URL (production) or dev module URL, so a lazy()
+ * component's moduleUrl already is the asset to preload
+ * for hydration. A moduleUrl that is not a URL (an explicit
+ * source-path key passed to lazy()) resolves to no assets,
+ * which Solid reports loudly instead of preloading a wrong
+ * URL.
+ */
+export function lazyAssetManifest(moduleUrl: string): { js: string[]; css: string[] } {
+  return /^(?:\/|https?:\/\/)/.test(moduleUrl) ? { js: [moduleUrl], css: [] } : { js: [], css: [] };
+}
+
+/**
  * Transform a document render stream, injecting asset tags
  * as they register: assets known when the document head is
  * emitted go before `</head>`; assets registered after that

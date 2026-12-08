@@ -50,7 +50,10 @@ export function svelte(options: SvelteOptions = {}): JundlePlugin {
     async load(id) {
       const css = styles.get(id);
       if (css !== undefined) {
-        return { content: css, moduleType: "css" };
+        // The virtual style module is derived from the
+        // component file: declare it, so watch/dev know a
+        // component edit can change this stylesheet.
+        return { content: css, moduleType: "css", dependencies: [id.split("?")[0]] };
       }
       return null;
     },
@@ -130,7 +133,12 @@ export function svelte(options: SvelteOptions = {}): JundlePlugin {
         // edited component, so its local state resets (parent
         // state survives); that is Svelte's design, not a
         // boundary we can widen. Declared as a hot boundary
-        // so edits stop at the component.
+        // so edits stop at the component. A <style>-only edit
+        // leaves the compiled JS unchanged (the scope class
+        // is filename-derived), so only the virtual CSS
+        // module's version bumps and dev swaps the stylesheet
+        // without re-evaluating the component — local state
+        // survives, matching vite-plugin-svelte's split.
         const hmr = dev && !ssr;
         const result = compile(content, {
           filename: cleanId,
@@ -140,9 +148,13 @@ export function svelte(options: SvelteOptions = {}): JundlePlugin {
           hmr,
         });
         let code = result.js.code;
-        if (result.css?.code) {
+        // In dev HMR the style module is imported even when
+        // empty, so removing a <style> block swaps the
+        // stylesheet to empty instead of leaving the stale
+        // <link> behind. Production emits no empty assets.
+        if (result.css?.code || hmr) {
           const virtualId = `${cleanId}${STYLE_QUERY}`;
-          styles.set(virtualId, result.css.code);
+          styles.set(virtualId, result.css?.code ?? "");
           code = `import ${JSON.stringify(virtualId)};\n${code}`;
         }
         return {

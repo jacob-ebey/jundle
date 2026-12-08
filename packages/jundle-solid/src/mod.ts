@@ -1,3 +1,5 @@
+import { relative, resolve } from "node:path";
+
 import { transform as solidTransform, transformRefresh } from "@solidjs/compiler";
 import type { JundlePlugin } from "jundle";
 
@@ -10,8 +12,10 @@ export type SolidOptions = {
   dev?: boolean;
   /**
    * Inject required assets (client entry scripts, preloads,
-   * styles) into "use server-entry" modules. Defaults to
-   * true; set false to handle assets yourself.
+   * styles) into "use server-entry" modules, and the
+   * `$$moduleUrl` export Solid's lazy() needs to preload
+   * server-rendered lazy components on server copies.
+   * Defaults to true; set false to handle assets yourself.
    */
   injectAssets?: boolean;
   /**
@@ -35,6 +39,7 @@ export type SolidOptions = {
 export function solid(options: SolidOptions = {}): JundlePlugin {
   let dev = options.dev ?? false;
   let modeDev = false;
+  let root = process.cwd();
   // Graph context -> SSR or not, learned in the config hook
   // from the client/server bundles' resolution contexts.
   const contextSsr = new Map<string, boolean>();
@@ -44,6 +49,7 @@ export function solid(options: SolidOptions = {}): JundlePlugin {
   return {
     name: "@jundle/solid",
     config(userConfig) {
+      root = resolve(userConfig.root ?? process.cwd());
       modeDev = userConfig.mode === "development";
       if (options.dev === undefined) {
         dev = modeDev;
@@ -83,11 +89,36 @@ export function solid(options: SolidOptions = {}): JundlePlugin {
         /from\s*["'](?:solid-js["']|@solidjs\/|@jundle\/solid\/server["'])/.test(content)
           ? { register: "@jundle/solid/server" }
           : undefined;
-      if (!/\.(jsx|tsx|tsrx)$/.test(cleanId)) {
-        return assets ? { content, moduleType: "module", assets } : null;
-      }
       const context = bundleContexts.get(environment ? `${bundleName}:${environment}` : bundleName);
       const ssr = contextSsr.get(context ?? "");
+      // Solid's lazy() resolves a server-rendered component's
+      // client assets through the loaded module's
+      // `$$moduleUrl` export (or an explicit moduleUrl
+      // argument): without it the chunk is not preloaded,
+      // hydration reads it asynchronously outside a Loading
+      // boundary, and the server-rendered nodes go
+      // unclaimed. Inject it on server copies as a jundle
+      // client-module-url placeholder, which core expands to
+      // the client chunk URL (production) or dev module URL
+      // for this file; `lazyAssetManifest` from
+      // `@jundle/solid/server` is the matching resolver.
+      // Client copies need no export: hydration looks the
+      // preloaded module up by hydration id.
+      const moduleUrlExport =
+        (options.injectAssets ?? true) &&
+        ssr === true &&
+        !cleanId.includes("/node_modules/") &&
+        !/\$\$moduleUrl/.test(content)
+          ? `\nexport const $$moduleUrl = ${JSON.stringify(
+              `jundle:client-module-url:${bundleName}${environment ? `:${environment}` : ""}::${relative(root, cleanId).split("\\").join("/")}`,
+            )};\n`
+          : "";
+      if (!/\.(jsx|tsx|tsrx)$/.test(cleanId)) {
+        if (!moduleUrlExport || !/\.(js|mjs|ts|mts)$/.test(cleanId) || cleanId.endsWith(".d.ts")) {
+          return assets ? { content, moduleType: "module", assets } : null;
+        }
+        return { content: content + moduleUrlExport, moduleType: "module", assets };
+      }
       if (ssr === undefined) {
         throw new Error(
           `Solid compilation failed for ${cleanId}: cannot tell whether to compile for the client or the server. ` +
@@ -127,7 +158,7 @@ export function solid(options: SolidOptions = {}): JundlePlugin {
           hydratable: true,
           dev,
         });
-        let code = result.code;
+        let code = result.code + moduleUrlExport;
         if (refresh && cleanId.endsWith(".tsrx")) {
           // transformRefresh cannot parse raw TSRX; refresh
           // the lowered DOM output instead.
