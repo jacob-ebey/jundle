@@ -5,7 +5,7 @@
 // generations (one core session per generation, retained
 // while pinned by in-flight work), versions, HMR propagation,
 // and the fetch-based dev server. Runners are explicit
-// plugins (nodeRunner, cloudflareRunner); there are no
+// plugins (nodeRunner, cloudflare); there are no
 // default server-bundle handlers, only asset/module/public
 // serving.
 import { createHash } from "node:crypto";

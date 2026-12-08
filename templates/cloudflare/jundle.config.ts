@@ -1,4 +1,4 @@
-import { cloudflareRunner } from "@jundle/cloudflare";
+import { cloudflare } from "@jundle/cloudflare";
 import { defineConfig } from "jundle";
 
 export default defineConfig({
@@ -10,7 +10,7 @@ export default defineConfig({
     },
     worker: {},
   },
-  plugins: [cloudflareRunner({ bundles: { worker: true } })],
+  plugins: [cloudflare({ bundles: { worker: true } })],
   configureServer(server) {
     return () => {
       server.use(async (request) => {

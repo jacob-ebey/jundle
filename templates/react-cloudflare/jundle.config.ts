@@ -1,4 +1,4 @@
-import { cloudflareRunner } from "@jundle/cloudflare";
+import { cloudflare } from "@jundle/cloudflare";
 import { tailwindcss } from "@jundle/tailwindcss";
 import { defineConfig } from "jundle";
 import { cjsToEsm } from "jundle/plugins/cjs-to-esm";
@@ -35,7 +35,7 @@ export default defineConfig({
     cjsToEsm(),
     react(),
     tailwindcss(),
-    cloudflareRunner({
+    cloudflare({
       bundles: { worker: true },
       unsafeEvalBinding: "__JUNDLE_UNSAFE_EVAL_BINDING__",
     }),
