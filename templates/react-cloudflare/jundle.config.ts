@@ -17,14 +17,14 @@ export default defineConfig({
     },
     worker: {
       entries: ["./src/router.tsx"],
+      platform: "node",
       graph: {
         resolution: {
-          conditions: ["workerd", "react-server", "..."],
+          conditions: ["react-server", "..."],
           context: "react-server",
         },
         environments: {
           "react-client": {
-            conditions: ["workerd", "..."],
             context: "react-client",
           },
         },
