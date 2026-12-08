@@ -11,6 +11,7 @@
   "scripts": {
     "analyze": "jundle analyze dist/report.json",
     "build": "jundle --report dist/report.json && tsc --runExternalCode",
+    "dev": "jundle dev",
     "start": "node server.ts",
     "typecheck": "tsc --noEmit"
   },
