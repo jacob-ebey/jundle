@@ -1008,7 +1008,7 @@ pub fn sharedDirHandle(allocator: std.mem.Allocator, abs_dir: []const u8) ?std.I
         profile.count(.dir_cache_shared_bypass);
         return null;
     }
-    const resolved = sharedDirOpen(allocator, abs_dir, std.hash.Wyhash.hash(0, abs_dir), .shared) orelse return null;
+    const resolved = (sharedDirOpen(allocator, abs_dir, std.hash.Wyhash.hash(0, abs_dir), .shared) catch return null) orelse return null;
     return if (resolved.shared) resolved.handle else blk: {
         profile.count(.dir_close);
         closeDir(resolved.handle);
@@ -1016,11 +1016,36 @@ pub fn sharedDirHandle(allocator: std.mem.Allocator, abs_dir: []const u8) ?std.I
     };
 }
 
+/// Like `sharedDirHandle`, but the caller keeps an uncached
+/// handle past the cap (closing it when `shared` is false)
+/// and open failures propagate for classification. Directory
+/// listings use this so a listed directory's fd is the same
+/// one module loading openats through -- one dir open per
+/// directory per build, not one for the listing plus one
+/// for loads. Null only for a non-absolute path.
+pub fn adoptDirHandle(allocator: std.mem.Allocator, abs_dir: []const u8) !?DirHandle {
+    if (!std.fs.path.isAbsolute(abs_dir)) return null;
+    return sharedDirOpen(allocator, abs_dir, std.hash.Wyhash.hash(0, abs_dir), .shared);
+}
+
+/// Rewind a directory handle before iterating it. A shared
+/// handle's offset survives a previous listing read (retry
+/// after a partial/failed read would see EOF); openat
+/// through the handle ignores the offset. Callers must
+/// hold whatever exclusion keeps two listings of one
+/// directory from interleaving (the listing cache's
+/// single-flight slot).
+pub fn rewindDir(dir: std.Io.Dir) void {
+    if (is_posix) {
+        _ = std.posix.system.lseek(dir.handle, 0, std.posix.SEEK.SET);
+    }
+}
+
 /// Insert `handle` if absent and under the cap. Returns the
 /// handle to use and whether the shared cache owns it; on a
 /// race the existing handle wins and the caller closes its
 /// duplicate. Past the cap the caller owns the handle.
-const DirHandle = struct { handle: std.Io.Dir, shared: bool, key: []const u8 = "" };
+pub const DirHandle = struct { handle: std.Io.Dir, shared: bool, key: []const u8 = "" };
 const DirOpenOrigin = enum { shared, load };
 
 fn countDirOpenDuplicate(origin: DirOpenOrigin) void {
@@ -1133,7 +1158,7 @@ fn sharedDirOpen(
     abs_dir: []const u8,
     hash: u64,
     origin: DirOpenOrigin,
-) ?DirHandle {
+) !?DirHandle {
     if (sharedDirGet(abs_dir, hash)) |found| {
         profile.count(switch (origin) {
             .shared => .dir_cache_shared_hit,
@@ -1172,9 +1197,9 @@ fn sharedDirOpen(
         .shared => .dir_open_shared,
         .load => .dir_open_load,
     });
-    const opened = openDirAbsolute(abs_dir) catch {
+    const opened = openDirAbsolute(abs_dir) catch |err| {
         if (claimed) sharedDirAbandon(abs_dir, hash);
-        return null;
+        return err;
     };
     if (!claimed) {
         countDirOpenUncached(origin);
@@ -1318,8 +1343,8 @@ fn resolveDirForLoad(
             return .{ .handle = entry.handle.?, .use_basename = true };
         }
     }
-    const resolved = sharedDirOpen(allocator, abs_dir, hash, .load) orelse
-        return fallback;
+    const resolved = (sharedDirOpen(allocator, abs_dir, hash, .load) catch
+        return fallback) orelse return fallback;
     var slot = &dir_cache[home];
     probe = 0;
     while (probe < 8) : (probe += 1) {

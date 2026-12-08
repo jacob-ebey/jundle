@@ -1268,9 +1268,28 @@ pub const Resolver = struct {
     fn readDirListing(self: *Resolver, real_dir: []const u8) Error!ListingResult {
         if (!std.fs.path.isAbsolute(real_dir)) return .absent;
         profile.count(.dir_listing);
-        profile.count(.dir_open);
-        profile.count(.dir_open_listing);
+        // Cached mode: adopt the shared dir handle module
+        // loading openats through, so listing + loads open
+        // the directory once per build between them (was
+        // one open each: ~1.2k duplicate dir opens at 19k
+        // modules, each also taking an open permit). The
+        // listing slot's single-flight exclusion makes
+        // rewinding/iterating the shared fd safe. Uncached
+        // mode keeps a private open: concurrent listings of
+        // one directory would interleave on a shared offset.
+        var adopted: ?host_mod.DirHandle = null;
         const dir = blk: {
+            if (self.cache_dir_listings) {
+                const handle = host_mod.adoptDirHandle(self.alloc(), real_dir) catch |err|
+                    return if (isAbsence(err)) .absent else .retryable;
+                if (handle) |h| {
+                    adopted = h;
+                    host_mod.rewindDir(h.handle);
+                    break :blk h.handle;
+                }
+            }
+            profile.count(.dir_open);
+            profile.count(.dir_open_listing);
             if (std.fs.path.dirname(real_dir)) |parent| {
                 if (host_mod.sharedDirHandle(self.alloc(), parent)) |parent_dir| {
                     break :blk host_mod.openDirAt(
@@ -1283,8 +1302,10 @@ pub const Resolver = struct {
                 return if (isAbsence(err)) .absent else .retryable;
         };
         defer {
-            profile.count(.dir_close);
-            host_mod.closeDir(dir);
+            if (adopted == null or !adopted.?.shared) {
+                profile.count(.dir_close);
+                host_mod.closeDir(dir);
+            }
         }
         const listing = try self.alloc().create(DirListing);
         listing.* = .{ .entries = std.StringHashMap(std.Io.File.Kind).init(self.alloc()) };
