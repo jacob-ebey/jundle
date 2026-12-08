@@ -41,7 +41,13 @@
 // named environment is flattened into the output config
 // (Wrangler's normalization merges `env.<name>` and suffixes
 // the Worker name), so preview/deploy use the output config
-// as-is with no `--env`. `previewCloudflare(config)` serves
+// as-is with no `--env`. It also writes the deploy redirect
+// Wrangler itself defines for generated configs
+// (`.wrangler/deploy/config.json` beside the input config,
+// `{ "configPath": ... }` relative to the redirect file),
+// so plain `wrangler dev` / `wrangler deploy` after a build
+// run against the compiled output, as with the official
+// Vite plugin. `previewCloudflare(config)` serves
 // that built output in Miniflare; `deployCloudflare(config)`
 // hands it to `wrangler deploy`, service-binding
 // dependencies first.
@@ -2333,6 +2339,7 @@ async function writeOutputConfigs(
   config: JundleConfig,
 ): Promise<void> {
   const root = canonicalRoot(config);
+  const written: { bundle: string; prepared: PreparedBundle; outputConfigPath: string }[] = [];
   for (const [bundle, options] of bundles) {
     const manifestBundle = result.manifest.bundles[bundle];
     if (!manifestBundle) {
@@ -2464,7 +2471,95 @@ async function writeOutputConfigs(
       delete output.python_modules;
     }
     fs.mkdirSync(outputDir, { recursive: true });
-    fs.writeFileSync(path.join(outputDir, "wrangler.json"), `${JSON.stringify(output, null, 2)}\n`);
+    const outputConfigPath = path.join(outputDir, "wrangler.json");
+    fs.writeFileSync(outputConfigPath, `${JSON.stringify(output, null, 2)}\n`);
+    written.push({ bundle, prepared, outputConfigPath });
+  }
+  writeDeployRedirects(written);
+}
+
+/** Config file names Wrangler discovers, in its search order. */
+const wranglerDiscoveredNames = ["wrangler.json", "wrangler.jsonc", "wrangler.toml"];
+
+const warnedRedirectDirs = new Set<string>();
+
+function warnRedirectSkipped(key: string, message: string): void {
+  if (warnedRedirectDirs.has(key)) return;
+  warnedRedirectDirs.add(key);
+  console.warn(`@jundle/cloudflare: ${message}`);
+}
+
+/**
+ * Write `.wrangler/deploy/config.json` beside each input
+ * Wrangler config, redirecting plain `wrangler dev` /
+ * `wrangler deploy` (and `versions upload` / `pages deploy`)
+ * to the generated output config — the mechanism Wrangler
+ * defines for build tools that generate a config, and the
+ * one the official Vite plugin uses. The redirect only
+ * applies when it sits alongside the user config Wrangler
+ * discovers in that directory, so there is one redirect per
+ * config directory, claimed by the bundle whose config is
+ * the discovered file (the entry Worker; auxiliary bundles
+ * with custom config names in the same directory deploy via
+ * `deployCloudflare` or `wrangler deploy -c <output>`). A
+ * lone bundle with a custom config name still gets a
+ * redirect, enabling plain `wrangler` from its config
+ * directory. Runs on every buildEnd, watch rebuilds
+ * included, so the redirect always names current output.
+ */
+function writeDeployRedirects(
+  written: { bundle: string; prepared: PreparedBundle; outputConfigPath: string }[],
+): void {
+  const byConfigDir = new Map<string, typeof written>();
+  for (const entry of written) {
+    const group = byConfigDir.get(entry.prepared.configDir) ?? [];
+    group.push(entry);
+    byConfigDir.set(entry.prepared.configDir, group);
+  }
+  for (const [configDir, group] of byConfigDir) {
+    const discovered = wranglerDiscoveredNames
+      .map((name) => path.join(configDir, name))
+      .find((candidate) => fs.existsSync(candidate) && fs.statSync(candidate).isFile());
+    const discoveredReal = discovered ? fs.realpathSync(discovered) : undefined;
+    const claimants = group.filter((entry) => entry.prepared.configPath === discoveredReal);
+    let claimant: (typeof written)[number] | undefined;
+    if (claimants.length > 1) {
+      const outputs = new Set(claimants.map((entry) => entry.outputConfigPath));
+      if (outputs.size > 1) {
+        fail(
+          `bundles ${claimants.map((entry) => `"${entry.bundle}"`).join(", ")} share the ` +
+            `Wrangler config ${discoveredReal} but build different output configs; ` +
+            "a single .wrangler/deploy/config.json redirect cannot name both — " +
+            "give each bundle its own config directory, or deploy with deployCloudflare",
+        );
+      }
+      claimant = claimants[0];
+    } else if (claimants.length === 1) {
+      claimant = claimants[0];
+    } else if (!discovered && group.length === 1) {
+      claimant = group[0];
+    } else {
+      warnRedirectSkipped(
+        `${configDir}:${group.map((entry) => entry.bundle).join(",")}`,
+        `no deploy redirect written in ${configDir}: ` +
+          (discovered
+            ? `plain wrangler there uses ${discovered}, which no cloudflare bundle builds`
+            : `bundles ${group.map((entry) => `"${entry.bundle}"`).join(", ")} share the ` +
+              "directory with custom config names, so plain wrangler cannot tell them apart") +
+          "; deploy with deployCloudflare or `wrangler deploy -c <output wrangler.json>`",
+      );
+      continue;
+    }
+    const deployDir = path.join(configDir, ".wrangler", "deploy");
+    fs.mkdirSync(deployDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(deployDir, "config.json"),
+      `${JSON.stringify(
+        { configPath: relativePosix(deployDir, claimant.outputConfigPath) },
+        null,
+        2,
+      )}\n`,
+    );
   }
 }
 

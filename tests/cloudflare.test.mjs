@@ -1309,6 +1309,12 @@ test("watch mode rebuilds on wrangler config edits", async (t) => {
   // output config points at a built chunk that exists.
   const outputConfig = JSON.parse(fs.readFileSync(path.join(root, "dist/wrangler.json"), "utf8"));
   assert.ok(fs.existsSync(path.join(root, "dist", outputConfig.main)));
+  // The deploy redirect beside the input config names the
+  // generated config, relative to the redirect file.
+  assert.deepEqual(
+    JSON.parse(fs.readFileSync(path.join(root, ".wrangler/deploy/config.json"), "utf8")),
+    { configPath: "../../dist/wrangler.json" },
+  );
 });
 
 test("build output config, preview, and deploy dry-run ordering", async (t) => {
@@ -1394,6 +1400,15 @@ export default {
   const mainFile = path.join(root, "dist/api", outputConfig.main);
   assert.ok(fs.existsSync(mainFile), `built entry chunk exists: ${mainFile}`);
   assert.ok(fs.existsSync(`${mainFile}.map`), "source map emitted for upload");
+  // One deploy redirect per config directory: api's config
+  // is the wrangler.jsonc Wrangler discovers at the root, so
+  // plain `wrangler dev`/`deploy` there use its generated
+  // config; other (custom config name, same directory) does
+  // not steal the redirect.
+  assert.deepEqual(
+    JSON.parse(fs.readFileSync(path.join(root, ".wrangler/deploy/config.json"), "utf8")),
+    { configPath: "../../dist/api/wrangler.json" },
+  );
 
   const preview = await previewCloudflare(config, {
     bundle: "api",
@@ -1421,6 +1436,67 @@ export default {
     assert.ok(result.command.includes(result.configPath));
     assert.match(result.stdout + result.stderr, /dry-run/);
   }
+});
+
+test("deploy redirect per config directory, including a lone custom config name", async (t) => {
+  const worker = (name) =>
+    JSON.stringify({
+      name,
+      main: "src/index.js",
+      compatibility_date: "2026-01-01",
+      compatibility_flags: ["nodejs_compat"],
+    });
+  const entry = "export default { fetch() { return new Response('ok'); } };\n";
+  const root = makeProject(t, {
+    "wrangler.jsonc": worker("main-worker"),
+    "src/index.js": entry,
+    "workers/api/wrangler.jsonc": worker("api-worker"),
+    "workers/api/src/index.js": entry,
+    "workers/custom/custom.jsonc": worker("custom-worker"),
+    "workers/custom/src/index.js": entry,
+  });
+  await build({
+    root,
+    bundles: { worker: {}, api: {}, custom: {} },
+    plugins: [
+      cloudflareRunner({
+        bundles: {
+          worker: true,
+          api: { configPath: "./workers/api/wrangler.jsonc" },
+          custom: { configPath: "./workers/custom/custom.jsonc" },
+        },
+      }),
+    ],
+  });
+  const redirect = (dir) =>
+    JSON.parse(fs.readFileSync(path.join(root, dir, ".wrangler/deploy/config.json"), "utf8"));
+  assert.deepEqual(redirect("."), { configPath: "../../dist/worker/wrangler.json" });
+  assert.deepEqual(redirect("workers/api"), {
+    configPath: "../../../../dist/api/wrangler.json",
+  });
+  assert.deepEqual(redirect("workers/custom"), {
+    configPath: "../../../../dist/custom/wrangler.json",
+  });
+  // Each redirect resolves to a generated config that exists.
+  for (const dir of [".", "workers/api", "workers/custom"]) {
+    const target = path.resolve(root, dir, ".wrangler/deploy", redirect(dir).configPath);
+    assert.ok(fs.existsSync(target), `redirect target exists: ${target}`);
+  }
+});
+
+test("two bundles sharing one Wrangler config fail instead of an ambiguous redirect", async (t) => {
+  const root = makeProject(t, {
+    "wrangler.jsonc": wranglerConfig(),
+    "src/index.js": "export default { fetch() { return new Response('ok'); } };\n",
+  });
+  await assert.rejects(
+    build({
+      root,
+      bundles: { one: {}, two: {} },
+      plugins: [cloudflareRunner({ bundles: { one: true, two: true } })],
+    }),
+    /share the Wrangler config.*cannot name both/,
+  );
 });
 
 test("inspector proxy, /__debug, connect handler, and worker logs in dev", async (t) => {
@@ -1554,6 +1630,10 @@ test("assets-only Worker in dev, build output, and preview", async (t) => {
   );
   assert.equal(outputConfig.main, undefined);
   assert.equal(outputConfig.assets.directory, "../../public");
+  assert.deepEqual(
+    JSON.parse(fs.readFileSync(path.join(root, ".wrangler/deploy/config.json"), "utf8")),
+    { configPath: "../../dist/worker/wrangler.json" },
+  );
   const preview = await previewCloudflare(config, { port: 0, inspector: false });
   t.after(() => preview.close());
   assert.equal(await (await fetch(`${preview.url}/hello.txt`)).text(), "asset-hello");

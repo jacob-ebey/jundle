@@ -48,7 +48,16 @@ chunk and `assets.directory` at the client bundle's output
 configured directory). `upload_source_maps` is preserved and forces
 source-map emission. A named environment is flattened into the
 generated config (environment values merged, Worker name suffixed),
-so it is used as-is with no `--env`.
+so it is used as-is with no `--env`. The build also writes
+`.wrangler/deploy/config.json` beside the input Wrangler config —
+the redirect Wrangler defines for generated configs — so plain
+`wrangler dev` and `wrangler deploy` after a build run against the
+compiled output with no `-c` flag, as with the official Vite
+plugin. There is one redirect per config directory, for the bundle
+whose config Wrangler discovers there; auxiliary bundles sharing a
+directory under custom config names deploy via `deployCloudflare`
+or `wrangler deploy -c <output wrangler.json>`. Add `.wrangler` to
+`.gitignore`.
 
 ```ts
 import { build } from "jundle";
