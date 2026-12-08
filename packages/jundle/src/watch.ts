@@ -31,7 +31,11 @@ export async function watch(
 ): Promise<{ close(): Promise<void> }> {
   const root = canonicalPath(config.root ?? process.cwd());
   const session = new CoreSession();
-  let watchers: fs.FSWatcher[] = [];
+  // Keyed by `${recursive}\0${dir}` so reinstalls can diff:
+  // recreating every watcher after each build leaves a gap
+  // (notably macOS FSEvents re-arm) in which an edit made
+  // right after onBuild is silently missed.
+  const watchers = new Map<string, fs.FSWatcher>();
   let watchedFiles = new Set<string>();
   let watchedDirs: string[] = [];
   let previousOutputs = new Set<string>();
@@ -53,18 +57,32 @@ export async function watch(
   };
 
   const installWatchers = () => {
-    for (const watcher of watchers) watcher.close();
-    watchers = [];
     const dirs = new Map<string, boolean>(); // dir -> recursive
     for (const file of watchedFiles) {
       const dir = path.dirname(file);
       if (!dirs.has(dir)) dirs.set(dir, false);
     }
     for (const dir of watchedDirs) dirs.set(dir, true);
+    const desired = new Map<string, [string, boolean]>();
     for (const [dir, recursive] of dirs) {
+      desired.set(`${recursive}\0${dir}`, [dir, recursive]);
+    }
+    // Add new watchers before closing removed ones so a
+    // recursive upgrade never leaves the directory unwatched.
+    for (const [key, [dir, recursive]] of desired) {
+      if (watchers.has(key)) continue;
       try {
         const watcher = fs.watch(dir, { recursive }, (_event, filename) => {
-          if (closed || !filename) return;
+          if (closed) return;
+          if (!filename) {
+            // Some platforms coalesce events without a name;
+            // conservatively report the watched files here.
+            for (const file of watchedFiles) {
+              if (file.startsWith(dir + path.sep)) changed.add(file);
+            }
+            schedule();
+            return;
+          }
           const file = canonicalPath(path.join(dir, filename.toString()));
           const inGlobDir = watchedDirs.some(
             (globDir) => file === globDir || file.startsWith(globDir + path.sep),
@@ -74,11 +92,17 @@ export async function watch(
           schedule();
         });
         watcher.on("error", () => {});
-        watchers.push(watcher);
+        watchers.set(key, watcher);
       } catch {
         // Directory may not exist yet (deleted module); the
         // parent watch from another file or a later rebuild
         // re-installs watchers.
+      }
+    }
+    for (const [key, watcher] of watchers) {
+      if (!desired.has(key)) {
+        watcher.close();
+        watchers.delete(key);
       }
     }
   };
@@ -152,8 +176,8 @@ export async function watch(
     if (closed) return;
     closed = true;
     if (debounce) clearTimeout(debounce);
-    for (const watcher of watchers) watcher.close();
-    watchers = [];
+    for (const watcher of watchers.values()) watcher.close();
+    watchers.clear();
     session.close();
   };
 

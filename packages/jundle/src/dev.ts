@@ -2303,7 +2303,7 @@ export async function dev(
     service,
     async close() {
       serverClosed = true;
-      for (const watcher of watchers) watcher.close();
+      for (const watcher of watchers.values()) watcher.close();
       for (const runner of Object.values(runners)) await runner.close?.();
       service.close();
       await new Promise<void>((resolve) => httpServer.close(() => resolve()));
@@ -2629,7 +2629,15 @@ export async function dev(
   // requested; plugin paths are re-collected after every
   // invalidation so config files that appear or move are
   // picked up.
-  let watchers: fs.FSWatcher[] = [];
+  // Keyed by `${recursive}\0${dir}` so reinstalls diff
+  // instead of recreating every watcher: closing and
+  // re-arming fs.watch (notably macOS FSEvents) after each
+  // invalidation can silently miss an edit made in the gap.
+  const watchers = new Map<string, fs.FSWatcher>();
+  let watchedFiles = new Set<string>();
+  let watchedRecursiveDirs: string[] = [];
+  let watchDebounce: NodeJS.Timeout | null = null;
+  const watchChanged = new Set<string>();
   let reinstallTimer: NodeJS.Timeout | null = null;
   let pluginWatch = { files: new Set<string>(), dirs: new Set<string>() };
   const refreshPluginWatch = async (): Promise<boolean> => {
@@ -2646,63 +2654,84 @@ export async function dev(
     // while a reinstall timer fires; watchers installed
     // then would never be closed and would hang the process.
     if (service.closed || serverClosed) return;
-    for (const watcher of watchers) watcher.close();
-    watchers = [];
     const graph = service.graph;
-    const files = new Set([
+    watchedFiles = new Set([
       ...graph.watchFiles.map((file) => canonicalPath(path.resolve(service.root, file))),
       ...service.transformDependencies,
       ...pluginWatch.files,
       canonicalPath(path.join(service.root, "package.json")),
       canonicalPath(path.join(service.root, "tsconfig.json")),
     ]);
-    const recursiveDirs = [
+    watchedRecursiveDirs = [
       ...graph.watchDirs.map((dir) => canonicalPath(path.resolve(service.root, dir))),
       ...pluginWatch.dirs,
     ];
     const dirs = new Map<string, boolean>();
-    for (const file of files) {
+    for (const file of watchedFiles) {
       const dir = path.dirname(file);
       if (!dirs.has(dir)) dirs.set(dir, false);
     }
-    for (const dir of recursiveDirs) {
+    for (const dir of watchedRecursiveDirs) {
       dirs.set(dir, true);
     }
-    let debounce: NodeJS.Timeout | null = null;
-    const changed = new Set<string>();
+    const desired = new Map<string, [string, boolean]>();
     for (const [dir, recursive] of dirs) {
+      desired.set(`${recursive}\0${dir}`, [dir, recursive]);
+    }
+    const scheduleInvalidate = () => {
+      if (watchDebounce) clearTimeout(watchDebounce);
+      watchDebounce = setTimeout(async () => {
+        watchDebounce = null;
+        if (service.closed) return;
+        const batch = [...watchChanged];
+        watchChanged.clear();
+        try {
+          await service.invalidate(batch);
+          await refreshPluginWatch();
+        } catch (error) {
+          // Invalidation failures are broadcast as error
+          // updates; an unexpected throw here (e.g. close
+          // racing the batch) must not become an
+          // unhandled rejection.
+          if (!service.closed) console.error(error);
+          return;
+        }
+        installWatchers();
+      }, 30);
+    };
+    // Add new watchers before closing removed ones so a
+    // recursive upgrade never leaves the directory unwatched.
+    for (const [key, [dir, recursive]] of desired) {
+      if (watchers.has(key)) continue;
       try {
         const watcher = fs.watch(dir, { recursive }, (_event, filename) => {
-          if (!filename) return;
+          if (!filename) {
+            // Coalesced event without a name: conservatively
+            // report the watched files under this directory.
+            for (const file of watchedFiles) {
+              if (file.startsWith(dir + path.sep)) watchChanged.add(file);
+            }
+            scheduleInvalidate();
+            return;
+          }
           const file = canonicalPath(path.join(dir, filename.toString()));
-          const inGlobDir = recursiveDirs.some(
+          const inGlobDir = watchedRecursiveDirs.some(
             (globDir) => file === globDir || file.startsWith(globDir + path.sep),
           );
-          if (!files.has(file) && !inGlobDir) return;
-          changed.add(file);
-          if (debounce) clearTimeout(debounce);
-          debounce = setTimeout(async () => {
-            if (service.closed) return;
-            const batch = [...changed];
-            changed.clear();
-            try {
-              await service.invalidate(batch);
-              await refreshPluginWatch();
-            } catch (error) {
-              // Invalidation failures are broadcast as error
-              // updates; an unexpected throw here (e.g. close
-              // racing the batch) must not become an
-              // unhandled rejection.
-              if (!service.closed) console.error(error);
-              return;
-            }
-            installWatchers();
-          }, 30);
+          if (!watchedFiles.has(file) && !inGlobDir) return;
+          watchChanged.add(file);
+          scheduleInvalidate();
         });
         watcher.on("error", () => {});
-        watchers.push(watcher);
+        watchers.set(key, watcher);
       } catch {
         // missing dir; reinstalled after next discovery
+      }
+    }
+    for (const [key, watcher] of watchers) {
+      if (!desired.has(key)) {
+        watcher.close();
+        watchers.delete(key);
       }
     }
   };
@@ -2735,7 +2764,7 @@ export async function dev(
       httpServer.listen(port, host, resolve);
     });
   } catch (error) {
-    for (const watcher of watchers) watcher.close();
+    for (const watcher of watchers.values()) watcher.close();
     await closeOnStartupFailure();
     throw error;
   }
