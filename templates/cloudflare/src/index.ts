@@ -2,9 +2,7 @@
 // styles become roots in the browser bundle (the default
 // clientBundle), and these imports evaluate to their asset
 // data — dev module/style URLs in development, fingerprinted
-// Workers Assets paths (plus preloads) in production. Asset
-// URLs are never hard-coded: they are not consistent
-// between dev and prod.
+// Workers Assets paths (plus preloads) in production.
 import client from "./client.ts" with { type: "assets" };
 import styles from "./styles.css" with { type: "assets" };
 
