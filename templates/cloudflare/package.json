@@ -4,9 +4,9 @@
   "type": "module",
   "scripts": {
     "build": "jundle && tsc",
-    "deploy": "jundle && node deploy.ts",
+    "deploy": "jundle && wrangler deploy",
     "dev": "jundle dev",
-    "preview": "node preview.ts"
+    "preview": "wrangler dev"
   },
   "devDependencies": {
     "@jundle/cloudflare": "workspace:*",
