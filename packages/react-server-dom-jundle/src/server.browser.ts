@@ -5,7 +5,6 @@ import {
   decodeAction as RSDSDecodeAction,
   decodeFormState as RSDSDecodeFormState,
   decodeReply as RSDSDecodeReply,
-  prerender as RSDSPrerender,
   registerClientReference as RSDSRegisterClientReference,
   registerServerReference as RSDSRegisterServerReference,
   renderToReadableStream as RSDSRenderToReadableStream,
@@ -36,14 +35,6 @@ export type EncodeOptions = {
 
 export function renderToReadableStream(data: unknown, options?: EncodeOptions) {
   return RSDSRenderToReadableStream(data, createClientManifest(), options);
-}
-
-export type Prerendered = {
-  prelude: ReadableStream<Uint8Array>;
-};
-
-export function prerender(model: unknown, options: EncodeOptions): Promise<Prerendered> {
-  return RSDSPrerender(model, createClientManifest(), options);
 }
 
 export function registerClientReference<T>(proxy: T, id: string, name: string): T {

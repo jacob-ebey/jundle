@@ -33,8 +33,21 @@ interface ImportMetaEnv {
   [key: string]: unknown;
 }
 
+interface ImportMetaHot {
+  readonly data: Record<string, unknown>;
+  accept(callback?: (mod: unknown) => void): void;
+  accept(deps: string | string[], callback: (mod: unknown) => void): void;
+  dispose(callback: (data: Record<string, unknown>) => void): void;
+  prune(callback: (data: Record<string, unknown>) => void): void;
+  decline(): void;
+  invalidate(): void;
+  on(event: string, callback: (data: unknown) => unknown): void;
+  send(event: string, data?: unknown): void;
+}
+
 interface ImportMeta {
   readonly env: ImportMetaEnv;
+  readonly hot?: ImportMetaHot;
   glob<T = unknown>(
     pattern: string | string[],
     options: ImportGlobOptions & { eager: true },

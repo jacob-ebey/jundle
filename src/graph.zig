@@ -340,6 +340,9 @@ const Config = struct {
         load: bool = true,
         transform: bool = true,
         module_side_effects: bool = true,
+        transform_client: bool = false,
+        transform_server_client: bool = false,
+        transform_server_server: bool = false,
     } = .{},
 };
 
@@ -722,6 +725,9 @@ fn parseConfig(root: Json) BuildError!Config {
                 .load = jsonBool(jsonGet(hooks orelse .null, "load"), true),
                 .transform = jsonBool(jsonGet(hooks orelse .null, "transform"), true),
                 .module_side_effects = jsonBool(jsonGet(hooks orelse .null, "moduleSideEffects"), true),
+                .transform_client = jsonBool(jsonGet(hooks orelse .null, "transformClientModuleForServerGraph"), false),
+                .transform_server_client = jsonBool(jsonGet(hooks orelse .null, "transformServerModuleForClientGraph"), false),
+                .transform_server_server = jsonBool(jsonGet(hooks orelse .null, "transformServerModuleForServerGraph"), false),
             };
         },
         .module_side_effects = if (jsonGet(root, "moduleSideEffects")) |v|
@@ -863,6 +869,13 @@ const Module = struct {
     /// Discovery already scanned/enqueued this module's static
     /// targets; linkModule need not rescan/resolve them.
     discovery_scanned: bool = false,
+    /// Plugin source maps in application order; each maps that
+    /// plugin's output back to its input. Composed into chunk
+    /// maps (production) and dev module maps at emit.
+    source_maps: []const []const u8 = &.{},
+    /// A transform declared this module an HMR boundary
+    /// (TransformResult.hot.boundary).
+    hot_boundary: bool = false,
     state: enum { empty, building, done } = .empty,
 };
 
@@ -890,9 +903,25 @@ const Node = struct {
         client_entry: usize,
         server_entry: usize,
     },
+    /// Resolved module type remembered on dev placeholder
+    /// nodes so on-request loading prepares them correctly.
+    module_type: ModuleType = .module,
     dependents_static: std.ArrayList(usize) = .empty,
     dependents_dynamic: std.ArrayList(usize) = .empty,
 };
+
+/// Dev: true shallow transform-on-request. devLoad creates
+/// entry placeholders only; requesting a module transforms
+/// that one module and links its edges to placeholders.
+/// Identity is stable per resolved file/graph/context, so
+/// discovering a new subpath import never invalidates
+/// existing modules; no dependency pre-bundling.
+var dev_shallow: bool = false;
+var dev_loaded: bool = false;
+/// Emitted dev module JSON by id: emit mutates the tree
+/// (placeholder/token expansion, type stripping), so each
+/// module emits once per dev graph epoch.
+var dev_emitted: std.StringHashMap([]const u8) = undefined;
 
 var nodes: std.ArrayList(Node) = .empty;
 var node_by_key: std.StringHashMap(usize) = undefined;
@@ -1430,9 +1459,10 @@ fn resolveExportInner(
 /// no default export is an error unless esModuleInterop
 /// synthesized one. Checked before shaking/chunking, which would
 /// otherwise drop or mislink it (cross-chunk emission emitted
-/// imports of the non-existent default). Other missing exports
-/// are not validated here: CJS exports defined via
-/// Object.defineProperty are not statically known.
+/// imports of the non-existent default). Other missing
+/// exports fail loudly in validateNamedExports (Jacob
+/// decision): no synthesized undefined exports, in dev or
+/// production.
 fn validateDefaultInterop() BuildError!void {
     if (config.es_module_interop) return;
     for (nodes.items, 0..) |_, index| {
@@ -1465,8 +1495,14 @@ fn validateDefaultInterop() BuildError!void {
 /// checked before shaking so the diagnostic names the import.
 fn validateSyntheticExports() BuildError!void {
     for (nodes.items, 0..) |_, index| {
-        const module = modulePtr(index) orelse continue;
-        if (module.tree == null) continue;
+        try validateSyntheticExportsFor(index);
+    }
+}
+
+fn validateSyntheticExportsFor(index: usize) BuildError!void {
+    {
+        const module = modulePtr(index) orelse return;
+        if (module.tree == null) return;
         for (module.imports) |ref| {
             if (ref.kind != .static) continue;
             const target = followReference(ref.target);
@@ -1560,6 +1596,61 @@ fn validateSyntheticExports() BuildError!void {
                 },
             );
         }
+    }
+}
+
+/// Missing named exports fail loudly (Jacob decision), in
+/// production pre-shake and on dev module emit: static import
+/// bindings and named re-exports must resolve. Type-only and
+/// namespace bindings and external targets are skipped; the
+/// browser-map `false` empty module resolves every named
+/// export to undefined (resolveExportInner); CJS missing
+/// default keeps the esModuleInterop diagnostic (checked
+/// first in production).
+fn validateNamedExports() BuildError!void {
+    for (nodes.items, 0..) |_, index| {
+        try validateNamedExportsFor(index);
+    }
+}
+
+fn validateNamedExportsFor(index: usize) BuildError!void {
+    const module = modulePtr(index) orelse return;
+    if (module.tree == null) return;
+    for (module.imports) |ref| {
+        if (ref.kind != .static) continue;
+        const target = followReference(ref.target);
+        if (nodes.items[target].kind == .external) continue;
+        for (ref.bindings) |binding| {
+            if (binding.type_only) continue;
+            if (std.mem.eql(u8, binding.imported, "*")) continue;
+            if (try resolveExport(target, binding.imported) != null) continue;
+            const span = importBindingSpan(module, binding.local) orelse
+                ast.Span{ .start = 0, .end = 0 };
+            return failAt(
+                nodes.items[index].file,
+                module.source,
+                span,
+                "Cannot resolve export \"{s}\" of {s} imported by {s}",
+                .{ binding.imported, nodes.items[target].key, nodes.items[index].key },
+            );
+        }
+    }
+    for (module.exports) |ref| {
+        if (ref.type_only or ref.kind != .re_export) continue;
+        const from_name = ref.from_name orelse continue;
+        const from = ref.from orelse continue;
+        const target = followReference(from);
+        if (nodes.items[target].kind == .external) continue;
+        if (try resolveExport(target, from_name) != null) continue;
+        const span = importBindingSpan(module, null) orelse
+            ast.Span{ .start = 0, .end = 0 };
+        return failAt(
+            nodes.items[index].file,
+            module.source,
+            span,
+            "Cannot resolve export \"{s}\" of {s} re-exported by {s}",
+            .{ from_name, nodes.items[target].key, nodes.items[index].key },
+        );
     }
 }
 
@@ -2273,6 +2364,8 @@ const Prepared = struct {
     analysis: ?*Analysis = null,
     link_plan: ?*LinkPlan = null,
     asset_registrars: []const []const u8 = &.{},
+    source_maps: []const []const u8 = &.{},
+    hot_boundary: bool = false,
     scanned: bool = false,
     err: ?BuildError = null,
     message: []const u8 = "",
@@ -2402,7 +2495,33 @@ const PluginTransformResult = struct {
     source: []const u8,
     /// TransformResult.assets.register, when declared.
     asset_registrar: ?[]const u8 = null,
+    /// TransformResult.map (JSON text), when declared.
+    source_map: ?[]const u8 = null,
+    /// TransformResult.hot.boundary.
+    hot_boundary: bool = false,
 };
+
+/// Parse a transform hook result: JSON header line
+/// { moduleType, assets?: { register }, map?, hot? } + source.
+fn parseTransformResult(result: []const u8, file: []const u8) BuildError!PluginTransformResult {
+    const nl = std.mem.indexOfScalar(u8, result, '\n') orelse
+        return fail("plugin transform hook returned malformed result for {s}", .{file});
+    const header = std.json.parseFromSlice(Json, alloc(), result[0..nl], .{}) catch
+        return fail("plugin transform hook returned malformed result for {s}", .{file});
+    const type_name = jsonString(jsonGet(header.value, "moduleType")) orelse
+        return fail("plugin transform hook returned malformed result for {s}", .{file});
+    const result_type = std.meta.stringToEnum(ModuleType, type_name) orelse
+        return fail("plugin transform hook returned unknown moduleType \"{s}\" for {s}", .{ type_name, file });
+    const assets = jsonGet(header.value, "assets");
+    const hot = jsonGet(header.value, "hot");
+    return .{
+        .module_type = result_type,
+        .source = result[nl + 1 ..],
+        .asset_registrar = if (assets) |a| jsonString(jsonGet(a, "register")) else null,
+        .source_map = jsonString(jsonGet(header.value, "map")),
+        .hot_boundary = if (hot) |h| jsonBool(jsonGet(h, "boundary"), false) else false,
+    };
+}
 
 fn pluginTransform(
     plugin: Plugin,
@@ -2427,21 +2546,7 @@ fn pluginTransform(
     try writer.writeAll("}\n");
     try writer.writeAll(source);
     const result = (try hostPlugin("transform", payload.items)) orelse return null;
-    const nl = std.mem.indexOfScalar(u8, result, '\n') orelse
-        return fail("plugin transform hook returned malformed result for {s}", .{file});
-    // Header line is JSON: { moduleType, assets?: { register } }.
-    const header = std.json.parseFromSlice(Json, alloc(), result[0..nl], .{}) catch
-        return fail("plugin transform hook returned malformed result for {s}", .{file});
-    const type_name = jsonString(jsonGet(header.value, "moduleType")) orelse
-        return fail("plugin transform hook returned malformed result for {s}", .{file});
-    const result_type = std.meta.stringToEnum(ModuleType, type_name) orelse
-        return fail("plugin transform hook returned unknown moduleType \"{s}\" for {s}", .{ type_name, file });
-    const assets = jsonGet(header.value, "assets");
-    return .{
-        .module_type = result_type,
-        .source = result[nl + 1 ..],
-        .asset_registrar = if (assets) |a| jsonString(jsonGet(a, "register")) else null,
-    };
+    return try parseTransformResult(result, file);
 }
 
 /// One plugin transform hook over url asset bytes. Bytes
@@ -2537,6 +2642,8 @@ fn rawPluginPipeline(
     source_in: []const u8,
     initial_type: ModuleType,
     registrars: *std.ArrayList([]const u8),
+    source_maps: *std.ArrayList([]const u8),
+    hot_boundary: *bool,
 ) BuildError!struct { source: []const u8, effective_type: ModuleType, next: usize } {
     var source = source_in;
     var i = start;
@@ -2548,6 +2655,8 @@ fn rawPluginPipeline(
         if (try pluginTransform(plugin, bundle, env, file, initial_type, source)) |result| {
             source = result.source;
             if (result.asset_registrar) |registrar| try addRegistrar(registrars, registrar);
+            if (result.source_map) |map| try source_maps.append(alloc(), map);
+            if (result.hot_boundary) hot_boundary.* = true;
             if (result.module_type != initial_type) {
                 return .{ .source = source, .effective_type = result.module_type, .next = i + 1 };
             }
@@ -3251,6 +3360,8 @@ fn prepareModule(
     var css_out: ?*CssModule = null;
     var plugin_start: usize = 0;
     var registrars: std.ArrayList([]const u8) = .empty;
+    var source_maps: std.ArrayList([]const u8) = .empty;
+    var hot_boundary = false;
     var was_commonjs = false;
     var was_unknown = false;
     // JSON/text synthetic modules: default export only. The type
@@ -3309,7 +3420,7 @@ fn prepareModule(
         // scoping/extraction runs on the final stylesheet, so
         // class exports always match the emitted asset. An
         // unknown module no plugin claims is an error.
-        const piped = try rawPluginPipeline(bundle, env, file, 0, source, effective_type, &registrars);
+        const piped = try rawPluginPipeline(bundle, env, file, 0, source, effective_type, &registrars, &source_maps, &hot_boundary);
         source = piped.source;
         effective_type = piped.effective_type;
         plugin_start = piped.next;
@@ -3333,6 +3444,8 @@ fn prepareModule(
                 source,
                 .css,
                 &registrars,
+                &source_maps,
+                &hot_boundary,
             );
             source = css_piped.source;
             effective_type = css_piped.effective_type;
@@ -3454,9 +3567,15 @@ fn prepareModule(
                 effective_type = .module;
                 was_commonjs = true;
             }
-        } else if (std.mem.eql(u8, plugin.name, "jundle:react")) {
+        } else if (std.mem.eql(u8, plugin.name, "jundle:react") and
+            !(dev_shallow and config.plugin_hooks.transform and
+                std.mem.eql(u8, config.bundles[bundle].name, config.client_bundle)))
+        {
             // Asset transforms run in buildParsedModule, where
-            // directive/context are known.
+            // directive/context are known. In dev, the client
+            // bundle copy falls through to the host transform
+            // hook below (React Refresh); every other copy
+            // stays native-only, so builds pay no RPC here.
         } else if (config.plugin_hooks.transform) {
             // Current source: printed tree (define already applied).
             const printed = generateCode(tree, .{}) catch |err| return oom(err);
@@ -3464,6 +3583,8 @@ fn prepareModule(
                 effective_type = result.module_type;
                 source = result.source;
                 if (result.asset_registrar) |registrar| try addRegistrar(&registrars, registrar);
+                if (result.source_map) |map| try source_maps.append(alloc(), map);
+                if (result.hot_boundary) hot_boundary = true;
                 if (effective_type == .css) {
                     // A JS module transformed into CSS: remaining
                     // plugins see CSS, then extraction takes over.
@@ -3475,6 +3596,8 @@ fn prepareModule(
                         source,
                         .css,
                         &registrars,
+                        &source_maps,
+                        &hot_boundary,
                     );
                     source = piped.source;
                     effective_type = piped.effective_type;
@@ -3568,6 +3691,8 @@ fn prepareModule(
         .analysis = analysis_out,
         .link_plan = link_plan_out,
         .asset_registrars = registrars.items,
+        .source_maps = source_maps.items,
+        .hot_boundary = hot_boundary,
     };
 }
 
@@ -3647,7 +3772,13 @@ fn loadAndTransform(
                 // (workers, JS assets): load it in the target
                 // bundle as a split point and point at its
                 // emitted chunk file via placeholder.
-                const js_index = try loadAndTransform(
+                const js_index = if (dev_shallow) js_blk: {
+                    const placeholder = try getOrCreateNodeVariant(target_bundle, null, file, null);
+                    if (modulePtr(placeholder)) |m| {
+                        if (m.state == .empty) nodes.items[placeholder].module_type = module_type;
+                    }
+                    break :js_blk placeholder;
+                } else try loadAndTransform(
                     target_bundle,
                     null,
                     file,
@@ -3670,7 +3801,13 @@ fn loadAndTransform(
                 // filename is known only after CSS generation,
                 // so the module carries a placeholder that
                 // emission substitutes.
-                const css_index = try loadAndTransform(
+                const css_index = if (dev_shallow) css_blk: {
+                    const placeholder = try getOrCreateNodeVariant(target_bundle, null, file, null);
+                    if (modulePtr(placeholder)) |m| {
+                        if (m.state == .empty) nodes.items[placeholder].module_type = .css;
+                    }
+                    break :css_blk placeholder;
+                } else try loadAndTransform(
                     target_bundle,
                     null,
                     file,
@@ -3726,6 +3863,8 @@ fn loadAndTransform(
                 module.analysis = prepared.analysis;
                 module.link_plan = prepared.link_plan;
             module.asset_registrars = prepared.asset_registrars;
+                module.source_maps = prepared.source_maps;
+                module.hot_boundary = prepared.hot_boundary;
             }
             try buildParsedModule(index, bundle, env, file, try childChain(chain, index), false);
             if (modulePtr(index)) |module| module.state = .done;
@@ -3752,6 +3891,8 @@ fn loadAndTransform(
             module.analysis = prepared.analysis;
             module.link_plan = prepared.link_plan;
             module.asset_registrars = prepared.asset_registrars;
+            module.source_maps = prepared.source_maps;
+            module.hot_boundary = prepared.hot_boundary;
             module.discovery_scanned = prepared.scanned;
             module.tree = prepared.tree;
             module.source = prepared.source;
@@ -3836,6 +3977,8 @@ fn loadAndTransform(
         module.analysis = prepared.analysis;
         module.link_plan = prepared.link_plan;
             module.asset_registrars = prepared.asset_registrars;
+        module.source_maps = prepared.source_maps;
+        module.hot_boundary = prepared.hot_boundary;
     }
     if (effective_type == .commonjs) {
         return fail(
@@ -3925,6 +4068,180 @@ fn resolveAndLoad(
     }
     const resolved = try resolveSpecifier(bundle, env, spec, importer, attrs);
     return loadResolvedTarget(bundle, env, resolved, chain, attrs);
+}
+
+/// Dev placeholder for a resolved target: identity node only,
+/// no transform. Mirrors loadResolvedTarget's variant and
+/// plugin json/text handling; the resolved module type is
+/// remembered for on-request loading.
+fn placeholderTarget(
+    bundle: usize,
+    env: ?[]const u8,
+    resolved: Resolved,
+    attrs: ImportAttrs,
+) BuildError!usize {
+    if (resolved.external) {
+        return getOrCreateNode(null, null, resolved.id);
+    }
+    if (attrs.type_ == null and resolved.from_plugin and
+        (resolved.module_type == .json or resolved.module_type == .text))
+    {
+        const index = try getOrCreateNodeVariant(
+            bundle,
+            env,
+            resolved.id,
+            @tagName(resolved.module_type),
+        );
+        if (modulePtr(index)) |module| {
+            if (module.state == .empty) nodes.items[index].module_type = .module;
+        }
+        return index;
+    }
+    const variant = variantFor(resolved.module_type, effectiveTypeAttr(attrs));
+    const index = try getOrCreateNodeVariant(bundle, env, resolved.id, variant);
+    if (modulePtr(index)) |module| {
+        if (module.state == .empty) nodes.items[index].module_type = resolved.module_type;
+    }
+    return index;
+}
+
+/// Resolve + placeholder (dev). A canonical graph id names
+/// its node directly, creating the placeholder when the
+/// module has not been discovered yet.
+fn resolveAndPlaceholder(
+    bundle: usize,
+    env: ?[]const u8,
+    spec: []const u8,
+    importer: []const u8,
+    attrs: ImportAttrs,
+) BuildError!usize {
+    if (parseKey(spec)) |parsed| {
+        if (nodeIndexFor(parsed.bundle, parsed.env, parsed.file, parsed.variant)) |existing| {
+            return existing;
+        }
+        if (parsed.external) return getOrCreateNode(null, null, parsed.file);
+        const index = try getOrCreateNodeVariant(
+            parsed.bundle.?,
+            parsed.env,
+            parsed.file,
+            parsed.variant,
+        );
+        if (modulePtr(index)) |module| {
+            if (module.state == .empty) {
+                // Infer like the resolver: unknown extensions
+                // (Vue SFCs, Svelte) must reach plugin
+                // transforms pre-parse, not parse as JS.
+                nodes.items[index].module_type = if (parsed.variant != null)
+                    .module
+                else if (std.mem.endsWith(u8, parsed.file, ".css"))
+                    .css
+                else if (std.mem.endsWith(u8, parsed.file, ".json"))
+                    .json
+                else if (std.mem.endsWith(u8, parsed.file, ".cjs") or
+                    std.mem.endsWith(u8, parsed.file, ".cts"))
+                    .commonjs
+                else if (std.mem.endsWith(u8, parsed.file, ".js") or
+                    std.mem.endsWith(u8, parsed.file, ".jsx") or
+                    std.mem.endsWith(u8, parsed.file, ".mjs") or
+                    std.mem.endsWith(u8, parsed.file, ".mts") or
+                    std.mem.endsWith(u8, parsed.file, ".ts") or
+                    std.mem.endsWith(u8, parsed.file, ".tsx") or
+                    std.mem.indexOfScalar(u8, std.fs.path.basename(parsed.file), '.') == null)
+                    .module
+                else
+                    .unknown;
+            }
+        }
+        return index;
+    }
+    const resolved = try resolveSpecifier(bundle, env, spec, importer, attrs);
+    return placeholderTarget(bundle, env, resolved, attrs);
+}
+
+/// Transform a dev placeholder shallowly (its own imports
+/// link to placeholders). Reference/external nodes and
+/// already-loaded modules return as-is.
+fn devEnsureLoaded(index: usize) BuildError!usize {
+    const node = nodes.items[index];
+    const module = modulePtr(index) orelse return index;
+    if (module.state != .empty) return index;
+    const bundle = node.bundle orelse return index;
+    return loadAndTransform(bundle, node.env, node.file, node.module_type, &.{}, node.variant);
+}
+
+/// Load the export-resolution closure of a module shallowly:
+/// the module itself, star/re-export/namespace targets, and
+/// local exports backed by a static import, recursively.
+/// Ordinary imports are not followed, so barrels resolve
+/// without transforming the whole graph.
+fn ensureExportClosure(index: usize) BuildError!void {
+    var seen = std.AutoHashMap(usize, void).init(alloc());
+    try ensureExportClosureInner(index, &seen);
+}
+
+fn ensureExportClosureInner(
+    index: usize,
+    seen: *std.AutoHashMap(usize, void),
+) BuildError!void {
+    if (seen.contains(index)) return;
+    try seen.put(index, {});
+    const target = followReference(index);
+    if (target != index) {
+        if (seen.contains(target)) return;
+        try seen.put(target, {});
+    }
+    if (nodes.items[target].kind == .external) return;
+    _ = try devEnsureLoaded(target);
+    const module = modulePtr(target) orelse return;
+    // Capture slices before recursive loads append nodes
+    // (the module pointer into nodes.items may dangle).
+    const exports = module.exports;
+    const imports = module.imports;
+    for (exports) |ref| {
+        if (ref.type_only) continue;
+        if ((ref.kind == .star or ref.kind == .re_export or ref.kind == .namespace) and
+            ref.from != null)
+        {
+            try ensureExportClosureInner(ref.from.?, seen);
+            continue;
+        }
+        if (ref.local) |local| {
+            for (imports) |import_ref| {
+                if (import_ref.kind != .static) continue;
+                for (import_ref.bindings) |binding| {
+                    if (binding.type_only) continue;
+                    if (!std.mem.eql(u8, binding.local, local)) continue;
+                    if (std.mem.eql(u8, binding.imported, "*")) continue;
+                    try ensureExportClosureInner(import_ref.target, seen);
+                }
+            }
+        }
+    }
+}
+
+/// Link target loading: full DFS in production, placeholder
+/// in dev (true shallow transform-on-request).
+fn loadTarget(
+    bundle: usize,
+    env: ?[]const u8,
+    resolved: Resolved,
+    chain: []const usize,
+    attrs: ImportAttrs,
+) BuildError!usize {
+    if (dev_shallow) return placeholderTarget(bundle, env, resolved, attrs);
+    return loadResolvedTarget(bundle, env, resolved, chain, attrs);
+}
+
+fn resolveTarget(
+    bundle: usize,
+    env: ?[]const u8,
+    spec: []const u8,
+    importer: []const u8,
+    chain: []const usize,
+    attrs: ImportAttrs,
+) BuildError!usize {
+    if (dev_shallow) return resolveAndPlaceholder(bundle, env, spec, importer, attrs);
+    return resolveAndLoad(bundle, env, spec, importer, chain, attrs);
 }
 
 fn manifestGate(spec: []const u8, bundle: usize, env: ?[]const u8) BuildError!void {
@@ -4270,10 +4587,12 @@ fn loadCssDeps(
     const client_bundle = bundleIndex(config.client_bundle) orelse bundle;
     for (imports) |import| {
         if (css_mod.isExternalUrl(import.spec)) continue;
-        const target = try resolveAndLoad(client_bundle, null, import.spec, file, chain, .{});
+        const target = try resolveTarget(client_bundle, null, import.spec, file, chain, .{});
         const target_module = modulePtr(target) orelse
             return fail("@import \"{s}\" in {s} did not resolve to a CSS module.", .{ import.spec, file });
-        if (target_module.css == null) {
+        // In dev the dep is a placeholder; devCss loads the
+        // closure and validates there.
+        if (!dev_shallow and target_module.css == null) {
             return fail("@import \"{s}\" in {s} did not resolve to a CSS module.", .{ import.spec, file });
         }
         try deps.append(alloc(), .{ .target = target, .condition = import.condition });
@@ -4325,7 +4644,13 @@ fn buildParsedModule(
                 if (!std.mem.eql(u8, config.bundles[bundle].name, config.client_bundle)) {
                     const client_bundle = bundleIndex(config.client_bundle) orelse
                         return fail("No client bundle \"{s}\" configured.", .{config.client_bundle});
-                    const target = try loadAndTransform(client_bundle, null, file, .module, chain, null);
+                    const target = if (dev_shallow) blk: {
+                        const placeholder = try getOrCreateNodeVariant(client_bundle, null, file, null);
+                        if (modulePtr(placeholder)) |m| {
+                            if (m.state == .empty) nodes.items[placeholder].module_type = .module;
+                        }
+                        break :blk placeholder;
+                    } else try loadAndTransform(client_bundle, null, file, .module, chain, null);
                     try addToBundleList(&config.bundles[client_bundle].entry_nodes, target);
                     // Install bare client-entry reference here.
                     nodes.items[index].kind = .{ .client_entry = target };
@@ -4402,8 +4727,11 @@ fn buildParsedModule(
 
     // In-place "use server" registration (PORT.md §2/§6). Unlike
     // jundle-js, registration is appended to the transformed tree,
-    // not generated from original source text (§10.5).
-    if (is_server and !server_transformed and reactPlugin() != null) {
+    // not generated from original source text (§10.5). Runs in
+    // plugin order: react registers natively in Zig; generic
+    // plugins chain transformServerModuleForServerGraph, each
+    // seeing the previous result. Works without react present.
+    if (is_server and !server_transformed) {
         const ctx = contextFor(bundle, env);
         const server_ctx = if (bundleIndex(config.server_bundle)) |sb|
             contextFor(sb, null)
@@ -4415,7 +4743,65 @@ fn buildParsedModule(
             // from the chunk facade.
             modulePtr(index).?.server = true;
             try markSplitPoint(index);
-            try registerServerReferences(index);
+            for (config.plugins) |plugin| {
+                if (std.mem.eql(u8, plugin.name, "jundle:cjs-to-esm")) continue;
+                if (std.mem.eql(u8, plugin.name, "jundle:react")) {
+                    try registerServerReferences(index);
+                    continue;
+                }
+                if (!config.plugin_hooks.transform_server_server) continue;
+                const content = try printWithPlaceholders(index);
+                var args: std.ArrayList(u8) = .empty;
+                const writer = bufWriter(&args);
+                try writer.writeAll("{\"plugin\":");
+                try jsonEscape(writer, plugin.name);
+                try writer.writeAll(",\"id\":");
+                try jsonEscape(writer, file);
+                try writer.writeAll(",\"key\":");
+                try jsonEscape(writer, nodes.items[index].key);
+                try writer.writeAll(",\"exports\":");
+                try writeRecordExportsJson(index, writer);
+                try writer.writeAll(",\"context\":");
+                try jsonEscape(writer, ctx.?);
+                try writer.writeAll(",\"bundleName\":");
+                try jsonEscape(writer, config.bundles[bundle].name);
+                try writer.writeByte('}');
+                const result = (try pluginCrossTransform(
+                    "transformServerModuleForServerGraph",
+                    args.items,
+                    content,
+                    file,
+                )) orelse continue;
+                try applyCrossResult(index, result);
+                const new_tree = try alloc().create(ast.Tree);
+                new_tree.* = parseTree(result.source, .{
+                    .lang = .fromPath(file),
+                    .source_type = .module,
+                    .preserve_parens = false,
+                }) catch |err| return oom(err);
+                try checkParseDiagnostics(file, result.source, new_tree);
+                if (modulePtr(index)) |module| {
+                    module.tree = new_tree;
+                    module.source = result.source;
+                    module.semantic = null;
+                    module.analysis = null;
+                    module.records = null;
+                    module.link_plan = null;
+                    module.discovery_scanned = false;
+                    module.placeholders.clearRetainingCapacity();
+                }
+                {
+                    const start = profile.begin();
+                    defer profile.end(.jsx, start);
+                    _ = transforms.transformJsx(new_tree) catch |err| switch (err) {
+                        error.OutOfMemory => return oom(error.OutOfMemory),
+                        error.InvalidJsx => return fail("Invalid JSX in {s}", .{file}),
+                    };
+                }
+                try desugarNamespaceExports(new_tree);
+                try internPlaceholders(index);
+                modulePtr(index).?.jsx_done = true;
+            }
             modulePtr(index).?.semantic = null;
             modulePtr(index).?.analysis = null;
             modulePtr(index).?.records = null;
@@ -4563,7 +4949,189 @@ fn registerServerReferences(index: usize) BuildError!void {
     try internPlaceholders(index);
 }
 
+/// Export refs as JSON for cross-context hook args:
+/// [{ name, kind, local }] (+ typeOnly for server-module args).
+fn writeExportRefsJson(
+    writer: anytype,
+    refs: []const ExportRef,
+    include_type_only: bool,
+) BuildError!void {
+    try writer.writeByte('[');
+    for (refs, 0..) |ref, i| {
+        if (i > 0) try writer.writeByte(',');
+        try writer.writeAll("{\"name\":");
+        if (ref.name) |name| try jsonEscape(writer, name) else try writer.writeAll("null");
+        try writer.writeAll(",\"kind\":");
+        try jsonEscape(writer, @tagName(ref.kind));
+        try writer.writeAll(",\"local\":");
+        if (ref.local) |local| try jsonEscape(writer, local) else try writer.writeAll("null");
+        if (include_type_only) {
+            try writer.print(",\"typeOnly\":{}", .{ref.type_only});
+        }
+        try writer.writeByte('}');
+    }
+    try writer.writeByte(']');
+}
+
+/// Exports of a not-yet-linked module from its parsed records
+/// (server-module hook args), as JSON.
+fn writeRecordExportsJson(index: usize, writer: anytype) BuildError!void {
+    const module = modulePtr(index).?;
+    const tree = module.tree.?;
+    const semantic = module.semantic orelse blk: {
+        const analyzed = analyzeSemantic(tree) catch |err| return oom(err);
+        modulePtr(index).?.semantic = analyzed;
+        break :blk analyzed;
+    };
+    const records = module.records orelse blk: {
+        const collected = parser.semantic.module_record.collect(tree, &semantic) catch |err| return oom(err);
+        modulePtr(index).?.records = collected;
+        break :blk collected;
+    };
+    try writer.writeByte('[');
+    for (records.exports, 0..) |record, i| {
+        if (i > 0) try writer.writeByte(',');
+        const name = tree.string(record.name);
+        try writer.writeAll("{\"name\":");
+        if (name.len > 0) try jsonEscape(writer, name) else try writer.writeAll("null");
+        try writer.writeAll(",\"kind\":");
+        try jsonEscape(writer, @tagName(record.kind));
+        try writer.writeAll(",\"local\":");
+        if (record.symbol != .none) {
+            try jsonEscape(writer, tree.string(semantic.symbols[@backingInt(record.symbol)].name));
+        } else {
+            try writer.writeAll("null");
+        }
+        try writer.print(",\"typeOnly\":{}}}", .{record.type_only});
+    }
+    try writer.writeByte(']');
+}
+
+/// One generic cross-context hook call. Args JSON is the
+/// first payload line; `content` (server-module hook only)
+/// follows after the newline. Null when the plugin declines.
+fn pluginCrossTransform(
+    hook: []const u8,
+    args_json: []const u8,
+    content: ?[]const u8,
+    file: []const u8,
+) BuildError!?PluginTransformResult {
+    var payload: std.ArrayList(u8) = .empty;
+    const writer = bufWriter(&payload);
+    try writer.writeAll(args_json);
+    if (content) |text| {
+        try writer.writeByte('\n');
+        try writer.writeAll(text);
+    }
+    const result = (try hostPlugin(hook, payload.items)) orelse return null;
+    return try parseTransformResult(result, file);
+}
+
+/// Apply a cross-context result's declared metadata
+/// (asset registrar, source map, HMR boundary) to a module.
+fn applyCrossResult(index: usize, result: PluginTransformResult) BuildError!void {
+    const module = modulePtr(index) orelse return;
+    if (result.asset_registrar) |registrar| {
+        var registrars: std.ArrayList([]const u8) = .empty;
+        for (module.asset_registrars) |existing| try registrars.append(alloc(), existing);
+        try addRegistrar(&registrars, registrar);
+        modulePtr(index).?.asset_registrars = registrars.items;
+    }
+    if (result.source_map) |map| {
+        var maps: std.ArrayList([]const u8) = .empty;
+        for (modulePtr(index).?.source_maps) |existing| try maps.append(alloc(), existing);
+        try maps.append(alloc(), map);
+        modulePtr(index).?.source_maps = maps.items;
+    }
+    if (result.hot_boundary) modulePtr(index).?.hot_boundary = true;
+}
+
+/// Placeholder literal text for printing a tree faithfully
+/// (interned placeholders are blanked in the AST).
+fn placeholderLiteral(placeholder: Placeholder) BuildError![]const u8 {
+    return switch (placeholder) {
+        .client_reference => |ref| if (ref.export_name) |name|
+            std.fmt.allocPrint(alloc(), "jundle:client-reference:{s}#{s}", .{ nodes.items[ref.target].key, name })
+        else
+            std.fmt.allocPrint(alloc(), "jundle:client-reference:{s}", .{nodes.items[ref.target].key}),
+        .server_reference => |ref| if (ref.export_name) |name|
+            std.fmt.allocPrint(alloc(), "jundle:server-reference:{s}#{s}", .{ nodes.items[ref.target].key, name })
+        else
+            std.fmt.allocPrint(alloc(), "jundle:server-reference:{s}", .{nodes.items[ref.target].key}),
+        .client_entries => |root| std.fmt.allocPrint(alloc(), "jundle:client-entries:{s}", .{nodes.items[root].key}),
+        .client_entry_deps => |root| std.fmt.allocPrint(alloc(), "jundle:client-entry-deps:{s}", .{nodes.items[root].key}),
+        .client_module_preload => |target| std.fmt.allocPrint(alloc(), "jundle:client-module-preload:{s}", .{nodes.items[target].key}),
+        .css_assets => |root| std.fmt.allocPrint(alloc(), "jundle:css-assets:{s}", .{nodes.items[root].key}),
+    };
+}
+
+/// Print a module tree with placeholder literals restored,
+/// then blank them again in the AST.
+fn printWithPlaceholders(index: usize) BuildError![]const u8 {
+    const module = modulePtr(index).?;
+    const tree = module.tree.?;
+    var it = module.placeholders.iterator();
+    while (it.next()) |entry| {
+        try setStringLiteral(tree, entry.key_ptr.*, try placeholderLiteral(entry.value_ptr.*));
+    }
+    const printed = generateCode(tree, .{}) catch |err| return oom(err);
+    var restore = modulePtr(index).?.placeholders.iterator();
+    while (restore.next()) |entry| {
+        try setStringLiteral(tree, entry.key_ptr.*, "");
+    }
+    return printed.code;
+}
+
+/// Install generated reference source as a module's tree and
+/// link it (JSX + desugar both run, §10.4 fix; no directive
+/// scan / define / plugin pipeline).
+fn installReferenceModule(
+    index: usize,
+    bundle: usize,
+    env: ?[]const u8,
+    file: []const u8,
+    chain: []const usize,
+    generated: []const u8,
+) BuildError!void {
+    const tree = try alloc().create(ast.Tree);
+    tree.* = parseTree(generated, .{
+        .lang = .js,
+        .source_type = .module,
+        .preserve_parens = false,
+    }) catch |err| return oom(err);
+    try checkParseDiagnostics(file, generated, tree);
+    if (modulePtr(index)) |module| {
+        module.tree = tree;
+        module.source = generated;
+        module.client = false;
+        // Cached semantic/records describe the original
+        // tree; their string ids are meaningless here.
+        module.semantic = null;
+        module.analysis = null;
+        module.records = null;
+        module.link_plan = null;
+        module.discovery_scanned = false;
+        module.placeholders.clearRetainingCapacity();
+    }
+    {
+        const start = profile.begin();
+        defer profile.end(.jsx, start);
+        _ = transforms.transformJsx(tree) catch |err| switch (err) {
+            error.OutOfMemory => return oom(error.OutOfMemory),
+            error.InvalidJsx => return fail("Invalid JSX in generated reference for {s}", .{file}),
+        };
+    }
+    try desugarNamespaceExports(tree);
+    try internPlaceholders(index);
+    try linkModule(index, bundle, env, file, chain);
+}
+
 /// Cross-context routing (PORT.md §2). Returns true if routed.
+/// Reference generation runs in plugin order: the react
+/// plugin generates natively in Zig; generic plugins use
+/// transformClientModuleForServerGraph /
+/// transformServerModuleForClientGraph, first non-null wins.
+/// No result leaves a bare reference node.
 fn routeCrossContext(
     index: usize,
     bundle: usize,
@@ -4615,53 +5183,65 @@ fn routeCrossContext(
     const split = try loadAndTransform(tb, target_env, file, .module, chain, null);
     try markSplitPoint(split);
 
-    // Canonical copy (client asset / server copy).
+    // Canonical copy (client asset / server copy). In dev it
+    // is a placeholder; the split point itself loaded
+    // shallowly above for export enumeration.
     if (tb != canonical or target_env != null) {
         if (contextFor(canonical, null)) |ctx| {
             if (std.mem.eql(u8, ctx, target_context)) {
-                const canonical_copy = try loadAndTransform(canonical, null, file, .module, chain, null);
+                const canonical_copy = if (dev_shallow) blk: {
+                    const placeholder = try getOrCreateNodeVariant(canonical, null, file, null);
+                    if (modulePtr(placeholder)) |m| {
+                        if (m.state == .empty) nodes.items[placeholder].module_type = .module;
+                    }
+                    break :blk placeholder;
+                } else try loadAndTransform(canonical, null, file, .module, chain, null);
                 try markSplitPoint(canonical_copy);
             }
         }
     }
+    if (dev_shallow) try ensureExportClosure(split);
 
-    // Reference module via react plugin, else bare reference node.
-    if (reactPlugin()) |plugin| {
-        const generated = if (is_client_directive)
-            try clientReferenceSource(plugin, file, split)
+    for (config.plugins) |plugin| {
+        if (std.mem.eql(u8, plugin.name, "jundle:cjs-to-esm")) continue;
+        if (std.mem.eql(u8, plugin.name, "jundle:react")) {
+            const generated = if (is_client_directive)
+                try clientReferenceSource(plugin, file, split)
+            else
+                try serverReferenceSource(plugin, file, split);
+            try installReferenceModule(index, bundle, env, file, chain, generated);
+            try markReference(index, split);
+            return true;
+        }
+        const hook = if (is_client_directive)
+            "transformClientModuleForServerGraph"
         else
-            try serverReferenceSource(plugin, file, split);
-        const tree = try alloc().create(ast.Tree);
-        tree.* = parseTree(generated, .{
-            .lang = .js,
-            .source_type = .module,
-            .preserve_parens = false,
-        }) catch |err| return oom(err);
-        if (modulePtr(index)) |module| {
-            module.tree = tree;
-            module.source = generated;
-            module.client = false;
-            // Cached semantic/records describe the original
-            // tree; their string ids are meaningless here.
-            module.semantic = null;
-            module.analysis = null;
-            module.records = null;
-            module.link_plan = null;
-            module.discovery_scanned = false;
-        }
-        // Generated code: JSX + desugar both run (§10.4 fix), no
-        // directive scan / define / plugin pipeline.
-        {
-            const start = profile.begin();
-            defer profile.end(.jsx, start);
-            _ = transforms.transformJsx(tree) catch |err| switch (err) {
-                error.OutOfMemory => return oom(error.OutOfMemory),
-                error.InvalidJsx => return fail("Invalid JSX in generated reference for {s}", .{file}),
-            };
-        }
-        try desugarNamespaceExports(tree);
-        try internPlaceholders(index);
-        try linkModule(index, bundle, env, file, chain);
+            "transformServerModuleForClientGraph";
+        const enabled = if (is_client_directive)
+            config.plugin_hooks.transform_client
+        else
+            config.plugin_hooks.transform_server_client;
+        if (!enabled) continue;
+        var args: std.ArrayList(u8) = .empty;
+        const writer = bufWriter(&args);
+        try writer.writeAll("{\"plugin\":");
+        try jsonEscape(writer, plugin.name);
+        try writer.writeAll(",\"id\":");
+        try jsonEscape(writer, file);
+        try writer.writeAll(",\"target\":");
+        try jsonEscape(writer, nodes.items[split].key);
+        try writer.writeAll(",\"exports\":");
+        try writeExportRefsJson(writer, targetExports(split), false);
+        try writer.writeAll(",\"fromContext\":");
+        if (current_context) |ctx| try jsonEscape(writer, ctx) else try writer.writeAll("null");
+        try writer.writeAll(",\"toContext\":");
+        try jsonEscape(writer, target_context);
+        try writer.writeAll(",\"bundleName\":");
+        try jsonEscape(writer, config.bundles[bundle].name);
+        try writer.writeByte('}');
+        const result = (try pluginCrossTransform(hook, args.items, null, file)) orelse continue;
+        try installReferenceModule(index, bundle, env, file, chain, result.source);
+        try applyCrossResult(index, result);
         try markReference(index, split);
         return true;
     }
@@ -5815,6 +6395,26 @@ fn planTargetKey(
 /// or, for modules prepared on the main thread / after tree
 /// rewrites, in linkModule. Dynamic-attribute errors abort
 /// the plan; linking recomputes and reports them in order.
+/// Link-plan strings must be duped into the arena:
+/// tree.string slices dangle when later addString grows the
+/// tree's string storage (generated helpers, target-key
+/// interning), which produced garbage export names.
+fn dupePlanString(text: []const u8) BuildError![]const u8 {
+    return alloc().dupe(u8, text);
+}
+
+fn dupePlanOpt(text: ?[]const u8) BuildError!?[]const u8 {
+    return if (text) |value| try dupePlanString(value) else null;
+}
+
+fn dupePlanAttrs(attrs: ImportAttrs) BuildError!ImportAttrs {
+    var out = attrs;
+    out.env = try dupePlanOpt(attrs.env);
+    out.type_ = try dupePlanOpt(attrs.type_);
+    out.bundle = try dupePlanOpt(attrs.bundle);
+    return out;
+}
+
 fn computeLinkPlan(
     bundle: usize,
     env: ?[]const u8,
@@ -5832,7 +6432,10 @@ fn computeLinkPlan(
     try records_by_stmt.ensureTotalCapacity(@intCast(@min(records.imports.len, 1 << 20)));
     var specifier_stmt = std.AutoHashMap(NodeIndex, NodeIndex).init(alloc());
     try specifier_stmt.ensureTotalCapacity(@intCast(@min(bodyOf(tree).len * 2, 1 << 20)));
+    var body_set = std.AutoHashMap(NodeIndex, void).init(alloc());
+    try body_set.ensureTotalCapacity(@intCast(@min(bodyOf(tree).len, 1 << 20)));
     for (bodyOf(tree)) |stmt| {
+        try body_set.put(stmt, {});
         const specifiers = switch (tree.data(stmt)) {
             .import_declaration => |decl| decl.specifiers,
             .export_named_declaration => |decl| decl.specifiers,
@@ -5871,14 +6474,14 @@ fn computeLinkPlan(
                     .imported = if (record.kind == .namespace)
                         "*"
                     else
-                        tree.string(record.name),
-                    .local = tree.string(semantic.symbols[@backingInt(record.symbol)].name),
+                        try dupePlanString(tree.string(record.name)),
+                    .local = try dupePlanString(tree.string(semantic.symbols[@backingInt(record.symbol)].name)),
                     .type_only = record.type_only,
                 });
             }
         }
-        const spec = nodeName(tree, decl.source);
-        const attrs = importAttributes(tree, stmt);
+        const spec = try dupePlanString(nodeName(tree, decl.source));
+        const attrs = try dupePlanAttrs(importAttributes(tree, stmt));
         const resolved = if (all_type_only) null else planResolve(
             bundle,
             env,
@@ -5905,9 +6508,18 @@ fn computeLinkPlan(
     try dynamics.ensureTotalCapacity(alloc(), records.imports.len);
     for (records.imports) |record| {
         if (record.kind != .dynamic and record.kind != .require) continue;
-        const spec = tree.string(record.specifier);
+        // Records sweep every node in the tree, including
+        // orphans left behind by define folding / CJS
+        // conversion (the dead NODE_ENV branch's require).
+        // Only nodes reachable from a top-level statement are
+        // real edges; linking an orphan loads the dead module
+        // and shake keeps it as a side-effect import, emitting
+        // an unreferenced chunk (react/scheduler development
+        // files in production builds).
+        if (topLevelStatementOf(tree, semantic, &body_set, record.node) == null) continue;
+        const spec = try dupePlanString(tree.string(record.specifier));
         var attrs_valid = true;
-        const attrs: ImportAttrs = if (record.kind == .dynamic)
+        const attrs: ImportAttrs = try dupePlanAttrs(if (record.kind == .dynamic)
             switch (tree.data(record.node)) {
                 .import_expression => |expr| dynamicImportAttrs(tree, expr, file, source) catch blk: {
                     attrs_valid = false;
@@ -5916,7 +6528,7 @@ fn computeLinkPlan(
                 else => .{},
             }
         else
-            .{};
+            .{});
         const resolved = if (attrs_valid)
             planResolve(bundle, env, file, source, spec, tree.span(record.node), attrs)
         else
@@ -5936,9 +6548,9 @@ fn computeLinkPlan(
     var exports: std.ArrayList(LinkExport) = .empty;
     try exports.ensureTotalCapacity(alloc(), records.exports.len);
     for (records.exports) |record| {
-        const name = tree.string(record.name);
-        const from_name = tree.string(record.from_name);
-        const specifier = tree.string(record.specifier);
+        const name = try dupePlanString(tree.string(record.name));
+        const from_name = try dupePlanString(tree.string(record.from_name));
+        const specifier = try dupePlanString(tree.string(record.specifier));
         const ref: ExportRef = .{
             .kind = switch (record.kind) {
                 .named => .named,
@@ -5950,7 +6562,7 @@ fn computeLinkPlan(
             },
             .name = if (name.len > 0) name else null,
             .local = if (record.symbol != .none)
-                tree.string(semantic.symbols[@backingInt(record.symbol)].name)
+                try dupePlanString(tree.string(semantic.symbols[@backingInt(record.symbol)].name))
             else
                 null,
             .from_name = if (from_name.len > 0) from_name else null,
@@ -5967,7 +6579,7 @@ fn computeLinkPlan(
                     record.node
                 else
                     null;
-            if (decl_stmt) |stmt| attrs = importAttributes(tree, stmt);
+            if (decl_stmt) |stmt| attrs = try dupePlanAttrs(importAttributes(tree, stmt));
             resolved = planResolve(bundle, env, file, source, specifier, tree.span(record.node), attrs);
         }
         try exports.append(alloc(), .{
@@ -6028,11 +6640,13 @@ fn loadCssClientTarget(
     const client_bundle = bundleIndex(config.client_bundle) orelse return null;
     if (client_bundle == bundle) return null;
     const target = if (resolved) |r|
-        try loadResolvedTarget(client_bundle, null, r, chain, attrs)
+        try loadTarget(client_bundle, null, r, chain, attrs)
     else
-        try resolveAndLoad(client_bundle, null, spec, importer, chain, attrs);
+        try resolveTarget(client_bundle, null, spec, importer, chain, attrs);
     const target_module = modulePtr(target) orelse return null;
-    if (target_module.css == null) return null;
+    // In dev the client copy is a placeholder; its CSS-ness
+    // is known from the resolved type at the call site.
+    if (!dev_shallow and target_module.css == null) return null;
     try recordCssImport(index, target, order);
     return target;
 }
@@ -6118,9 +6732,9 @@ fn linkModule(
             }
         }
         const target = if (entry.resolved) |resolved|
-            try loadResolvedTarget(bundle, effective_env, resolved, chain, entry.attrs)
+            try loadTarget(bundle, effective_env, resolved, chain, entry.attrs)
         else
-            try resolveAndLoad(bundle, effective_env, entry.spec, file, chain, entry.attrs);
+            try resolveTarget(bundle, effective_env, entry.spec, file, chain, entry.attrs);
         diag_context = null;
         // Side-effect client-entry erasure (non-client bundle).
         if (entry.bindings.len == 0 and
@@ -6179,9 +6793,9 @@ fn linkModule(
             );
         }
         const target = if (entry.resolved) |resolved|
-            try loadResolvedTarget(bundle, entry.attrs.env orelse env, resolved, chain, entry.attrs)
+            try loadTarget(bundle, entry.attrs.env orelse env, resolved, chain, entry.attrs)
         else
-            try resolveAndLoad(bundle, entry.attrs.env orelse env, entry.spec, file, chain, entry.attrs);
+            try resolveTarget(bundle, entry.attrs.env orelse env, entry.spec, file, chain, entry.attrs);
         diag_context = null;
         // Record the specifier literal for emission rewriting, and
         // rewrite it to the graph key unless external.
@@ -6238,9 +6852,9 @@ fn linkModule(
                 );
             }
             const target = if (entry.resolved) |resolved|
-                try loadResolvedTarget(bundle, entry.attrs.env orelse env, resolved, chain, entry.attrs)
+                try loadTarget(bundle, entry.attrs.env orelse env, resolved, chain, entry.attrs)
             else
-                try resolveAndLoad(bundle, entry.attrs.env orelse env, specifier, file, chain, entry.attrs);
+                try resolveTarget(bundle, entry.attrs.env orelse env, specifier, file, chain, entry.attrs);
             diag_context = null;
             ref.from = target;
             try refs.append(alloc(), .{
@@ -6349,6 +6963,14 @@ const Analysis = struct {
     side_effect_free: ?bool = null,
     /// Root-scope symbols in declaration order (naming/rename).
     root_symbols: []const SymbolId = &.{},
+    /// Root binding name -> symbol. Built from symbol name
+    /// offsets with stable keys: semantic.binding() cannot be
+    /// trusted after analysis, because yuku's scope maps key
+    /// on raw pointers into the tree's extra-string buffer,
+    /// and a later addString can move that buffer and let the
+    /// tree arena reuse the old bytes, so lookups for
+    /// generated names (e.g. CJS `__cjs_ns_0`) silently miss.
+    root_bindings: std.StringHashMap(SymbolId) = undefined,
     /// Names a chunk-wide rename must not take in this module.
     forbidden_names: std.StringHashMap(void) = undefined,
     imports_linked: bool = false,
@@ -6387,6 +7009,68 @@ fn cachedAnalysis(index: usize) ?*Analysis {
     return null;
 }
 
+/// A tree string slice that stays valid when the tree's
+/// extra-string buffer later moves: source slices are stable,
+/// generated (extra-buffer) names are duped into the arena.
+fn stableTreeName(tree: *ast.Tree, name: ast.String) BuildError![]const u8 {
+    const text = tree.string(name);
+    if (name.start < tree.source.len) return text;
+    return alloc().dupe(u8, text) catch return error.OutOfMemory;
+}
+
+/// Root-scope binding of `name`, resolved through symbol name
+/// offsets. Never semantic.binding(): its scope maps key on
+/// raw pointers into the tree's extra-string buffer, which a
+/// later addString can invalidate (see Analysis.root_bindings),
+/// making generated-name lookups silently miss. Prefer
+/// analysis.root_bindings where an Analysis is at hand; this
+/// scan is the fallback for modules without one.
+fn rootBindingSymbol(
+    tree: *ast.Tree,
+    semantic: Semantic,
+    root_scope: ScopeId,
+    name: []const u8,
+) ?SymbolId {
+    for (semantic.symbols, 0..) |symbol, i| {
+        if (symbol.scope != root_scope) continue;
+        if (std.mem.eql(u8, tree.string(symbol.name), name)) {
+            return @fromBackingInt(@intCast(i));
+        }
+    }
+    return null;
+}
+
+/// Nearest binding of `name` visible in `space` from `scope`,
+/// resolved through symbol name offsets for the same reason
+/// rootBindingSymbol avoids semantic.binding(); the fast
+/// semantic.lookup() result is kept unless a generated-name
+/// binding in a nearer scope shadows it (the lookup can miss
+/// those once the extra-string buffer has moved).
+fn lookupBindingSymbol(
+    tree: *ast.Tree,
+    semantic: Semantic,
+    scope: ScopeId,
+    name: []const u8,
+    space: parser.semantic.Reference.Space,
+) ?SymbolId {
+    const found = semantic.lookup(scope, name, space);
+    var current = scope;
+    while (current != .none) : (current = semantic.scopes.get(current).parent) {
+        if (found) |symbol| {
+            if (semantic.symbols[@backingInt(symbol)].scope == current) return found;
+        }
+        for (semantic.symbols, 0..) |symbol, i| {
+            if (symbol.scope != current) continue;
+            if (symbol.name.start < tree.source.len) continue;
+            if (!symbol.flags.visibleIn(space)) continue;
+            if (std.mem.eql(u8, tree.string(symbol.name), name)) {
+                return @fromBackingInt(@intCast(i));
+            }
+        }
+    }
+    return found;
+}
+
 /// Analysis with import-dependent maps filled. Shake
 /// precomputes every module before its parallel worklist
 /// (sequentially at threads=1), so concurrent callers only
@@ -6411,13 +7095,12 @@ fn fillAnalysisImports(index: usize, analysis: *Analysis) BuildError!void {
     const records = module.records orelse
         parser.semantic.module_record.collect(tree, &semantic) catch |err| return oom(err);
     const body = analysis.body;
-    const root_scope = analysis.root_scope;
     const body_set = &analysis.body_set;
     var import_binding = std.AutoHashMap(SymbolId, usize).init(alloc());
     try import_binding.ensureTotalCapacity(@intCast(@min(module.imports.len * 2, 1 << 20)));
     for (module.imports, 0..) |ref, ref_index| {
         for (ref.bindings) |binding| {
-            if (semantic.binding(root_scope, binding.local)) |symbol| {
+            if (analysis.root_bindings.get(binding.local)) |symbol| {
                 try import_binding.put(symbol, ref_index);
             }
         }
@@ -6574,18 +7257,23 @@ fn computePartialAnalysis(tree: *ast.Tree, semantic: Semantic) BuildError!*Analy
     }
 
     var root_symbols: std.ArrayList(SymbolId) = .empty;
+    var root_bindings = std.StringHashMap(SymbolId).init(alloc());
     for (semantic.symbols, 0..) |symbol, i| {
-        if (symbol.scope == root_scope)
-            try root_symbols.append(alloc(), @fromBackingInt(@intCast(i)));
+        if (symbol.scope != root_scope) continue;
+        const id: SymbolId = @fromBackingInt(@intCast(i));
+        try root_symbols.append(alloc(), id);
+        // First declaration wins, matching scope-map lookup.
+        const key = try stableTreeName(tree, symbol.name);
+        if (!root_bindings.contains(key)) try root_bindings.put(key, id);
     }
     var forbidden_names = std.StringHashMap(void).init(alloc());
     for (semantic.symbols) |symbol| {
         if (symbol.scope == root_scope) continue;
-        try forbidden_names.put(tree.string(symbol.name), {});
+        try forbidden_names.put(try stableTreeName(tree, symbol.name), {});
     }
     for (semantic.references) |reference| {
         if (reference.symbol == .none and !reference.flags.type_position) {
-            try forbidden_names.put(tree.string(reference.name), {});
+            try forbidden_names.put(try stableTreeName(tree, reference.name), {});
         }
     }
     var default_export_stmt: ?NodeIndex = null;
@@ -6614,6 +7302,7 @@ fn computePartialAnalysis(tree: *ast.Tree, semantic: Semantic) BuildError!*Analy
         .dynamic_target = std.AutoHashMap(NodeIndex, usize).init(alloc()),
         .default_export_stmt = default_export_stmt,
         .root_symbols = root_symbols.items,
+        .root_bindings = root_bindings,
         .forbidden_names = forbidden_names,
     };
     return analysis;
@@ -7331,7 +8020,9 @@ const ConcurrentSuffixMap = struct {
                 if (entry.hash == hash and std.mem.eql(u8, entry.key, key)) return &entry.value;
             } else {
                 const entry = try alloc().create(SuffixEntry);
-                entry.* = .{ .key = key, .hash = hash };
+                // Own the key: callers pass tree.string slices
+                // whose buffer can move (see claimSets).
+                entry.* = .{ .key = try alloc().dupe(u8, key), .hash = hash };
                 if (slot.cmpxchgStrong(null, entry, .acq_rel, .acquire) == null) {
                     return &entry.value;
                 }
@@ -7863,7 +8554,7 @@ fn processExport(state: *Shake, index: usize, name: []const u8) BuildError!void 
         }
         return;
     }
-    const binding = def_analysis.semantic.binding(def_analysis.root_scope, ref.local.?) orelse return;
+    const binding = def_analysis.root_bindings.get(ref.local.?) orelse return;
     if (def_analysis.binding_stmts.get(binding)) |stmts_list| {
         const stmts = stmts_list.items;
         for (stmts) |stmt| try state.markStmt(def_index, stmt);
@@ -8069,10 +8760,7 @@ fn eliminate(state: *Shake, index: usize, deferred_imports: ?*[]const ImportRef)
                         try kept.append(alloc(), binding);
                         continue;
                     }
-                    const symbol = analysis.semantic.binding(
-                        analysis.root_scope,
-                        binding.local,
-                    ) orelse continue;
+                    const symbol = analysis.root_bindings.get(binding.local) orelse continue;
                     var used = false;
                     for (analysis.semantic.uses(symbol)) |use_id| {
                         const reference = analysis.semantic.reference(use_id);
@@ -9107,11 +9795,9 @@ const ChunkNames = struct {
             // Format suffixed candidates on the stack; only the
             // claimed name is allocated (scanning claimed/forbidden
             // sets previously allocated every rejected candidate).
-            var on_stack = false;
             const candidate = if (n == 1)
                 desired
             else if (std.fmt.bufPrint(&candidate_buf, "{s}${d}", .{ desired, n })) |text| blk: {
-                on_stack = true;
                 break :blk text;
             } else |_| try std.fmt.allocPrint(alloc(), "{s}${d}", .{ desired, n });
             if (self.claimed.contains(candidate)) {
@@ -9132,7 +9818,11 @@ const ChunkNames = struct {
                 n += 1;
                 continue;
             }
-            const owned = if (!on_stack) candidate else try alloc().dupe(u8, candidate);
+            // Always own the claimed name: `desired` is often
+            // a tree.string slice into the extra-string
+            // buffer, which a later addString can move and
+            // let the arena reuse, corrupting facade exports.
+            const owned = try alloc().dupe(u8, candidate);
             if (try self.claimed.insert(owned)) {
                 // Lost a race for this candidate; try the next.
                 n += 1;
@@ -9154,17 +9844,20 @@ const ChunkNames = struct {
     }
 
     fn record(self: *ChunkNames, module_index: usize, original: []const u8, wide: []const u8) BuildError!void {
-        if (self.last_record_module == module_index) {
-            if (self.last_record_map) |map| {
-                try map.put(original, wide);
-                return;
-            }
-        }
-        const entry = try self.by_name.getOrPut(module_index);
-        if (!entry.found_existing) entry.value_ptr.* = std.StringHashMap([]const u8).init(alloc());
-        self.last_record_module = module_index;
-        self.last_record_map = entry.value_ptr;
-        try entry.value_ptr.put(original, wide);
+        const map = if (self.last_record_module == module_index)
+            self.last_record_map.?
+        else blk: {
+            const entry = try self.by_name.getOrPut(module_index);
+            if (!entry.found_existing) entry.value_ptr.* = std.StringHashMap([]const u8).init(alloc());
+            self.last_record_module = module_index;
+            self.last_record_map = entry.value_ptr;
+            break :blk entry.value_ptr;
+        };
+        // Own the key: `original` may slice the tree's
+        // extra-string buffer (see claimSets).
+        const entry = try map.getOrPut(original);
+        if (!entry.found_existing) entry.key_ptr.* = try alloc().dupe(u8, original);
+        entry.value_ptr.* = wide;
     }
 
     fn assignBinding(
@@ -9315,11 +10008,11 @@ fn assignChunkNames(chunk_index: usize) BuildError!void {
                     var set = std.StringHashMap(void).init(alloc());
                     for (semantic.symbols) |symbol| {
                         if (symbol.scope == root_scope) continue;
-                        try set.put(tree.string(symbol.name), {});
+                        try set.put(try stableTreeName(tree, symbol.name), {});
                     }
                     for (semantic.references) |reference| {
                         if (reference.symbol == .none and !reference.flags.type_position) {
-                            try set.put(tree.string(reference.name), {});
+                            try set.put(try stableTreeName(tree, reference.name), {});
                         }
                     }
                     break :blk set;
@@ -9435,7 +10128,15 @@ fn assignChunkNames(chunk_index: usize) BuildError!void {
                 for (module.exports) |ref| {
                     if (ref.type_only) continue;
                     if (ref.local) |local| {
-                        const symbol = semantic.binding(root_scope, local) orelse continue;
+                        const symbol = (if (cachedAnalysis(index)) |analysis|
+                            analysis.root_bindings.get(local)
+                        else
+                            null) orelse rootBindingSymbol(
+                            module.tree.?,
+                            semantic,
+                            root_scope,
+                            local,
+                        ) orelse continue;
                         const original = module.tree.?.string(semantic.symbols[@backingInt(symbol)].name);
                         try requests.append(alloc(), .{ .symbol = symbol, .original = original });
                     } else if (ref.name != null and std.mem.eql(u8, ref.name.?, "default")) {
@@ -9449,7 +10150,12 @@ fn assignChunkNames(chunk_index: usize) BuildError!void {
                 // the export bindings, before import bindings
                 // alias it.
                 if (module.synthetic_type == .empty) {
-                    if (semantic.binding(root_scope, "__jundle_empty_undefined")) |symbol| {
+                    if (rootBindingSymbol(
+                        module.tree.?,
+                        semantic,
+                        root_scope,
+                        "__jundle_empty_undefined",
+                    )) |symbol| {
                         try requests.append(alloc(), .{
                             .symbol = symbol,
                             .original = "__jundle_empty_undefined",
@@ -10799,7 +11505,7 @@ fn renameModule(names: *ChunkNames, index: usize) BuildError!void {
             }
             // Shadow: a nested binding with the wide name would
             // capture this use after renaming.
-            if (semantic.lookup(reference.scope, entry.wide, reference.flags.space)) |found| {
+            if (lookupBindingSymbol(tree, semantic, reference.scope, entry.wide, reference.flags.space)) |found| {
                 const found_scope = semantic.symbols[@backingInt(found)].scope;
                 if (found != entry.symbol and found_scope != root_scope and
                     scopeContains(semantic, root_scope, found_scope))
@@ -11639,6 +12345,114 @@ fn expandPlaceholders(index: usize, tree: *ast.Tree) BuildError!void {
     }
 }
 
+/// Dev placeholder expansion: reference ids are canonical
+/// module ids / server module ids (no chunks in dev);
+/// client-entry and CSS-asset sets become closure tokens the
+/// host expands by crawling discovered metadata; preloads
+/// expand to nothing (no preloads in dev). Production
+/// expandPlaceholders above is untouched.
+fn expandDevPlaceholders(index: usize, tree: *ast.Tree) BuildError!void {
+    const module = modulePtr(index) orelse return;
+    if (module.placeholders.count() == 0) return;
+    const count = tree.nodes.len;
+    var i: usize = 0;
+    while (i < count) : (i += 1) {
+        const node_index: NodeIndex = @fromBackingInt(@intCast(i));
+        switch (tree.data(node_index)) {
+            .string_literal => {
+                const placeholder = module.placeholders.get(node_index) orelse continue;
+                const replacement: []const u8 = switch (placeholder) {
+                    .client_reference => |ref| blk: {
+                        // The reference id is what the browser
+                        // loads, mirroring production's client
+                        // chunk URL: a token for the dev module
+                        // URL of the client-bundle copy, which
+                        // the host finalizes with version and
+                        // generation. The SSR manifest keys its
+                        // loaders by the same URL.
+                        const file = nodes.items[ref.target].file;
+                        var client_id: ?[]const u8 = null;
+                        if (bundleIndex(config.client_bundle)) |cb| {
+                            for (nodes.items) |candidate| {
+                                if (candidate.bundle != cb) continue;
+                                if (!std.mem.eql(u8, candidate.file, file)) continue;
+                                if (candidate.kind != .module) continue;
+                                client_id = candidate.key;
+                                if (candidate.env == null) break;
+                            }
+                        }
+                        const id = client_id orelse try std.fmt.allocPrint(
+                            alloc(),
+                            "{s}::{s}",
+                            .{ config.client_bundle, file },
+                        );
+                        break :blk if (ref.export_name) |name|
+                            try std.fmt.allocPrint(
+                                alloc(),
+                                "__JUNDLE_DEV_REFERENCE__:{s}#{s}",
+                                .{ id, name },
+                            )
+                        else
+                            try std.fmt.allocPrint(
+                                alloc(),
+                                "__JUNDLE_DEV_REFERENCE__:{s}",
+                                .{id},
+                            );
+                    },
+                    .server_reference => |ref| blk: {
+                        const id = serverModuleId(nodes.items[ref.target].file);
+                        break :blk if (ref.export_name) |name|
+                            try std.fmt.allocPrint(alloc(), "{s}#{s}", .{ id, name })
+                        else
+                            id;
+                    },
+                    else => continue,
+                };
+                try setStringLiteral(tree, node_index, replacement);
+            },
+            .array_expression => |array| {
+                var elements: std.ArrayList(NodeIndex) = .empty;
+                var changed = false;
+                for (tree.extra(array.elements)) |element| {
+                    if (element != .null) {
+                        if (module.placeholders.get(element)) |placeholder| {
+                            changed = true;
+                            const token: ?[]const u8 = switch (placeholder) {
+                                .client_entries => |root| try std.fmt.allocPrint(
+                                    alloc(),
+                                    "__JUNDLE_DEV_CLIENT_ENTRIES__:{s}",
+                                    .{nodes.items[root].key},
+                                ),
+                                .css_assets => |root| try std.fmt.allocPrint(
+                                    alloc(),
+                                    "__JUNDLE_DEV_CSS_ASSETS__:{s}",
+                                    .{nodes.items[root].key},
+                                ),
+                                // No preloads in dev.
+                                .client_entry_deps, .client_module_preload => null,
+                                else => null,
+                            };
+                            if (token) |text| {
+                                try elements.append(alloc(), try tree.addNode(.{
+                                    .string_literal = .{ .value = try tree.addString(text) },
+                                }, tree.span(element)));
+                            }
+                            continue;
+                        }
+                    }
+                    try elements.append(alloc(), element);
+                }
+                if (changed) {
+                    tree.setData(node_index, .{ .array_expression = .{
+                        .elements = try tree.addExtra(elements.items),
+                    } });
+                }
+            },
+            else => {},
+        }
+    }
+}
+
 // --- Declaration rewriting --------------------------------------------
 
 fn isIdentifierName(name: []const u8) bool {
@@ -12296,7 +13110,7 @@ fn decodeVlq(text: []const u8, i: *usize) i64 {
 /// deltas inside a module stay valid; only the first mapped (and
 /// first named) segment is re-based onto the previous module's
 /// final state. Port of source-map.ts.
-const MapEntry = struct { map: parser.codegen.SourceMap, line_offset: usize };
+const MapEntry = struct { map: MergedMap, line_offset: usize };
 
 fn mergeSourceMaps(maps: []const MapEntry) BuildError!MergedMap {
     var sources: std.ArrayList([]const u8) = .empty;
@@ -12430,8 +13244,8 @@ fn mergeSourceMaps(maps: []const MapEntry) BuildError!MergedMap {
         const source_offset: i64 = @intCast(sources.items.len);
         for (map.sources) |source| sources.appendAssumeCapacity(source);
         for (map.sources, 0..) |_, i| {
-            const content: ?[]const u8 = if (map.sources_content) |sc|
-                if (i < sc.len) sc[i] else null
+            const content: ?[]const u8 = if (i < map.sources_content.len)
+                map.sources_content[i]
             else
                 null;
             sources_content.appendAssumeCapacity(content);
@@ -12511,6 +13325,193 @@ fn mergeSourceMaps(maps: []const MapEntry) BuildError!MergedMap {
         .names = names.items,
         .mappings = mappings.items,
     };
+}
+
+fn mergedFromCodegen(map: parser.codegen.SourceMap) BuildError!MergedMap {
+    const contents = try alloc().alloc(?[]const u8, map.sources.len);
+    for (contents, 0..) |*slot, i| {
+        slot.* = if (map.sources_content) |sc|
+            if (i < sc.len) sc[i] else null
+        else
+            null;
+    }
+    return .{
+        .sources = map.sources,
+        .sources_content = contents,
+        .names = map.names,
+        .mappings = map.mappings,
+    };
+}
+
+/// Parse a plugin-declared source map (JSON text). Malformed
+/// maps fail loudly: silently dropping them would mislead
+/// every stack trace through the module.
+fn parsePluginMap(text: []const u8) BuildError!MergedMap {
+    const parsed = std.json.parseFromSlice(Json, alloc(), text, .{}) catch
+        return fail("plugin transform returned a malformed source map", .{});
+    const root = parsed.value;
+    if (root != .object) return fail("plugin transform returned a malformed source map", .{});
+    var sources: std.ArrayList([]const u8) = .empty;
+    for (jsonArray(jsonGet(root, "sources"))) |item| {
+        try sources.append(alloc(), jsonString(item) orelse "");
+    }
+    const raw_contents = jsonArray(jsonGet(root, "sourcesContent"));
+    const contents = try alloc().alloc(?[]const u8, sources.items.len);
+    for (contents, 0..) |*slot, i| {
+        slot.* = if (i < raw_contents.len) jsonString(raw_contents[i]) else null;
+    }
+    var names: std.ArrayList([]const u8) = .empty;
+    for (jsonArray(jsonGet(root, "names"))) |item| {
+        try names.append(alloc(), jsonString(item) orelse "");
+    }
+    const mappings = jsonString(jsonGet(root, "mappings")) orelse
+        return fail("plugin transform returned a source map without mappings", .{});
+    return .{
+        .sources = sources.items,
+        .sources_content = contents,
+        .names = names.items,
+        .mappings = mappings,
+    };
+}
+
+const MapSegment = struct {
+    gen_col: i64,
+    source: ?i64 = null,
+    line: i64 = 0,
+    column: i64 = 0,
+    name: ?i64 = null,
+};
+
+fn decodeMapLines(mappings: []const u8) BuildError![]const []const MapSegment {
+    var lines: std.ArrayList([]const MapSegment) = .empty;
+    var segments: std.ArrayList(MapSegment) = .empty;
+    var gen_col: i64 = 0;
+    var source: i64 = 0;
+    var line: i64 = 0;
+    var column: i64 = 0;
+    var name: i64 = 0;
+    var i: usize = 0;
+    while (i < mappings.len) {
+        const c = mappings[i];
+        if (c == ';') {
+            try lines.append(alloc(), segments.items);
+            segments = .empty;
+            gen_col = 0;
+            i += 1;
+            continue;
+        }
+        if (c == ',') {
+            i += 1;
+            continue;
+        }
+        var fields: [5]i64 = .{ 0, 0, 0, 0, 0 };
+        var field_count: usize = 0;
+        while (i < mappings.len and mappings[i] != ',' and mappings[i] != ';') {
+            const value = decodeVlq(mappings, &i);
+            if (field_count < 5) fields[field_count] = value;
+            field_count += 1;
+        }
+        gen_col += fields[0];
+        if (field_count >= 4) {
+            source += fields[1];
+            line += fields[2];
+            column += fields[3];
+            var segment = MapSegment{
+                .gen_col = gen_col,
+                .source = source,
+                .line = line,
+                .column = column,
+            };
+            if (field_count >= 5) {
+                name += fields[4];
+                segment.name = name;
+            }
+            try segments.append(alloc(), segment);
+        } else {
+            try segments.append(alloc(), .{ .gen_col = gen_col });
+        }
+    }
+    try lines.append(alloc(), segments.items);
+    return lines.items;
+}
+
+/// Compose generated->intermediate with intermediate->original:
+/// each outer segment resolves through the inner segment at
+/// or before its intermediate position. Segments with no
+/// inner mapping become unmapped.
+fn composeSourceMap(outer: MergedMap, inner: MergedMap) BuildError!MergedMap {
+    const outer_lines = try decodeMapLines(outer.mappings);
+    const inner_lines = try decodeMapLines(inner.mappings);
+    var mappings: std.ArrayList(u8) = .empty;
+    var prev_gen_col: i64 = 0;
+    var prev_source: i64 = 0;
+    var prev_line: i64 = 0;
+    var prev_column: i64 = 0;
+    var prev_name: i64 = 0;
+    for (outer_lines, 0..) |segments, line_index| {
+        if (line_index > 0) try mappings.append(alloc(), ';');
+        prev_gen_col = 0;
+        var first = true;
+        for (segments) |segment| {
+            if (!first) try mappings.append(alloc(), ',');
+            first = false;
+            try encodeVlq(&mappings, segment.gen_col - prev_gen_col);
+            prev_gen_col = segment.gen_col;
+            const outer_source = segment.source orelse continue;
+            _ = outer_source;
+            if (segment.line < 0 or segment.line >= @as(i64, @intCast(inner_lines.len))) continue;
+            const inner_segments = inner_lines[@intCast(segment.line)];
+            var found: ?MapSegment = null;
+            for (inner_segments) |candidate| {
+                if (candidate.gen_col > segment.column) break;
+                found = candidate;
+            }
+            const inner_segment = found orelse continue;
+            const inner_source = inner_segment.source orelse continue;
+            const column = inner_segment.column + (segment.column - inner_segment.gen_col);
+            try encodeVlq(&mappings, inner_source - prev_source);
+            prev_source = inner_source;
+            try encodeVlq(&mappings, inner_segment.line - prev_line);
+            prev_line = inner_segment.line;
+            try encodeVlq(&mappings, column - prev_column);
+            prev_column = column;
+            const name_index: ?i64 = if (segment.name) |outer_name|
+                outer_name
+            else if (inner_segment.name) |inner_name|
+                inner_name + @as(i64, @intCast(outer.names.len))
+            else
+                null;
+            if (name_index) |name| {
+                try encodeVlq(&mappings, name - prev_name);
+                prev_name = name;
+            }
+        }
+    }
+    var names: std.ArrayList([]const u8) = .empty;
+    for (outer.names) |name| try names.append(alloc(), name);
+    for (inner.names) |name| try names.append(alloc(), name);
+    return .{
+        .sources = inner.sources,
+        .sources_content = inner.sources_content,
+        .names = names.items,
+        .mappings = mappings.items,
+    };
+}
+
+/// Compose a generated map through plugin maps in reverse
+/// application order (last plugin's output is the generated
+/// map's intermediate).
+fn composePluginMaps(
+    generated: MergedMap,
+    plugin_maps: []const []const u8,
+) BuildError!MergedMap {
+    var current = generated;
+    var i = plugin_maps.len;
+    while (i > 0) {
+        i -= 1;
+        current = try composeSourceMap(current, try parsePluginMap(plugin_maps[i]));
+    }
+    return current;
 }
 
 /// JSON array body (no brackets) for nullable strings,
@@ -12606,7 +13607,7 @@ fn emitChunk(chunk_index: usize) BuildError!EmitResult {
     const bundle = &config.bundles[chunk.bundle];
     try applyRenames(chunk_index);
 
-    const Part = struct { code: []const u8, map: ?parser.codegen.SourceMap, lines: usize };
+    const Part = struct { code: []const u8, map: ?MergedMap, lines: usize };
     // Modules emit in reverse chunk order (dependencies first).
     // Per-module rewrite/strip/codegen is disjoint (own tree;
     // name tables read-only except claim(), which locks), so a
@@ -12693,7 +13694,11 @@ fn emitChunk(chunk_index: usize) BuildError!EmitResult {
                     .{diag.message},
                 );
             }
-            ctx.slots[slot] = .{ .code = result.code, .map = result.map, .lines = std.mem.count(u8, result.code, "\n") };
+            const part_map: ?MergedMap = if (result.map) |map|
+                try composePluginMaps(try mergedFromCodegen(map), module.source_maps)
+            else
+                null;
+            ctx.slots[slot] = .{ .code = result.code, .map = part_map, .lines = std.mem.count(u8, result.code, "\n") };
         }
     };
     const emit_ctx = EmitCtx{
@@ -13488,10 +14493,13 @@ fn loadEntryModules() BuildError!void {
     }
 }
 
-pub fn build(config_json: []const u8) BuildError![]const u8 {
-    // No discovery worker may outlive a build (error paths stop
-    // them too); join before resetting any arena they read.
+/// Reset all graph state for a new build/dev epoch. No
+/// discovery worker may outlive it (error paths stop them
+/// too); join before resetting any arena they read.
+fn resetGraphState() BuildError!void {
     stopDiscovery();
+    dev_shallow = false;
+    dev_loaded = false;
     host.resetDirCache();
     resolver_mod.Resolver.resetTlsEpoch();
     bump.reset();
@@ -13537,7 +14545,11 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
     emit_semantics = &.{};
     emit_root_scopes = &.{};
     emit_root_symbols = &.{};
+    dev_emitted = std.StringHashMap([]const u8).init(alloc());
+}
 
+pub fn build(config_json: []const u8) BuildError![]const u8 {
+    try resetGraphState();
     const core_start = profile.now();
     const parsed = std.json.parseFromSlice(Json, alloc(), config_json, .{}) catch
         return fail("invalid config JSON", .{});
@@ -13576,15 +14588,16 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
     stopDiscovery();
     profile.end(.graph_load, graph_start);
     try graph_result;
+    // Export indexes before validation/shake: resolveExport
+    // otherwise scans barrel exports per import.
+    try buildExportIndexes();
     {
         const start = profile.begin();
         defer profile.end(.validate, start);
         try validateDefaultInterop();
         try validateSyntheticExports();
+        try validateNamedExports();
     }
-    // Export indexes before shake: resolveExport in the shake
-    // worklist otherwise scans barrel exports per import.
-    try buildExportIndexes();
     if (config.treeshake) {
         const start = profile.begin();
         defer profile.end(.shake, start);
@@ -13890,4 +14903,712 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
     }
     try writer.writeAll("}");
     return manifest.items;
+}
+
+// ---------------------------------------------------------------------
+// Dev mode: true shallow transform-on-request (no pre-bundling)
+//
+// devLoad resolves bundle entries to placeholders only.
+// Requesting a module transforms that one module; its imports
+// link to placeholders with stable identity per resolved
+// file/graph/context. The host owns generations, versions,
+// HMR propagation, and serving; the core owns resolution,
+// transforms, and graph metadata.
+// ---------------------------------------------------------------------
+
+fn writeJsonStringOrNull(writer: anytype, value: ?[]const u8) BuildError!void {
+    if (value) |text| try jsonEscape(writer, text) else try writer.writeAll("null");
+}
+
+fn devGraphJson() BuildError![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    const writer = bufWriter(&out);
+    try writer.writeAll("{\"bundles\":{");
+    for (config.bundles, 0..) |*bundle, bundle_idx| {
+        if (bundle_idx > 0) try writer.writeByte(',');
+        try jsonEscape(writer, bundle.name);
+        try writer.writeAll(":{\"platform\":");
+        try jsonEscape(writer, @tagName(bundle.platform));
+        try writer.writeAll(",\"entries\":[");
+        for (bundle.entry_nodes.items, 0..) |entry, i| {
+            if (i > 0) try writer.writeByte(',');
+            try jsonEscape(writer, nodes.items[entry].key);
+        }
+        try writer.writeAll("],\"serverEntries\":[");
+        for (bundle.server_entries.items, 0..) |entry, i| {
+            if (i > 0) try writer.writeByte(',');
+            try jsonEscape(writer, nodes.items[entry].key);
+        }
+        try writer.writeAll("]}");
+    }
+    try writer.writeAll("},\"modules\":[");
+    for (nodes.items, 0..) |node, index| {
+        if (index > 0) try writer.writeByte(',');
+        const module = modulePtr(index);
+        try writer.writeAll("{\"id\":");
+        try jsonEscape(writer, node.key);
+        try writer.writeAll(",\"bundle\":");
+        try writeJsonStringOrNull(writer, if (node.bundle) |b| config.bundles[b].name else null);
+        try writer.writeAll(",\"environment\":");
+        try writeJsonStringOrNull(writer, node.env);
+        try writer.writeAll(",\"file\":");
+        try jsonEscape(writer, node.file);
+        try writer.writeAll(",\"variant\":");
+        try writeJsonStringOrNull(writer, node.variant);
+        try writer.writeAll(",\"kind\":");
+        try jsonEscape(writer, @tagName(node.kind));
+        const loaded = switch (node.kind) {
+            .module => |m| m.state == .done,
+            else => true,
+        };
+        try writer.print(",\"loaded\":{}", .{loaded});
+        try writer.print(",\"client\":{}", .{if (module) |m| m.client else false});
+        try writer.print(",\"server\":{}", .{if (module) |m| m.server else false});
+        try writer.print(",\"serverEntry\":{}", .{if (module) |m| m.server_entry else false});
+        try writer.print(",\"splitPoint\":{}", .{if (module) |m| m.split_point else false});
+        try writer.print(",\"css\":{}", .{if (module) |m| m.css != null else false});
+        try writer.print(",\"hotBoundary\":{}", .{if (module) |m| m.hot_boundary else false});
+        try writer.writeAll(",\"referenceTarget\":");
+        const reference_target: ?usize = switch (node.kind) {
+            .module => |m| m.reference_target,
+            .client_entry, .server_entry => |target| target,
+            .external => null,
+        };
+        try writeJsonStringOrNull(
+            writer,
+            if (reference_target) |target| nodes.items[target].key else null,
+        );
+        try writer.writeAll(",\"imports\":[");
+        if (module) |m| {
+            for (m.imports, 0..) |ref, i| {
+                if (i > 0) try writer.writeByte(',');
+                try writer.writeAll("{\"specifier\":");
+                try jsonEscape(writer, ref.specifier);
+                try writer.writeAll(",\"target\":");
+                try jsonEscape(writer, nodes.items[ref.target].key);
+                try writer.print(
+                    ",\"external\":{}",
+                    .{nodes.items[ref.target].kind == .external},
+                );
+                try writer.writeAll(",\"kind\":");
+                try jsonEscape(writer, @tagName(ref.kind));
+                try writer.writeAll(",\"bindings\":[");
+                for (ref.bindings, 0..) |binding, j| {
+                    if (j > 0) try writer.writeByte(',');
+                    try writer.writeAll("{\"imported\":");
+                    try jsonEscape(writer, binding.imported);
+                    try writer.writeAll(",\"local\":");
+                    try jsonEscape(writer, binding.local);
+                    try writer.print(",\"typeOnly\":{}}}", .{binding.type_only});
+                }
+                try writer.writeAll("]}");
+            }
+        }
+        try writer.writeAll("],\"cssImports\":[");
+        if (css_imports.get(index)) |imports| {
+            for (imports.items, 0..) |import, i| {
+                if (i > 0) try writer.writeByte(',');
+                try writer.writeAll("{\"target\":");
+                try jsonEscape(writer, nodes.items[import.target].key);
+                try writer.print(",\"order\":{d}}}", .{import.order});
+            }
+        }
+        try writer.writeAll("],\"clientEntryImports\":[");
+        if (client_entry_imports.get(index)) |imports| {
+            for (imports.items, 0..) |target, i| {
+                if (i > 0) try writer.writeByte(',');
+                try jsonEscape(writer, nodes.items[target].key);
+            }
+        }
+        try writer.writeAll("],\"exports\":[");
+        if (module) |m| {
+            var first = true;
+            for (m.exports) |ref| {
+                if (ref.type_only) continue;
+                const name = ref.name orelse continue;
+                if (!first) try writer.writeByte(',');
+                first = false;
+                try jsonEscape(writer, name);
+            }
+        }
+        try writer.writeAll("]}");
+    }
+    try writer.writeAll("],\"references\":[");
+    for (try referenceTargets(), 0..) |reference, i| {
+        if (i > 0) try writer.writeByte(',');
+        const target_node = nodes.items[reference.target];
+        try writer.writeAll("{\"target\":");
+        try jsonEscape(writer, target_node.key);
+        try writer.writeAll(",\"file\":");
+        try jsonEscape(writer, target_node.file);
+        try writer.print(",\"isClient\":{}", .{reference.is_client});
+        try writer.writeAll(",\"exports\":[");
+        for (try enumeratedNames(reference.target), 0..) |name, j| {
+            if (j > 0) try writer.writeByte(',');
+            try jsonEscape(writer, name);
+        }
+        try writer.writeAll("]}");
+    }
+    try writer.writeAll("],\"assets\":[");
+    for (url_assets.items, 0..) |asset, i| {
+        if (i > 0) try writer.writeByte(',');
+        try writer.writeAll("{\"file\":");
+        try jsonEscape(writer, asset.file);
+        try writer.writeAll(",\"source\":");
+        try jsonEscape(writer, asset.source_path);
+        try writer.writeAll(",\"bundle\":");
+        try jsonEscape(writer, config.bundles[asset.bundle].name);
+        try writer.writeByte('}');
+    }
+    try writer.writeAll("],\"cssAssets\":[");
+    var first_css_asset = true;
+    for (nodes.items, 0..) |node, index| {
+        const module = modulePtr(index) orelse continue;
+        const css = module.css orelse continue;
+        if (!first_css_asset) try writer.writeByte(',');
+        first_css_asset = false;
+        try writer.writeAll("{\"id\":");
+        try jsonEscape(writer, node.key);
+        try writer.writeAll(",\"file\":");
+        try jsonEscape(writer, css.asset_file orelse "");
+        try writer.writeByte('}');
+    }
+    // Watch metadata: every real file discovered so far
+    // (placeholders included, so edits invalidate), plus
+    // glob directories. Same filtering as the build manifest.
+    try writer.writeAll("],\"watchFiles\":[");
+    var seen = std.StringHashMap(void).init(alloc());
+    var first_file = true;
+    for (nodes.items) |node| {
+        if (node.kind == .external) continue;
+        const file = node.file;
+        if (file.len == 0 or file[0] == 0) continue;
+        if (std.mem.indexOfScalar(u8, file, ':') != null and
+            !std.mem.startsWith(u8, file, "../")) continue;
+        if (seen.contains(file)) continue;
+        try seen.put(file, {});
+        if (!first_file) try writer.writeByte(',');
+        first_file = false;
+        try jsonEscape(writer, file);
+    }
+    for (url_assets.items) |asset| {
+        if (seen.contains(asset.source_path)) continue;
+        try seen.put(asset.source_path, {});
+        if (!first_file) try writer.writeByte(',');
+        first_file = false;
+        try jsonEscape(writer, asset.source_path);
+    }
+    try writer.writeAll("],\"watchDirs\":[");
+    var first_dir = true;
+    for (glob_dirs.items) |dir| {
+        if (seen.contains(dir)) continue;
+        try seen.put(dir, {});
+        if (!first_dir) try writer.writeByte(',');
+        first_dir = false;
+        try jsonEscape(writer, dir);
+    }
+    try writer.writeAll("]}");
+    return out.items;
+}
+
+pub fn devLoad(config_json: []const u8) BuildError![]const u8 {
+    try resetGraphState();
+    dev_shallow = true;
+    const parsed = std.json.parseFromSlice(Json, alloc(), config_json, .{}) catch
+        return fail("invalid config JSON", .{});
+    profile.reset(jsonBool(jsonGet(parsed.value, "profile"), false));
+    config.threads = 0;
+    config = try parseConfig(parsed.value);
+    host.setOpenConcurrency(config.open_concurrency);
+    module_resolver = resolver_mod.Resolver.init(
+        alloc(),
+        config.root,
+        config.node_path,
+        config.tsconfig_paths,
+        config.cache_dir_listings,
+    );
+    // Entries only: resolve to placeholders, transform nothing.
+    for (config.bundles, 0..) |*bundle, bundle_idx| {
+        for (bundle.entries) |entry| {
+            const resolved = try resolveSpecifier(bundle_idx, entry.environment, entry.request, "", .{});
+            if (resolved.external) {
+                return fail(
+                    "Entry \"{s}\" in bundle \"{s}\" must not resolve to an external module.",
+                    .{ entry.request, bundle.name },
+                );
+            }
+            const index = try placeholderTarget(bundle_idx, entry.environment, resolved, .{});
+            try addToBundleList(&config.bundles[bundle_idx].entry_nodes, index);
+        }
+    }
+    dev_loaded = true;
+    return devGraphJson();
+}
+
+fn devBundleIndex(name: []const u8) BuildError!usize {
+    return bundleIndex(name) orelse
+        return fail("unknown bundle \"{s}\"", .{name});
+}
+
+pub fn devResolve(request_json: []const u8) BuildError![]const u8 {
+    if (!dev_loaded) return fail("dev graph not loaded", .{});
+    const parsed = std.json.parseFromSlice(Json, alloc(), request_json, .{}) catch
+        return fail("invalid dev resolve request", .{});
+    const bundle_name = jsonString(jsonGet(parsed.value, "bundle")) orelse
+        return fail("dev resolve request missing bundle", .{});
+    const bundle = try devBundleIndex(bundle_name);
+    const environment = jsonString(jsonGet(parsed.value, "environment"));
+    const specifier = jsonString(jsonGet(parsed.value, "specifier")) orelse
+        return fail("dev resolve request missing specifier", .{});
+    const importer = jsonString(jsonGet(parsed.value, "importer")) orelse "";
+    const index = resolveAndPlaceholder(bundle, environment, specifier, importer, .{}) catch |err| blk: {
+        // Rediscovery passes a root-relative file path as the
+        // specifier; resolve it as a path when specifier
+        // resolution fails and the file exists under root.
+        if (parseKey(specifier) == null and
+            !std.mem.startsWith(u8, specifier, "./") and
+            !std.mem.startsWith(u8, specifier, "../") and
+            !std.mem.startsWith(u8, specifier, "/") and
+            !isVirtualId(specifier) and
+            (try hostLoad(specifier)) != null)
+        {
+            last_error = "";
+            const module_type: ModuleType = if (std.mem.endsWith(u8, specifier, ".css"))
+                .css
+            else if (std.mem.endsWith(u8, specifier, ".json"))
+                .json
+            else if (isJsExtension(specifier))
+                .module
+            else
+                .unknown;
+            break :blk try placeholderTarget(bundle, environment, .{
+                .external = false,
+                .id = specifier,
+                .module_type = module_type,
+            }, .{});
+        }
+        return err;
+    };
+    var out: std.ArrayList(u8) = .empty;
+    const writer = bufWriter(&out);
+    try writer.writeAll("{\"id\":");
+    try jsonEscape(writer, nodes.items[index].key);
+    try writer.print(",\"external\":{}", .{nodes.items[index].kind == .external});
+    try writer.writeAll(",\"file\":");
+    try jsonEscape(writer, nodes.items[index].file);
+    try writer.writeAll(",\"moduleType\":");
+    try jsonEscape(writer, if (nodes.items[index].kind == .external)
+        "external"
+    else
+        @tagName(nodes.items[index].module_type));
+    try writer.writeAll(",\"graph\":");
+    try writer.writeAll(try devGraphJson());
+    try writer.writeByte('}');
+    return out.items;
+}
+
+pub fn devLoadRoot(request_json: []const u8) BuildError![]const u8 {
+    if (!dev_loaded) return fail("dev graph not loaded", .{});
+    const parsed = std.json.parseFromSlice(Json, alloc(), request_json, .{}) catch
+        return fail("invalid dev load-root request", .{});
+    const bundle_name = jsonString(jsonGet(parsed.value, "bundle")) orelse
+        return fail("dev load-root request missing bundle", .{});
+    const bundle = try devBundleIndex(bundle_name);
+    const environment = jsonString(jsonGet(parsed.value, "environment"));
+    const request = jsonString(jsonGet(parsed.value, "request")) orelse
+        return fail("dev load-root request missing request", .{});
+    const index = if (node_by_key.get(request)) |existing|
+        existing
+    else
+        try resolveAndPlaceholder(bundle, environment, request, "", .{});
+    switch (nodes.items[index].kind) {
+        .module => _ = try devEnsureLoaded(index),
+        .client_entry, .server_entry => |target| try ensureExportClosure(target),
+        .external => {},
+    }
+    var out: std.ArrayList(u8) = .empty;
+    const writer = bufWriter(&out);
+    try writer.writeAll("{\"id\":");
+    try jsonEscape(writer, nodes.items[index].key);
+    try writer.writeAll(",\"graph\":");
+    try writer.writeAll(try devGraphJson());
+    try writer.writeByte('}');
+    return out.items;
+}
+
+/// Validate a dev module on emit: load direct targets and
+/// their export-resolution closure shallowly (side-effect
+/// targets included, so client-entry/CSS associations are
+/// known to the host), then fail loudly on missing exports.
+fn validateDevModule(index: usize) BuildError!void {
+    const module = modulePtr(index) orelse return;
+    for (module.imports) |ref| {
+        if (ref.kind != .static) continue;
+        if (nodes.items[followReference(ref.target)].kind == .external) continue;
+        try ensureExportClosure(ref.target);
+    }
+    for (modulePtr(index).?.exports) |ref| {
+        if (ref.type_only) continue;
+        if (ref.from) |from| {
+            if (nodes.items[followReference(from)].kind == .external) continue;
+            try ensureExportClosure(from);
+        }
+    }
+    try validateSyntheticExportsFor(index);
+    try validateNamedExportsFor(index);
+}
+
+const DevImport = struct {
+    token: []const u8,
+    target: usize,
+    kind: ImportKind,
+    bindings: []const Binding,
+};
+
+fn devImportFor(
+    imports: *std.ArrayList(DevImport),
+    target: usize,
+    kind: ImportKind,
+) BuildError![]const u8 {
+    for (imports.items) |entry| {
+        if (entry.target == target and entry.kind == kind) return entry.token;
+    }
+    return fail("dev import target not linked: {s}", .{nodes.items[target].key});
+}
+
+fn replaceUrlPlaceholders(code: []const u8) BuildError![]const u8 {
+    var out = code;
+    for ([_]struct { prefix: []const u8, token: []const u8 }{
+        .{ .prefix = "__jundle_url_js_", .token = "__JUNDLE_DEV_MODULE__:" },
+        .{ .prefix = "__jundle_url_css_", .token = "__JUNDLE_DEV_CSS__:" },
+    }) |kind| {
+        var result: std.ArrayList(u8) = .empty;
+        var rest = out;
+        while (std.mem.indexOf(u8, rest, kind.prefix)) |at| {
+            const digits_start = at + kind.prefix.len;
+            var digits_end = digits_start;
+            while (digits_end < rest.len and std.ascii.isDigit(rest[digits_end])) {
+                digits_end += 1;
+            }
+            if (digits_end == digits_start or
+                !std.mem.startsWith(u8, rest[digits_end..], "__"))
+            {
+                break;
+            }
+            const target = std.fmt.parseInt(usize, rest[digits_start..digits_end], 10) catch break;
+            if (target >= nodes.items.len) break;
+            try result.appendSlice(alloc(), rest[0..at]);
+            try result.appendSlice(alloc(), kind.token);
+            try result.appendSlice(alloc(), nodes.items[target].key);
+            rest = rest[digits_end + 2 ..];
+        }
+        try result.appendSlice(alloc(), rest);
+        out = result.items;
+    }
+    for (url_assets.items) |asset| {
+        const needle = try std.fmt.allocPrint(alloc(), "\"/{s}\"", .{asset.file});
+        if (std.mem.indexOf(u8, out, needle) == null) continue;
+        const replacement = try std.fmt.allocPrint(
+            alloc(),
+            "\"__JUNDLE_DEV_ASSET__:{s}\"",
+            .{asset.source_path},
+        );
+        out = try std.mem.replaceOwned(u8, alloc(), out, needle, replacement);
+    }
+    return out;
+}
+
+fn emitDevModule(index: usize, id: []const u8) BuildError![]const u8 {
+    switch (nodes.items[index].kind) {
+        .external => return fail("dev module \"{s}\" is external", .{id}),
+        .client_entry, .server_entry => |target| {
+            try ensureExportClosure(target);
+            var has_default = false;
+            for (try enumeratedNames(target)) |name| {
+                if (std.mem.eql(u8, name, "default")) has_default = true;
+            }
+            const code = if (has_default)
+                "import __jundle_default from \"__JUNDLE_DEV_IMPORT_0__\";\n" ++
+                    "export * from \"__JUNDLE_DEV_IMPORT_0__\";\n" ++
+                    "export default __jundle_default;\n"
+            else
+                "export * from \"__JUNDLE_DEV_IMPORT_0__\";\n";
+            var out: std.ArrayList(u8) = .empty;
+            const writer = bufWriter(&out);
+            try writer.writeAll("{\"id\":");
+            try jsonEscape(writer, id);
+            try writer.writeAll(",\"code\":");
+            try jsonEscape(writer, code);
+            try writer.writeAll(",\"imports\":[{\"specifier\":");
+            try jsonEscape(writer, nodes.items[target].file);
+            try writer.writeAll(",\"token\":\"__JUNDLE_DEV_IMPORT_0__\",\"target\":");
+            try jsonEscape(writer, nodes.items[target].key);
+            try writer.writeAll(",\"external\":false,\"kind\":\"static\",\"bindings\":[]}],\"graph\":");
+            try writer.writeAll(try devGraphJson());
+            try writer.writeByte('}');
+            return out.items;
+        },
+        .module => {},
+    }
+    _ = try devEnsureLoaded(index);
+    // Loading may have installed a bare reference node
+    // (client-entry directive in a non-client bundle).
+    if (nodes.items[index].kind != .module) return emitDevModule(index, id);
+    try validateDevModule(index);
+    const module = modulePtr(index).?;
+    const tree = module.tree orelse
+        return fail("dev module \"{s}\" has no tree", .{id});
+    try expandDevPlaceholders(index, tree);
+
+    // Tokenize internal import specifiers for host
+    // finalization; externals keep their exact specifier.
+    var imports: std.ArrayList(DevImport) = .empty;
+    for (modulePtr(index).?.imports) |ref| {
+        if (nodes.items[ref.target].kind == .external) continue;
+        var exists = false;
+        for (imports.items) |*entry| {
+            if (entry.target == ref.target and entry.kind == ref.kind) {
+                exists = true;
+                if (entry.bindings.len == 0 and ref.bindings.len > 0) {
+                    entry.bindings = ref.bindings;
+                }
+            }
+        }
+        if (exists) continue;
+        try imports.append(alloc(), .{
+            .token = try std.fmt.allocPrint(alloc(), "__JUNDLE_DEV_IMPORT_{d}__", .{imports.items.len}),
+            .target = ref.target,
+            .kind = ref.kind,
+            .bindings = ref.bindings,
+        });
+    }
+    for (bodyOf(tree)) |stmt| {
+        const source_node: NodeIndex = switch (tree.data(stmt)) {
+            .import_declaration => |decl| decl.source,
+            .export_named_declaration => |decl| decl.source,
+            .export_all_declaration => |decl| decl.source,
+            else => continue,
+        };
+        if (source_node == .null) continue;
+        if (tree.data(source_node) != .string_literal) continue;
+        const value = nodeName(tree, source_node);
+        if (std.mem.startsWith(u8, value, "__JUNDLE_DEV_IMPORT_")) continue;
+        const target = node_by_key.get(value) orelse continue;
+        if (nodes.items[target].kind == .external) continue;
+        const token = try devImportFor(&imports, target, .static);
+        try setStringLiteral(tree, source_node, token);
+        // Internal dev imports are plain served modules:
+        // build-time attributes (type: "url"/"json"/"text",
+        // env, bundle) must not reach the browser/runner,
+        // which reject unknown module types.
+        switch (tree.data(stmt)) {
+            .import_declaration => |decl| {
+                var updated = decl;
+                updated.attributes = .empty;
+                tree.setData(stmt, .{ .import_declaration = updated });
+            },
+            .export_named_declaration => |decl| {
+                var updated = decl;
+                updated.attributes = .empty;
+                tree.setData(stmt, .{ .export_named_declaration = updated });
+            },
+            .export_all_declaration => |decl| {
+                var updated = decl;
+                updated.attributes = .empty;
+                tree.setData(stmt, .{ .export_all_declaration = updated });
+            },
+            else => {},
+        }
+    }
+    var specifier_it = modulePtr(index).?.specifier_nodes.iterator();
+    while (specifier_it.next()) |entry| {
+        const target = entry.value_ptr.*;
+        if (nodes.items[target].kind == .external) continue;
+        if (tree.data(entry.key_ptr.*) != .string_literal) continue;
+        const value = nodeName(tree, entry.key_ptr.*);
+        if (std.mem.startsWith(u8, value, "__JUNDLE_DEV_IMPORT_")) continue;
+        const token = devImportFor(&imports, target, .dynamic) catch
+            try devImportFor(&imports, target, .static);
+        try setStringLiteral(tree, entry.key_ptr.*, token);
+    }
+
+    transforms.stripTypes(tree) catch |err| switch (err) {
+        error.OutOfMemory => return oom(err),
+        error.TransformFailed => {
+            const diags = tree.diagnostics.items;
+            if (diags.len > 0) {
+                last_error = transforms.formatDiagnostic(
+                    alloc(),
+                    nodes.items[index].file,
+                    modulePtr(index).?.source,
+                    diags[diags.len - 1],
+                ) catch "out of memory";
+                return error.BuildFailed;
+            }
+            return oom(err);
+        },
+    };
+    const result = generateCode(tree, .{
+        .format = .pretty,
+        .source_map = .{
+            .file = id,
+            .source_file_name = nodes.items[index].file,
+            .sources_content = modulePtr(index).?.source,
+        },
+    }) catch |err| return oom(err);
+    for (result.diagnostics) |diag| {
+        if (diag.help) |help| {
+            return failAt(
+                nodes.items[index].file,
+                modulePtr(index).?.source,
+                diag.span,
+                "Code generation failed: {s} ({s})",
+                .{ diag.message, help },
+            );
+        }
+        return failAt(
+            nodes.items[index].file,
+            modulePtr(index).?.source,
+            diag.span,
+            "Code generation failed: {s}",
+            .{diag.message},
+        );
+    }
+    var code = result.code;
+    if (modulePtr(index).?.synthetic_type == .url) {
+        code = try replaceUrlPlaceholders(code);
+    }
+    const map_json: ?[]const u8 = if (result.map) |map| blk: {
+        const composed = try composePluginMaps(
+            try mergedFromCodegen(map),
+            modulePtr(index).?.source_maps,
+        );
+        break :blk try sourceMapJson(id, composed);
+    } else null;
+
+    var out: std.ArrayList(u8) = .empty;
+    const writer = bufWriter(&out);
+    try writer.writeAll("{\"id\":");
+    try jsonEscape(writer, id);
+    try writer.writeAll(",\"code\":");
+    try jsonEscape(writer, code);
+    if (map_json) |map| {
+        try writer.writeAll(",\"map\":");
+        try jsonEscape(writer, map);
+    }
+    try writer.writeAll(",\"imports\":[");
+    for (imports.items, 0..) |entry, i| {
+        if (i > 0) try writer.writeByte(',');
+        try writer.writeAll("{\"specifier\":");
+        try jsonEscape(writer, nodes.items[entry.target].key);
+        try writer.writeAll(",\"token\":");
+        try jsonEscape(writer, entry.token);
+        try writer.writeAll(",\"target\":");
+        try jsonEscape(writer, nodes.items[entry.target].key);
+        try writer.writeAll(",\"external\":false,\"kind\":");
+        try jsonEscape(writer, @tagName(entry.kind));
+        try writer.writeAll(",\"bindings\":[");
+        for (entry.bindings, 0..) |binding, j| {
+            if (j > 0) try writer.writeByte(',');
+            try writer.writeAll("{\"imported\":");
+            try jsonEscape(writer, binding.imported);
+            try writer.writeAll(",\"local\":");
+            try jsonEscape(writer, binding.local);
+            try writer.print(",\"typeOnly\":{}}}", .{binding.type_only});
+        }
+        try writer.writeAll("]}");
+    }
+    try writer.writeAll("],\"graph\":");
+    try writer.writeAll(try devGraphJson());
+    try writer.writeByte('}');
+    return out.items;
+}
+
+pub fn devModule(request: []const u8) BuildError![]const u8 {
+    if (!dev_loaded) return fail("dev graph not loaded", .{});
+    const id = if (std.mem.startsWith(u8, std.mem.trim(u8, request, " \t\r\n"), "{")) blk: {
+        const parsed = std.json.parseFromSlice(Json, alloc(), request, .{}) catch
+            return fail("invalid dev module request", .{});
+        break :blk jsonString(jsonGet(parsed.value, "id")) orelse
+            return fail("dev module request missing id", .{});
+    } else request;
+    if (dev_emitted.get(id)) |cached| return cached;
+    const index = node_by_key.get(id) orelse
+        return fail("unknown dev module \"{s}\"", .{id});
+    const emitted = try emitDevModule(index, id);
+    try dev_emitted.put(try alloc().dupe(u8, id), emitted);
+    return emitted;
+}
+
+fn ensureCssClosure(index: usize, seen: *std.AutoHashMap(usize, void)) BuildError!void {
+    if (seen.contains(index)) return;
+    try seen.put(index, {});
+    const target = followReference(index);
+    _ = try devEnsureLoaded(target);
+    const module = modulePtr(target) orelse
+        return fail("\"{s}\" is not a CSS module", .{nodes.items[index].key});
+    const css = module.css orelse
+        return fail("\"{s}\" is not a CSS module", .{nodes.items[index].key});
+    for (css.deps) |dep| {
+        try ensureCssClosure(dep.target, seen);
+    }
+}
+
+pub fn devCss(id: []const u8) BuildError![]const u8 {
+    if (!dev_loaded) return fail("dev graph not loaded", .{});
+    const index = node_by_key.get(id) orelse
+        return fail("unknown dev module \"{s}\"", .{id});
+    var seen = std.AutoHashMap(usize, void).init(alloc());
+    try ensureCssClosure(index, &seen);
+    const target = followReference(index);
+    const module = modulePtr(target).?;
+    const css = module.css.?;
+    var external_imports: std.ArrayList([]const u8) = .empty;
+    var asset_modules: std.ArrayList([]const u8) = .empty;
+    const rendered = try renderCss(target, &external_imports, &asset_modules);
+    var contents: std.ArrayList(u8) = .empty;
+    const writer = bufWriter(&contents);
+    for (external_imports.items) |statement| {
+        try writer.writeAll(statement);
+        try writer.writeByte('\n');
+    }
+    try writer.writeAll(rendered);
+    var text: []const u8 = contents.items;
+    const bundle = nodes.items[target].bundle orelse
+        return fail("\"{s}\" is not a CSS module", .{id});
+    if (config.bundles[bundle].minify) {
+        text = css_mod.minifyCss(alloc(), text) catch |err| return oom(err);
+    }
+    // url() assets serve from the dev asset route.
+    for (url_assets.items) |asset| {
+        const needle = try std.fmt.allocPrint(alloc(), "./{s}", .{asset.file});
+        if (std.mem.indexOf(u8, text, needle) == null) continue;
+        const replacement = try std.fmt.allocPrint(
+            alloc(),
+            "/__jundle/asset/{s}",
+            .{asset.source_path},
+        );
+        text = try std.mem.replaceOwned(u8, alloc(), text, needle, replacement);
+    }
+    css.asset_file = try std.fmt.allocPrint(
+        alloc(),
+        "{s}-{s}.css",
+        .{ try replaceExt(nodes.items[target].file, ""), shortHash(text) },
+    );
+    css.asset_modules = asset_modules.items;
+    return text;
+}
+
+pub fn devAsset(file: []const u8) BuildError![]const u8 {
+    if (!dev_loaded) return fail("dev graph not loaded", .{});
+    for (url_assets.items) |asset| {
+        if (std.mem.eql(u8, asset.source_path, file)) return asset.contents;
+    }
+    for (url_assets.items) |asset| {
+        if (std.mem.eql(u8, asset.file, file)) return asset.contents;
+    }
+    for (css_asset_contents.items) |asset| {
+        if (std.mem.eql(u8, asset.file, file)) return asset.contents;
+    }
+    return fail("unknown dev asset \"{s}\"", .{file});
 }

@@ -123,11 +123,21 @@ export function svelte(options: SvelteOptions = {}): JundlePlugin {
         );
       }
       try {
+        // Client copies in development compile with Svelte's
+        // HMR support: the compiler emits an import.meta.hot
+        // accept that swaps the component implementation.
+        // Svelte's HMR runtime destroys and recreates the
+        // edited component, so its local state resets (parent
+        // state survives); that is Svelte's design, not a
+        // boundary we can widen. Declared as a hot boundary
+        // so edits stop at the component.
+        const hmr = dev && !ssr;
         const result = compile(content, {
           filename: cleanId,
           dev,
           generate: ssr ? "server" : "client",
           css: "external",
+          hmr,
         });
         let code = result.js.code;
         if (result.css?.code) {
@@ -135,7 +145,12 @@ export function svelte(options: SvelteOptions = {}): JundlePlugin {
           styles.set(virtualId, result.css.code);
           code = `import ${JSON.stringify(virtualId)};\n${code}`;
         }
-        return { content: code, moduleType: "module", assets };
+        return {
+          content: code,
+          moduleType: "module",
+          assets,
+          ...(hmr ? { hot: { boundary: true } } : {}),
+        };
       } catch (error) {
         throw new Error(
           `Svelte compilation failed for ${cleanId}: ${(error as Error).message ?? error}`,

@@ -104,5 +104,32 @@ export async function hydrate({
     },
   };
 
+  // Dev HMR: a server or client component change refetches
+  // the flight payload for the current location instead of
+  // reloading the document. Unchanged client components
+  // keep their module identity (and state); changed ones
+  // load at their new version.
+  const hot = (import.meta as { hot?: { on(event: string, cb: () => boolean): void } }).hot;
+  hot?.on("jundle:full-reload", () => {
+    const task = hydrated.startAsyncTask();
+    const payloadPromise = Promise.resolve(
+      createFromFetch<Payload>(
+        fetch(location.href, {
+          cache: "no-cache",
+          headers: { Accept: "text/x-component" },
+        }),
+      ),
+    );
+    payloadPromise.then(
+      () => {
+        if (hydrated.endAsyncTask(task)) {
+          startTransition(() => setPayloadPromise(payloadPromise));
+        }
+      },
+      () => location.reload(),
+    );
+    return true;
+  });
+
   return hydrated;
 }

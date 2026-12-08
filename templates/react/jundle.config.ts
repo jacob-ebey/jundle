@@ -1,6 +1,7 @@
 import { tailwindcss } from "@jundle/tailwindcss";
 import { defineConfig } from "jundle";
 import { cjsToEsm } from "jundle/plugins/cjs-to-esm";
+import { nodeRunner } from "jundle/plugins/node-runner";
 import { react } from "jundle/plugins/react";
 
 const externals = ["@hono/node-server", "hono", "remix", "..."];
@@ -33,5 +34,12 @@ export default defineConfig({
       },
     },
   },
-  plugins: [cjsToEsm(), react(), tailwindcss()],
+  plugins: [cjsToEsm(), react(), tailwindcss(), nodeRunner({ bundles: ["node"] })],
+  configureServer(server) {
+    return () => {
+      server.use(async (request) => {
+        return server.runners.node.fetch("./src/router-hono.tsx", request);
+      });
+    };
+  },
 });

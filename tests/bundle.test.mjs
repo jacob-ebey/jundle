@@ -1620,6 +1620,76 @@ test("esModuleInterop is inherited through tsconfig extends", async (t) => {
   assert.equal(entry.out, 42);
 });
 
+test("default import of a CJS package that conditionally re-exports another CJS module", async (t) => {
+  // Arrange: the scheduler shape — an entry default-imports a
+  // package whose index conditionally assigns module.exports
+  // from a require of its production/development implementation.
+  const root = makeProject(t, {
+    "tsconfig.json": '{ "compilerOptions": { "esModuleInterop": true } }',
+    "src/index.js": 'import Scheduler from "scheduler";\nexport const out = Scheduler.unstable_now();\n',
+    "node_modules/scheduler/package.json": '{"name":"scheduler","main":"index.js"}',
+    "node_modules/scheduler/index.js":
+      "'use strict';\n" +
+      "if (process.env.NODE_ENV === 'production') {\n" +
+      "  module.exports = require('./cjs/scheduler.production.js');\n" +
+      "} else {\n" +
+      "  module.exports = require('./cjs/scheduler.development.js');\n" +
+      "}\n",
+    "node_modules/scheduler/cjs/scheduler.production.js":
+      "'use strict';\nexports.unstable_now = function () { return 42; };\n",
+    "node_modules/scheduler/cjs/scheduler.development.js":
+      "'use strict';\nexports.unstable_now = function () { return 7; };\n",
+  });
+
+  // Act
+  const result = await buildMain(root, { plugins: [cjsToEsm()] });
+  const entry = await importEntry(root, result);
+
+  // Assert
+  assert.equal(entry.out, 42);
+});
+
+test("production build emits no chunk for the dead development branch of a CJS package", async (t) => {
+  // Arrange: the scheduler shape, with a development
+  // implementation whose top-level assignments are not
+  // side-effect free, so only correct dead-branch elimination
+  // keeps it out of the output.
+  const root = makeProject(t, {
+    "tsconfig.json": '{ "compilerOptions": { "esModuleInterop": true } }',
+    "src/index.js": 'import Scheduler from "scheduler";\nexport const out = Scheduler.unstable_now();\n',
+    "node_modules/scheduler/package.json": '{"name":"scheduler","main":"index.js"}',
+    "node_modules/scheduler/index.js":
+      "'use strict';\n" +
+      "if (process.env.NODE_ENV === 'production') {\n" +
+      "  module.exports = require('./cjs/scheduler.production.js');\n" +
+      "} else {\n" +
+      "  module.exports = require('./cjs/scheduler.development.js');\n" +
+      "}\n",
+    "node_modules/scheduler/cjs/scheduler.production.js":
+      "'use strict';\nexports.unstable_now = function () { return 42; };\n",
+    "node_modules/scheduler/cjs/scheduler.development.js":
+      "'use strict';\nexports.unstable_now = function () { return 7; };\n",
+  });
+
+  // Act
+  const result = await buildMain(root, { plugins: [cjsToEsm()] });
+  const entry = await importEntry(root, result);
+  const chunks = result.manifest.bundles.main.chunks;
+
+  // Assert
+  assert.equal(entry.out, 42);
+  assert.equal(
+    chunks.some((chunk) => chunk.file.includes("development")),
+    false,
+  );
+  assert.equal(
+    chunks.some((chunk) =>
+      chunk.modules.some((module) => module.includes("development")),
+    ),
+    false,
+  );
+});
+
 test("default import of CJS without esModuleInterop fails with an explanation", async (t) => {
   // Arrange
   const root = makeProject(t, {
@@ -1635,6 +1705,47 @@ test("default import of CJS without esModuleInterop fails with an explanation", 
       "no default export, and esModuleInterop is not enabled. " +
       'Set "esModuleInterop": true in tsconfig.json compilerOptions to import ' +
       "module.exports as the default, or use a named import.",
+  });
+});
+
+test("missing named export import fails loudly", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js": 'import { nope } from "./lib.js";\nexport const out = nope;\n',
+    "src/lib.js": "export const answer = 42;\n",
+  });
+
+  // Act / Assert
+  await assert.rejects(buildMain(root), {
+    message:
+      'src/index.js:1:10: Cannot resolve export "nope" of main::src/lib.js ' +
+      "imported by main::src/index.js",
+  });
+});
+
+test("missing named export re-export fails loudly", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js": 'export { nope } from "./lib.js";\n',
+    "src/lib.js": "export const answer = 42;\n",
+  });
+
+  // Act / Assert
+  await assert.rejects(buildMain(root), {
+    message: /Cannot resolve export "nope" of main::src\/lib\.js re-exported by main::src\/index\.js/,
+  });
+});
+
+test("missing named export from CommonJS fails loudly", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js": 'import { nope } from "./lib.cjs";\nexport const out = nope;\n',
+    "src/lib.cjs": "exports.answer = 42;\n",
+  });
+
+  // Act / Assert
+  await assert.rejects(buildMain(root, { plugins: [cjsToEsm()] }), {
+    message: /Cannot resolve export "nope" of main::src\/lib\.cjs imported by main::src\/index\.js/,
   });
 });
 
@@ -1973,4 +2084,177 @@ test("external JSON import keeps its type attribute for the runtime", async (t) 
 
   // Assert
   assert.equal(entry.out, 42);
+});
+
+test("shared chunk facade exports keep their names for a CJS library", async (t) => {
+  // Arrange: two dynamic entries share a CJS library with
+  // many named exports, so it lands in a shared chunk whose
+  // facade re-exports them (the React template shape).
+  const names = [
+    "createContext",
+    "useState",
+    "useEffect",
+    "useSyncExternalStore",
+    "startTransition",
+    "useActionState",
+    "useOptimistic",
+    "createFromReadableStream",
+  ];
+  const lib =
+    names.map((name, i) => `exports.${name} = () => ${i};`).join("\n") + "\n";
+  const imports = names.join(", ");
+  const root = makeProject(t, {
+    "src/index.js":
+      'export const loadA = () => import("./a.js");\n' +
+      'export const loadB = () => import("./b.js");\n',
+    "src/a.js": `import { ${imports} } from "./lib.cjs";\nexport const value = [${names
+      .map((name) => `${name}()`)
+      .join(", ")}];\n`,
+    "src/b.js": `import { ${imports} } from "./lib.cjs";\nexport const value = [${names
+      .map((name) => `${name}()`)
+      .join(", ")}];\n`,
+    "src/lib.cjs": lib,
+  });
+
+  // Act
+  const result = await buildMain(root, { plugins: [cjsToEsm()] });
+  const entry = await importEntry(root, result);
+  const a = await entry.loadA();
+  const b = await entry.loadB();
+
+  // Assert
+  assert.deepEqual(a.value, [0, 1, 2, 3, 4, 5, 6, 7]);
+  assert.deepEqual(b.value, [0, 1, 2, 3, 4, 5, 6, 7]);
+});
+
+test("generic cross-context hooks generate client references and chain server transforms", async (t) => {
+  // Arrange: no framework plugin; two generic plugins. The
+  // first declines the client reference, the second
+  // generates it. Both transform the "use server" module in
+  // place, in order.
+  const calls = [];
+  const first = {
+    name: "first",
+    transformClientModuleForServerGraph(args) {
+      calls.push(["first-client", args.fromContext, args.toContext]);
+      return null;
+    },
+    transformServerModuleForServerGraph(args) {
+      calls.push(["first-server", args.context, args.exports.map((e) => e.name)]);
+      return {
+        content: args.content + '\nexport const firstMark = "first";\n',
+        moduleType: "module",
+      };
+    },
+  };
+  const second = {
+    name: "second",
+    transformClientModuleForServerGraph(args) {
+      calls.push(["second-client", args.exports.map((e) => e.name)]);
+      const lines = args.exports
+        .filter((e) => e.name)
+        .map((e) => `export const ${e.name} = "ref:${e.name}";`);
+      return { content: lines.join("\n") + "\n", moduleType: "module" };
+    },
+    transformServerModuleForServerGraph(args) {
+      calls.push(["second-server", args.content.includes("firstMark")]);
+      return {
+        content: args.content + '\nexport const secondMark = "second";\n',
+        moduleType: "module",
+      };
+    },
+  };
+  const root = makeProject(t, {
+    "src/server.js":
+      'import { Counter } from "./counter.js";\n' +
+      'import { greet, firstMark, secondMark } from "./actions.js";\n' +
+      "export const out = [Counter, firstMark, secondMark];\n" +
+      "export const greetOut = greet;\n",
+    "src/counter.js": '"use client";\nexport function Counter() { return "real"; }\n',
+    "src/actions.js": '"use server";\nexport async function greet() { return "hi"; }\n',
+    "src/browser.js": 'import { Counter } from "./counter.js";\nexport const out = Counter;\n',
+  });
+
+  // Act
+  const result = await build({
+    root,
+    clientBundle: "browser",
+    serverBundle: "node",
+    bundles: {
+      browser: {
+        entries: ["./src/browser.js"],
+        platform: "browser",
+        graph: { resolution: { context: "react-client" } },
+      },
+      node: {
+        entries: ["./src/server.js"],
+        platform: "node",
+        graph: {
+          resolution: { context: "react-server" },
+          environments: { "react-client": { context: "react-client" } },
+        },
+      },
+    },
+    plugins: [first, second],
+  });
+  const entry = await importEntry(root, result, "node");
+
+  // Assert: the server graph got the second plugin's
+  // generated reference (not the real component), the server
+  // module kept its identity with both in-place transforms
+  // applied in order, and the hooks saw the contexts/exports.
+  assert.deepEqual(entry.out, ["ref:Counter", "first", "second"]);
+  assert.equal(await entry.greetOut(), "hi");
+  assert.deepEqual(calls, [
+    ["first-client", "react-server", "react-client"],
+    ["second-client", ["Counter"]],
+    ["first-server", "react-server", ["greet"]],
+    ["second-server", true],
+  ]);
+});
+
+test("transformClientModuleForServerGraph first non-null result wins", async (t) => {
+  // Arrange: both plugins generate a reference.
+  const calls = [];
+  const reference = (name, mark) => ({
+    name,
+    transformClientModuleForServerGraph() {
+      calls.push(name);
+      return { content: `export const Counter = "${mark}";\n`, moduleType: "module" };
+    },
+  });
+  const root = makeProject(t, {
+    "src/server.js": 'import { Counter } from "./counter.js";\nexport const out = Counter;\n',
+    "src/counter.js": '"use client";\nexport function Counter() { return "real"; }\n',
+    "src/browser.js": "export const out = 1;\n",
+  });
+
+  // Act
+  const result = await build({
+    root,
+    clientBundle: "browser",
+    serverBundle: "node",
+    bundles: {
+      browser: {
+        entries: ["./src/browser.js"],
+        platform: "browser",
+        graph: { resolution: { context: "react-client" } },
+      },
+      node: {
+        entries: ["./src/server.js"],
+        platform: "node",
+        graph: {
+          resolution: { context: "react-server" },
+          environments: { "react-client": { context: "react-client" } },
+        },
+      },
+    },
+    plugins: [reference("p1", "first"), reference("p2", "second")],
+  });
+  const entry = await importEntry(root, result, "node");
+
+  // Assert: the first plugin's reference is used and the
+  // second plugin is never consulted.
+  assert.equal(entry.out, "first");
+  assert.deepEqual(calls, ["p1"]);
 });

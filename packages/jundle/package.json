@@ -21,7 +21,11 @@
     "./types": {
       "types": "./types.d.ts"
     },
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./plugins/node-runner": {
+      "types": "./dist/types/node-runner.d.ts",
+      "default": "./dist/node/node-runner.js"
+    }
   },
   "scripts": {
     "build": "tsc && node scripts/bundle-analyze.mjs"
@@ -39,5 +43,9 @@
     "@jundle/linux-arm64": "workspace:*",
     "@jundle/linux-x64": "workspace:*",
     "@jundle/win32-x64": "workspace:*"
+  },
+  "dependencies": {
+    "@babel/core": "catalog:",
+    "react-refresh": "catalog:"
   }
 }

@@ -12,6 +12,18 @@ const storage = new AsyncLocalStorage<{
   styles: Set<string>;
 }>();
 
+// Assets registered outside a render's async context (the
+// injected helper in a server-entry module runs at module
+// evaluation, which in a dev runner worker does not share an
+// async context with later requests). They are static per
+// server entry, so keep them as a persistent fallback that
+// assets() unions with any per-render store.
+const registered = {
+  scripts: new Set<string>(),
+  preloads: new Set<string>(),
+  styles: new Set<string>(),
+};
+
 /**
  * Called by the asset helper jundle injects into
  * "use server-entry" modules when the Remix plugin is present.
@@ -24,9 +36,18 @@ export function registerAssets(assets: Partial<RemixAssets>): void {
     store = { scripts: new Set(), preloads: new Set(), styles: new Set() };
     storage.enterWith(store);
   }
-  for (const script of assets.scripts ?? []) store.scripts.add(script);
-  for (const preload of assets.preloads ?? []) store.preloads.add(preload);
-  for (const style of assets.styles ?? []) store.styles.add(style);
+  for (const script of assets.scripts ?? []) {
+    store.scripts.add(script);
+    registered.scripts.add(script);
+  }
+  for (const preload of assets.preloads ?? []) {
+    store.preloads.add(preload);
+    registered.preloads.add(preload);
+  }
+  for (const style of assets.styles ?? []) {
+    store.styles.add(style);
+    registered.styles.add(style);
+  }
 }
 
 export type ScriptEntry = {
@@ -55,18 +76,21 @@ export const assets: {
   (): RemixAssets => {
     const store = storage.getStore();
     return {
-      scripts: [...(store?.scripts ?? [])],
-      preloads: [...(store?.preloads ?? [])],
-      styles: [...(store?.styles ?? [])],
+      scripts: [...new Set([...registered.scripts, ...(store?.scripts ?? [])])],
+      preloads: [...new Set([...registered.preloads, ...(store?.preloads ?? [])])],
+      styles: [...new Set([...registered.styles, ...(store?.styles ?? [])])],
     };
   },
   {
     async getScriptEntry(filePath: string): Promise<ScriptEntry> {
       const href = filePath.replace(/^file:/, "");
       const { preloads } = assets();
+      // Dev module URLs: no preloads in dev; the browser
+      // discovers the module graph by importing.
+      const isDevModule = href.startsWith("/__jundle/module/");
       return {
         href,
-        preloads: [href, ...preloads.filter((p) => p !== href)],
+        preloads: isDevModule ? [] : [href, ...preloads.filter((p) => p !== href)],
         importMap: { imports: {} },
       };
     },

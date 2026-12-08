@@ -17,6 +17,11 @@ export function installRouter(hydrated: Hydrated, { optOut }: RouterOptions = {}
     (event) => {
       if (
         !event.canIntercept ||
+        // A reload must reload the document (fresh HTML and
+        // assets, e.g. after an HMR full-reload), not swap in
+        // a flight payload rendered by a newer generation
+        // into the old React tree.
+        event.navigationType === "reload" ||
         event.formData ||
         event.defaultPrevented ||
         event.downloadRequest

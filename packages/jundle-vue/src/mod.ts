@@ -53,6 +53,7 @@ function compileSfc(
   isProd: boolean,
   styles: Map<string, string>,
   ssr: boolean | undefined,
+  hmr: boolean,
 ): string {
   let descriptor: SFCDescriptor;
   try {
@@ -155,6 +156,42 @@ function compileSfc(
 
   if (hasScoped) {
     parts.push(`__sfc_main.__scopeId = "data-v-${scopeId}";`);
+  }
+  if (hmr) {
+    // Vue HMR: register the component with Vue's HMR runtime
+    // under a stable id and self-accept updates, swapping the
+    // definition in place so instances (and their state)
+    // survive. The module is a hot boundary (declared in the
+    // transform result), so edits stop here instead of
+    // propagating to importers or reloading the page.
+    parts.push(`__sfc_main.__hmrId = ${JSON.stringify(scopeId)};`);
+    // Template-only edits rerender in place (state
+    // survives); script/style edits reload the definition.
+    const scriptHash = createHash("sha256")
+      .update(descriptor.script?.content ?? "")
+      .update(descriptor.scriptSetup?.content ?? "")
+      .update(descriptor.styles.map((style) => style.content).join("\0"))
+      .digest("hex")
+      .slice(0, 16);
+    parts.push(`__sfc_main.__hmrScriptHash = ${JSON.stringify(scriptHash)};`);
+    parts.push(
+      `if (typeof __VUE_HMR_RUNTIME__ !== "undefined") ` +
+        `__VUE_HMR_RUNTIME__.createRecord(${JSON.stringify(scopeId)}, __sfc_main);`,
+    );
+    parts.push(
+      `if (import.meta.hot) {\n` +
+        `  import.meta.hot.accept((mod) => {\n` +
+        `    if (!mod) return;\n` +
+        `    const runtime = globalThis.__VUE_HMR_RUNTIME__;\n` +
+        `    if (!runtime) { import.meta.hot.invalidate(); return; }\n` +
+        `    if (mod.default.__hmrScriptHash === __sfc_main.__hmrScriptHash && mod.default.render) {\n` +
+        `      runtime.rerender(${JSON.stringify(scopeId)}, mod.default.render);\n` +
+        `    } else {\n` +
+        `      runtime.reload(${JSON.stringify(scopeId)}, mod.default);\n` +
+        `    }\n` +
+        `  });\n` +
+        `}`,
+    );
   }
   parts.push("export default __sfc_main;");
   return dedupeImports(parts.join("\n"));
@@ -287,18 +324,17 @@ export function vue(options: VueOptions = {}): JundlePlugin {
       if ((moduleType as string) !== "unknown" && moduleType !== "module") {
         return null;
       }
+      const ssr = contextSsr.get(
+        bundleContexts.get(environment ? `${bundleName}:${environment}` : bundleName) ?? "",
+      );
+      // Client copies in development are HMR boundaries;
+      // server copies re-render from the new generation.
+      const hmr = !isProd && ssr !== true;
       return {
-        content: compileSfc(
-          cleanId,
-          content,
-          isProd,
-          styles,
-          contextSsr.get(
-            bundleContexts.get(environment ? `${bundleName}:${environment}` : bundleName) ?? "",
-          ),
-        ),
+        content: compileSfc(cleanId, content, isProd, styles, ssr, hmr),
         moduleType: "module",
         assets,
+        ...(hmr ? { hot: { boundary: true } } : {}),
       };
     },
   };

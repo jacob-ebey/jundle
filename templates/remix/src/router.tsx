@@ -42,6 +42,8 @@ if (import.meta.env.DEV) {
 
 router.map(routes, controller);
 
+export default router;
+
 export type AppContext = RouterContext<typeof router>;
 
 declare module "remix" {

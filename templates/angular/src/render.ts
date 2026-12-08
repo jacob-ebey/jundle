@@ -2,7 +2,7 @@
 
 import { assetTags, withAssets } from "@jundle/angular/server";
 import { CSP_NONCE, enableProdMode, provideZonelessChangeDetection } from "@angular/core";
-import { bootstrapApplication } from "@angular/platform-browser";
+import { bootstrapApplication, provideClientHydration } from "@angular/platform-browser";
 import { provideServerRendering, renderApplication } from "@angular/platform-server";
 import { provideRouter } from "@angular/router";
 
@@ -28,6 +28,7 @@ export async function render(url: string): Promise<Response> {
               provideZonelessChangeDetection(),
               provideRouter(routes),
               provideServerRendering(),
+              provideClientHydration(),
               { provide: CSP_NONCE, useValue: nonce },
             ],
           },

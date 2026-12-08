@@ -311,7 +311,7 @@ const TreeChild = struct {
         if (self.base == null and len >= 4096) {
             // Clamp before multiplying (len * 4 overflows for
             // a huge first chunk); honor alignments past 64.
-            const capped = @min(len, 2 * 1024 * 1024);
+            const capped: usize = @min(len, 2 * 1024 * 1024);
             const reserve = @max(len, @min(@max(64 * 1024, capped * 4), 8 * 1024 * 1024));
             const ptr = allocGlobal(reserve, @max(64, alignment.toByteUnits())) orelse return null;
             self.base = ptr;

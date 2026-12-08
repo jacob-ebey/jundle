@@ -5,7 +5,7 @@ import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 
-import { build, createSondaReport, logBuildResult, watch } from "./dist/node/mod.js";
+import { build, createSondaReport, dev, logBuildResult, watch } from "./dist/node/mod.js";
 
 if (process.argv[2] === "analyze") {
   const { values, positionals } = parseArgs({
@@ -29,7 +29,9 @@ if (process.argv[2] === "analyze") {
   });
   // Server keeps the process alive.
 } else {
+  const isDev = process.argv[2] === "dev";
   const { values } = parseArgs({
+    args: isDev ? process.argv.slice(3) : process.argv.slice(2),
     options: {
       config: {
         type: "string",
@@ -46,6 +48,8 @@ if (process.argv[2] === "analyze") {
         type: "boolean",
         default: false,
       },
+      port: { type: "string" },
+      host: { type: "string" },
     },
   });
 
@@ -69,7 +73,32 @@ if (process.argv[2] === "analyze") {
   };
   const config = await loadConfig();
 
-  if (values.watch) {
+  if (isDev) {
+    let server = await dev(config, {
+      port: values.port === undefined ? undefined : Number(values.port),
+      host: values.host,
+    });
+    console.log(`jundle dev listening at ${server.url}`);
+    // Config change restarts the dev session on the same port.
+    let restarting = false;
+    fs.watch(path.resolve(values.config), async () => {
+      if (restarting) return;
+      restarting = true;
+      try {
+        const port = Number(new URL(server.url).port);
+        await server.close();
+        server = await dev(await loadConfig(), {
+          port: values.port === undefined ? port : Number(values.port),
+          host: values.host,
+        });
+        console.log(`jundle dev listening at ${server.url}`);
+      } catch (error) {
+        console.error(error.message);
+      } finally {
+        restarting = false;
+      }
+    });
+  } else if (values.watch) {
     let handle = null;
     const start = async (cfg) => {
       handle = await watch(cfg, {

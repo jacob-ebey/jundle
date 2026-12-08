@@ -1,4 +1,4 @@
-import { transform as solidTransform } from "@solidjs/compiler";
+import { transform as solidTransform, transformRefresh } from "@solidjs/compiler";
 import type { JundlePlugin } from "jundle";
 
 export type SolidOptions = {
@@ -14,6 +14,14 @@ export type SolidOptions = {
    * true; set false to handle assets yourself.
    */
   injectAssets?: boolean;
+  /**
+   * Solid Refresh HMR in dev (client copies only): edited
+   * components swap in place via `solid-js/refresh` instead
+   * of reloading. Defaults to true in development mode;
+   * set false to disable, or `{ granular: false }` to always
+   * remount edited components.
+   */
+  refresh?: boolean | { granular?: boolean };
 };
 
 /**
@@ -26,6 +34,7 @@ export type SolidOptions = {
  */
 export function solid(options: SolidOptions = {}): JundlePlugin {
   let dev = options.dev ?? false;
+  let modeDev = false;
   // Graph context -> SSR or not, learned in the config hook
   // from the client/server bundles' resolution contexts.
   const contextSsr = new Map<string, boolean>();
@@ -35,8 +44,9 @@ export function solid(options: SolidOptions = {}): JundlePlugin {
   return {
     name: "@jundle/solid",
     config(userConfig) {
+      modeDev = userConfig.mode === "development";
       if (options.dev === undefined) {
-        dev = userConfig.mode === "development";
+        dev = modeDev;
       }
       for (const [name, bundle] of Object.entries(userConfig.bundles ?? {})) {
         if (name === userConfig.clientBundle) {
@@ -85,13 +95,50 @@ export function solid(options: SolidOptions = {}): JundlePlugin {
         );
       }
       try {
-        const result = solidTransform(content, {
+        // Solid Refresh (dev, client copies only): the
+        // compiler's native refresh pass wraps components
+        // with the `solid-js/refresh` runtime, whose proxy
+        // memo is transparent to the hydration id scheme —
+        // unlike a hand-rolled signal/memo proxy, which
+        // shifts hydration keys against the unproxied
+        // server tree. The refresh pass runs before the JSX
+        // transform so signature/dependencies are computed
+        // from source, not lowered DOM code. Server copies
+        // stay unproxied.
+        const refresh =
+          modeDev &&
+          dev &&
+          !ssr &&
+          options.refresh !== false &&
+          !cleanId.includes("/node_modules/");
+        const refreshOptions = {
+          filename: cleanId,
+          bundler: "vite" as const,
+          importSource: "solid-js/refresh",
+          granular: typeof options.refresh === "object" ? (options.refresh.granular ?? true) : true,
+        };
+        let source = content;
+        if (refresh && !cleanId.endsWith(".tsrx")) {
+          source = transformRefresh(content, refreshOptions).code;
+        }
+        const result = solidTransform(source, {
           filename: cleanId,
           generate: ssr ? "ssr" : "dom",
           hydratable: true,
           dev,
         });
-        return { content: result.code, moduleType: "module", assets };
+        let code = result.code;
+        if (refresh && cleanId.endsWith(".tsrx")) {
+          // transformRefresh cannot parse raw TSRX; refresh
+          // the lowered DOM output instead.
+          code = transformRefresh(code, refreshOptions).code;
+        }
+        return {
+          content: code,
+          moduleType: "module",
+          assets,
+          ...(/import\.meta\.hot\.accept\s*\(/.test(code) ? { hot: { boundary: true } } : {}),
+        };
       } catch (error) {
         throw new Error(
           `Solid compilation failed for ${cleanId}: ${(error as Error).message ?? error}`,

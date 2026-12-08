@@ -182,3 +182,33 @@ test("watch stops on abort signal", async (t) => {
   await new Promise((resolve) => setTimeout(resolve, 300));
   assert.equal(ev.seen.length, count);
 });
+
+test("watch defaults to production mode like build", async (t) => {
+  const root = makeProject(t, {
+    "src/index.js":
+      "export const out = process.env.NODE_ENV;\nexport const mode = import.meta.env.MODE;\n",
+  });
+  const ev = events();
+  const handle = await watch(config(root), { onBuild: ev.onBuild });
+  t.after(() => handle.close());
+  const first = await ev.waitFor((e) => e.result);
+  const entry = await importEntry(root, first.result);
+  assert.equal(entry.out, "production");
+  assert.equal(entry.mode, "production");
+});
+
+test("watch runs in development mode when configured", async (t) => {
+  const root = makeProject(t, {
+    "src/index.js":
+      "export const out = process.env.NODE_ENV;\nexport const mode = import.meta.env.MODE;\n",
+  });
+  const ev = events();
+  const handle = await watch(config(root, { mode: "development" }), {
+    onBuild: ev.onBuild,
+  });
+  t.after(() => handle.close());
+  const first = await ev.waitFor((e) => e.result);
+  const entry = await importEntry(root, first.result);
+  assert.equal(entry.out, "development");
+  assert.equal(entry.mode, "development");
+});

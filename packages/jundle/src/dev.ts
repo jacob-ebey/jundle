@@ -1,0 +1,1692 @@
+// Dev mode: Vite-like true shallow transform-on-request
+// serving, no dependency pre-bundling. The core resolves entry
+// placeholders only; requesting a module transforms that one
+// module and links its edges to placeholders. This host owns
+// generations (one core session per generation, retained
+// while pinned by in-flight work), versions, HMR propagation,
+// and the fetch-based dev server. Runners are explicit
+// plugins (nodeRunner, cloudflareRunner); there are no
+// default server-bundle handlers, only asset/module/public
+// serving.
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import { Readable } from "node:stream";
+
+import { canonicalPath, CoreSession, type CoreSessionShared } from "./build.ts";
+import type {
+  DevGraph,
+  DevHandler,
+  DevModule,
+  DevModuleCode,
+  DevModuleService,
+  DevOptions,
+  DevServer,
+  EntryConfig,
+  JundleConfig,
+  ModuleRunner,
+} from "./types.ts";
+
+export function serverModuleId(file: string): string {
+  const hash = createHash("sha256").update(file).digest();
+  const base62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+  let out = "";
+  for (let i = 0; i < 8; i++) out += base62[hash[i] % 62];
+  return out;
+}
+
+type GraphModule = DevGraph["modules"][number];
+
+type Generation = {
+  id: number;
+  session: CoreSession;
+  graph: DevGraph;
+  modules: Map<string, GraphModule>;
+  code: Map<string, DevModuleCode>;
+  codeLoading: Map<string, Promise<DevModuleCode>>;
+  refcount: number;
+  disposed: boolean;
+  /** Module ids whose metadata was seeded from the previous
+   * generation (structural gating): known to the host graph
+   * but not yet loaded in this generation's core session. */
+  seeded: Set<string>;
+};
+
+export type HmrUpdate =
+  | { type: "update"; updates: { id: string; acceptedId: string; version: number }[] }
+  | { type: "full-reload" }
+  | { type: "error"; error: string };
+
+export class ModuleService implements DevModuleService {
+  readonly root: string;
+  readonly config: JundleConfig;
+  private shared: CoreSessionShared = {
+    transformCache: new Map(),
+    transformDependencies: new Set(),
+  };
+  private generations = new Map<number, Generation>();
+  private currentId = 0;
+  /**
+   * The one superseded generation kept alive unpinned.
+   * Asset URLs carry an explicit ?g= and a page rendered by
+   * the previous generation may still reference its assets
+   * (and CSS by explicit g) after an edit lands, so the
+   * previous generation must keep serving until it is itself
+   * superseded. Retaining exactly one bounds the cost: each
+   * generation is a native core process, so unpinned
+   * retention beyond current+previous would leak processes
+   * across a long editing session. Older generations live
+   * only while pinned by in-flight work and are disposed
+   * (listeners fired) once their last pin drains.
+   */
+  private retainedId: number | null = null;
+  private versions = new Map<string, number>();
+  private hashes = new Map<string, string>();
+  private listeners: ((files: string[]) => void)[] = [];
+  private updateListeners: ((update: HmrUpdate) => void)[] = [];
+  private discoverListeners: (() => void)[] = [];
+  private disposeListeners: ((generation: number, ids: string[]) => void)[] = [];
+  private invalidating: Promise<HmrUpdate> | null = null;
+  closed = false;
+
+  constructor(config: JundleConfig) {
+    this.config = config;
+    this.root = canonicalPath(config.root ?? process.cwd());
+  }
+
+  get generation(): number {
+    return this.currentId;
+  }
+
+  get graph(): DevGraph {
+    return this.current().graph;
+  }
+
+  /** Current generation's core session (internal routes). */
+  get session(): CoreSession {
+    return this.current().session;
+  }
+
+  get transformDependencies(): Set<string> {
+    return this.shared.transformDependencies;
+  }
+
+  private current(): Generation {
+    const generation = this.generations.get(this.currentId);
+    if (!generation) throw new Error("dev module service not loaded");
+    return generation;
+  }
+
+  private generationById(id?: number): Generation {
+    if (id === undefined) return this.current();
+    const generation = this.generations.get(id);
+    if (!generation || generation.disposed) {
+      throw new Error(`dev generation ${id} is no longer available`);
+    }
+    return generation;
+  }
+
+  async load(): Promise<DevGraph> {
+    const generation = await this.createGeneration(1);
+    this.generations.set(1, generation);
+    this.currentId = 1;
+    return generation.graph;
+  }
+
+  private async createGeneration(id: number): Promise<Generation> {
+    const session = new CoreSession(this.shared);
+    try {
+      const graph = await session.devLoad(this.config);
+      const generation: Generation = {
+        id,
+        session,
+        graph,
+        modules: new Map(),
+        code: new Map(),
+        codeLoading: new Map(),
+        refcount: 0,
+        disposed: false,
+        seeded: new Set(),
+      };
+      this.mergeGraph(generation, graph);
+      return generation;
+    } catch (error) {
+      session.close();
+      throw error;
+    }
+  }
+
+  private mergeGraph(generation: Generation, graph: DevGraph) {
+    for (const mod of graph.modules) {
+      const existing = generation.modules.get(mod.id);
+      // Loaded state is monotonic within a generation; a
+      // stale snapshot merging late must not regress it.
+      if (existing?.loaded && !mod.loaded) continue;
+      generation.modules.set(mod.id, mod);
+    }
+    const references = new Map(
+      generation.graph.references.map((ref) => [`${ref.target}\0${ref.isClient}`, ref]),
+    );
+    for (const ref of graph.references) {
+      references.set(`${ref.target}\0${ref.isClient}`, ref);
+    }
+    const assets = new Map(generation.graph.assets.map((asset) => [asset.file, asset]));
+    for (const asset of graph.assets) assets.set(asset.file, asset);
+    const cssAssets = new Map(generation.graph.cssAssets.map((asset) => [asset.id, asset]));
+    for (const asset of graph.cssAssets) cssAssets.set(asset.id, asset);
+    generation.graph = {
+      bundles: graph.bundles,
+      modules: [...generation.modules.values()],
+      references: [...references.values()],
+      assets: [...assets.values()],
+      cssAssets: [...cssAssets.values()],
+      watchFiles: [...new Set([...generation.graph.watchFiles, ...graph.watchFiles])],
+      watchDirs: [...new Set([...generation.graph.watchDirs, ...graph.watchDirs])],
+    };
+    for (const listener of this.discoverListeners) listener();
+  }
+
+  onInvalidate(listener: (files: string[]) => void) {
+    this.listeners.push(listener);
+  }
+
+  onUpdate(listener: (update: HmrUpdate) => void) {
+    this.updateListeners.push(listener);
+  }
+
+  onDiscover(listener: () => void) {
+    this.discoverListeners.push(listener);
+  }
+
+  onDisposeGeneration(listener: (generation: number, ids: string[]) => void) {
+    this.disposeListeners.push(listener);
+  }
+
+  module(id: string, generation?: number): GraphModule | undefined {
+    return this.generationById(generation).modules.get(id);
+  }
+
+  version(id: string): number {
+    return this.versions.get(id) ?? 1;
+  }
+
+  /**
+   * Pin a generation for in-flight work: the current one by
+   * default, or a specific retained generation by id (e.g.
+   * an asset/CSS request carrying an explicit ?g=). The
+   * generation's core session and module code stay alive
+   * until every pin drains; dispose listeners fire only
+   * after that drain. Pinning a generation that is already
+   * gone is a loud error, never a silent fall-back to the
+   * current generation (which would serve wrong content).
+   */
+  pinGeneration(generationId?: number): { generation: number; release: () => void } {
+    const generation = this.generationById(generationId);
+    generation.refcount++;
+    let released = false;
+    return {
+      generation: generation.id,
+      release: () => {
+        if (released) return;
+        released = true;
+        generation.refcount--;
+        this.maybeDispose(generation);
+      },
+    };
+  }
+
+  /** CSS text for a module, from the requested generation's session. */
+  async css(id: string, generationId?: number): Promise<string> {
+    const generation = this.generationById(generationId);
+    if (generation.modules.has(id)) await this.ensureCoreModule(id, generation);
+    return generation.session.devCss(id);
+  }
+
+  /** Asset bytes, from the requested generation's session. */
+  async asset(file: string, generationId?: number): Promise<Buffer> {
+    return this.generationById(generationId).session.devAsset(file);
+  }
+
+  private maybeDispose(generation: Generation) {
+    if (
+      generation.id === this.currentId ||
+      generation.id === this.retainedId ||
+      generation.refcount > 0 ||
+      generation.disposed
+    ) {
+      return;
+    }
+    generation.disposed = true;
+    const ids = [...generation.modules.keys()];
+    generation.session.close();
+    this.generations.delete(generation.id);
+    for (const listener of this.disposeListeners) listener(generation.id, ids);
+  }
+
+  async resolve(
+    bundle: string,
+    environment: string | undefined,
+    specifier: string,
+    importer: string,
+    generationId?: number,
+  ): Promise<{ id: string; external: boolean }> {
+    const generation = this.generationById(generationId);
+    const importerFile = generation.modules.get(importer)?.file ?? importer;
+    const resolved = await generation.session.devResolve({
+      bundle,
+      environment,
+      specifier,
+      importer: importerFile,
+    });
+    this.mergeGraph(generation, resolved.graph);
+    return { id: resolved.id, external: resolved.external };
+  }
+
+  /** Canonical id for an entry, transforming that entry shallowly. */
+  async entryId(
+    bundle: string,
+    environment: string | undefined,
+    entry: string | EntryConfig,
+    generationId?: number,
+  ): Promise<string> {
+    const generation = this.generationById(generationId);
+    const request = typeof entry === "string" ? entry : entry.request;
+    const env = typeof entry === "string" ? environment : (entry.environment ?? environment);
+    const existing = generation.modules.get(request);
+    if (existing?.loaded) return request;
+    const { id, graph } = await generation.session.devLoadRoot({
+      bundle,
+      environment: env,
+      request,
+    });
+    this.mergeGraph(generation, graph);
+    return id;
+  }
+
+  /** Transform one discovered module shallowly if needed. */
+  async ensureModule(id: string, generationId?: number): Promise<GraphModule> {
+    const generation = this.generationById(generationId);
+    let mod = generation.modules.get(id);
+    if (!mod) {
+      // A canonical id for a copy that has not been
+      // discovered yet (e.g. the client-bundle copy of a
+      // client component, first requested by the browser
+      // through the flight manifest): rediscover it from
+      // its bundle/environment/file parts.
+      const parsed = /^([^:]+)(?::([^:]+))?::(.+)$/.exec(id);
+      if (parsed) {
+        const { graph } = await generation.session.devLoadRoot({
+          bundle: parsed[1],
+          environment: parsed[2],
+          request: parsed[3].startsWith(".") ? parsed[3] : `./${parsed[3]}`,
+        });
+        this.mergeGraph(generation, graph);
+        mod = generation.modules.get(id);
+      }
+    }
+    if (!mod) throw new Error(`unknown dev module "${id}"`);
+    if (mod.loaded) return mod;
+    const { graph } = await generation.session.devLoadRoot({
+      bundle: mod.bundle ?? this.config.serverBundle ?? "node",
+      environment: mod.environment ?? undefined,
+      request: id,
+    });
+    this.mergeGraph(generation, graph);
+    mod = generation.modules.get(id);
+    if (!mod) throw new Error(`unknown dev module "${id}"`);
+    return mod;
+  }
+
+  /**
+   * Like ensureModule, but also loads the module in this
+   * generation's core session when its metadata was seeded
+   * from the previous generation. Metadata traversal
+   * (closure expansion) uses ensureModule and stays cheap;
+   * code/CSS requests need the core to know the module.
+   */
+  private async ensureCoreModule(id: string, generation: Generation): Promise<GraphModule> {
+    const mod = await this.ensureModule(id, generation.id);
+    if (!generation.seeded.has(id)) return mod;
+    const { graph } = await generation.session.devLoadRoot({
+      bundle: mod.bundle ?? this.config.serverBundle ?? "node",
+      environment: mod.environment ?? undefined,
+      request: id,
+    });
+    this.mergeGraph(generation, graph);
+    generation.seeded.delete(id);
+    return generation.modules.get(id) ?? mod;
+  }
+
+  async moduleCode(id: string, generationId?: number): Promise<DevModuleCode> {
+    const generation = this.generationById(generationId);
+    const mod = await this.ensureCoreModule(id, generation);
+    const manifestSignature =
+      mod.file === "jundle:ssr-manifest" || mod.file === "jundle:server-functions-manifest"
+        ? JSON.stringify([
+            generation.graph.references,
+            this.manifestTargets(generation, mod.file).map((target) => target.id),
+          ])
+        : "";
+    const cacheKey = `${id}\0${manifestSignature}`;
+    const cached = generation.code.get(cacheKey);
+    if (cached) return cached;
+    // Concurrent requests share one expansion; otherwise
+    // closure-token expansion can race graph discovery and
+    // cache different code for the same module.
+    let loading = generation.codeLoading.get(cacheKey);
+    if (!loading) {
+      loading = this.moduleCodeUncached(generation, mod, id, manifestSignature, cacheKey).finally(
+        () => generation.codeLoading.delete(cacheKey),
+      );
+      generation.codeLoading.set(cacheKey, loading);
+    }
+    return loading;
+  }
+
+  private async moduleCodeUncached(
+    generation: Generation,
+    mod: GraphModule,
+    id: string,
+    manifestSignature: string,
+    cacheKey: string,
+  ): Promise<DevModuleCode> {
+    let code: DevModuleCode;
+    if (manifestSignature) {
+      await this.crawlManifestClosure(generation);
+      const targets = this.manifestTargets(generation, mod.file);
+      const imports = targets.map((target, i) => ({
+        specifier: target.id,
+        token: `__JUNDLE_DEV_IMPORT_${i}__`,
+        target: target.target,
+        external: false,
+        kind: "dynamic",
+        bindings: [],
+      }));
+      code = { id, code: this.manifestCode(generation, mod.file, imports), imports };
+    } else {
+      code = await generation.session.devModule(id);
+      if (code.graph) this.mergeGraph(generation, code.graph);
+      code = { ...code, code: await this.expandClosureTokens(generation, code.code) };
+    }
+    generation.code.set(cacheKey, code);
+    const hash = createHash("sha256").update(code.code).digest("hex");
+    const hashKey = id;
+    if (this.hashes.has(hashKey) && this.hashes.get(hashKey) !== hash) {
+      this.versions.set(id, this.version(id) + 1);
+    }
+    this.hashes.set(hashKey, hash);
+    return code;
+  }
+
+  private manifestTargets(generation: Generation, file: string) {
+    const isSsr = file === "jundle:ssr-manifest";
+    const clientBundle = this.config.clientBundle ?? "browser";
+    return generation.graph.references
+      .filter((ref) => ref.isClient === isSsr)
+      .map((ref) => {
+        if (!ref.isClient) {
+          return { id: serverModuleId(ref.file), target: ref.target, exports: ref.exports };
+        }
+        // The client reference id is what the browser loads,
+        // mirroring production's client chunk URL: the dev
+        // module URL of the client-bundle copy. The loader
+        // still imports the SSR copy for server rendering.
+        const clientCopy =
+          [...generation.modules.values()].find(
+            (mod) => mod.file === ref.file && mod.bundle === clientBundle,
+          )?.id ?? `${clientBundle}::${ref.file}`;
+        return {
+          id: `/__jundle/module/${encodeURIComponent(clientCopy)}?v=${this.version(clientCopy)}`,
+          target: ref.target,
+          exports: ref.exports,
+        };
+      });
+  }
+
+  private manifestCode(
+    generation: Generation,
+    file: string,
+    imports: DevModuleCode["imports"],
+  ): string {
+    const targets = this.manifestTargets(generation, file);
+    const loaders = targets
+      .map(
+        (target, i) =>
+          `${JSON.stringify(target.id)}: () => import(${JSON.stringify(imports[i]?.token ?? target.target)})`,
+      )
+      .join(", ");
+    const referenceExports = Object.fromEntries(
+      targets.map((target) => [target.id, target.exports]),
+    );
+    let code =
+      `export default {${loaders}};\n` +
+      `export const referenceExports = ${JSON.stringify(referenceExports)};\n`;
+    if (file === "jundle:ssr-manifest") {
+      const serverExports = Object.fromEntries(
+        generation.graph.references
+          .filter((ref) => !ref.isClient)
+          .map((ref) => [serverModuleId(ref.file), ref.exports]),
+      );
+      code += `export const serverReferenceExports = ${JSON.stringify(serverExports)};\n`;
+    }
+    return code;
+  }
+
+  /**
+   * A manifest module's content is the reference registry, so
+   * requesting it crawls the discovered entry closure
+   * (transforming each module shallowly) to register every
+   * reachable client/server reference.
+   */
+  private async crawlManifestClosure(generation: Generation) {
+    const roots = new Set<string>();
+    for (const bundle of Object.values(generation.graph.bundles)) {
+      for (const entry of bundle.entries) roots.add(entry);
+      for (const entry of bundle.serverEntries) roots.add(entry);
+    }
+    for (const mod of generation.modules.values()) {
+      if (mod.loaded) roots.add(mod.id);
+    }
+    const seen = new Set<string>();
+    const visit = async (id: string): Promise<void> => {
+      if (seen.has(id)) return;
+      seen.add(id);
+      const mod = generation.modules.get(id);
+      if (!mod || mod.kind === "external") return;
+      const loaded = await this.ensureModule(id, generation.id);
+      if (loaded.referenceTarget) await visit(loaded.referenceTarget);
+      for (const imp of loaded.imports) {
+        if (!imp.external) await visit(imp.target);
+      }
+      for (const css of loaded.cssImports) await visit(css.target);
+      for (const entry of loaded.clientEntryImports) await visit(entry);
+    };
+    for (const root of roots) await visit(root);
+  }
+
+  private async expandClosureTokens(generation: Generation, code: string): Promise<string> {
+    let out = code;
+    for (const match of [...out.matchAll(/"__JUNDLE_DEV_CLIENT_ENTRIES__:([^"]+)"/g)]) {
+      const entries = await this.clientEntries(generation, match[1]);
+      out = out.replace(
+        match[0],
+        entries.map((id) => JSON.stringify(`__JUNDLE_DEV_MODULE__:${id}`)).join(", "),
+      );
+    }
+    for (const match of [...out.matchAll(/"__JUNDLE_DEV_CSS_ASSETS__:([^"]+)"/g)]) {
+      const assets = await this.cssAssets(generation, match[1]);
+      out = out.replace(
+        match[0],
+        assets.map((id) => JSON.stringify(`__JUNDLE_DEV_CSS__:${id}`)).join(", "),
+      );
+    }
+    return out;
+  }
+
+  private directImporters(generation: Generation, root: string): GraphModule[] {
+    return [...generation.modules.values()].filter(
+      (mod) => mod.loaded && mod.imports.some((imp) => imp.target === root),
+    );
+  }
+
+  private async clientEntries(generation: Generation, root: string): Promise<string[]> {
+    const result: string[] = [];
+    const seen = new Set<string>();
+    const visit = async (id: string): Promise<void> => {
+      if (seen.has(id)) return;
+      seen.add(id);
+      let mod = generation.modules.get(id);
+      if (!mod || mod.kind === "external") return;
+      // A placeholder's kind is only known once transformed:
+      // a "use client-entry" module imported from a server
+      // graph becomes a client_entry reference node then.
+      if (mod.kind !== "client_entry" && !mod.loaded) {
+        mod = await this.ensureModule(id, generation.id);
+      }
+      if (mod.kind === "client_entry") {
+        const target = mod.referenceTarget ?? id;
+        if (!result.includes(target)) result.push(target);
+        await visit(target);
+        return;
+      }
+      const loaded = await this.ensureModule(id, generation.id);
+      if (loaded.referenceTarget) await visit(loaded.referenceTarget);
+      for (const entry of loaded.clientEntryImports) await visit(entry);
+      for (const imp of loaded.imports) {
+        if (!imp.external) await visit(imp.target);
+      }
+    };
+    // Direct importers of a server entry contribute their
+    // direct client-entry imports, mirroring production.
+    for (const importer of this.directImporters(generation, root)) {
+      for (const entry of importer.clientEntryImports) await visit(entry);
+      for (const imp of importer.imports) {
+        // Side-effect imports may be client entries whose
+        // placeholder kind is not known until transformed.
+        if (imp.bindings.length === 0) await visit(imp.target);
+      }
+    }
+    await visit(root);
+    return result;
+  }
+
+  private async cssAssets(generation: Generation, root: string): Promise<string[]> {
+    const result: string[] = [];
+    const seen = new Set<string>();
+    const visit = async (id: string): Promise<void> => {
+      if (seen.has(id)) return;
+      seen.add(id);
+      const mod = generation.modules.get(id);
+      if (!mod || mod.kind === "external") return;
+      if (mod.kind === "client_entry" || mod.kind === "server_entry") {
+        if (mod.referenceTarget) await visit(mod.referenceTarget);
+        return;
+      }
+      const loaded = await this.ensureModule(id, generation.id);
+      if (loaded.css) {
+        const clientBundle = this.config.clientBundle ?? "browser";
+        if (loaded.bundle === clientBundle || loaded.bundle === null) {
+          if (!result.includes(id)) result.push(id);
+        }
+        return;
+      }
+      if (loaded.referenceTarget) await visit(loaded.referenceTarget);
+      for (const css of loaded.cssImports) await visit(css.target);
+      for (const imp of loaded.imports) {
+        if (!imp.external && imp.kind === "static") await visit(imp.target);
+      }
+      for (const entry of loaded.clientEntryImports) await visit(entry);
+    };
+    for (const importer of this.directImporters(generation, root)) {
+      for (const css of importer.cssImports) await visit(css.target);
+      for (const imp of importer.imports) {
+        if (generation.modules.get(imp.target)?.css) await visit(imp.target);
+      }
+    }
+    await visit(root);
+    return result;
+  }
+
+  async transform(
+    bundle: string,
+    environment: string | undefined,
+    id: string,
+    generationId?: number,
+  ): Promise<DevModule> {
+    const generation = this.generationById(generationId);
+    const canonical = generation.modules.has(id)
+      ? id
+      : await this.entryId(bundle, environment, id, generation.id);
+    const mod = await this.ensureModule(canonical, generation.id);
+    const code = await this.moduleCode(canonical, generation.id);
+    return {
+      id: canonical,
+      bundle: mod.bundle ?? bundle,
+      environment: mod.environment ?? environment,
+      file: mod.file,
+      code: code.code,
+      map: code.map,
+      imports: code.imports.map((imp) => ({
+        specifier: imp.specifier,
+        resolvedId: imp.target,
+        external: imp.external,
+      })),
+      dependencies: [...this.shared.transformDependencies],
+    };
+  }
+
+  /**
+   * Finalize tokenized code for a consumer: browser URLs,
+   * runner ids, or workerd module ids. Browser externals stay
+   * exactly as written. Preloads never appear.
+   */
+  finalize(code: DevModuleCode, consumer: "browser" | "runner", generationId?: number): string {
+    const generation = this.generationById(generationId);
+    const importer = generation.modules.get(code.id);
+    const clientBundle = this.config.clientBundle ?? "browser";
+    let out = code.code;
+    for (const imp of code.imports) {
+      const target = generation.modules.get(imp.target);
+      const erasedClientEntry =
+        imp.bindings.length === 0 &&
+        target?.kind === "client_entry" &&
+        importer?.bundle !== clientBundle;
+      const replacement = erasedClientEntry
+        ? consumer === "browser"
+          ? "/__jundle/empty.js"
+          : "jundle:empty"
+        : consumer === "browser"
+          ? `/__jundle/module/${encodeURIComponent(imp.target)}?v=${this.version(imp.target)}`
+          : imp.target;
+      out = out.split(JSON.stringify(imp.token)).join(JSON.stringify(replacement));
+      out = out.split(`'${imp.token}'`).join(JSON.stringify(replacement));
+    }
+    // Client-entry asset hints are browser URLs no matter
+    // which consumer evaluates the module: a server entry
+    // passes them to preinitModule for the HTML response.
+    out = out.replace(/"__JUNDLE_DEV_MODULE__:([^"]+)"/g, (_match, id: string) =>
+      JSON.stringify(`/__jundle/module/${encodeURIComponent(id)}?v=${this.version(id)}`),
+    );
+    out = out.replace(
+      /"__JUNDLE_DEV_REFERENCE__:([^"#]+)(#[^"]*)?"/g,
+      (_match, id: string, suffix: string | undefined) =>
+        JSON.stringify(
+          `/__jundle/module/${encodeURIComponent(id)}?v=${this.version(id)}${suffix ?? ""}`,
+        ),
+    );
+    out = out.replace(/"__JUNDLE_DEV_CSS__:([^"]+)"/g, (_match, id: string) =>
+      JSON.stringify(`/__jundle/css/${encodeURIComponent(id)}`),
+    );
+    out = out.replace(/"__JUNDLE_DEV_ASSET__:([^"]+)"/g, (_match, file: string) =>
+      JSON.stringify(`/__jundle/asset/${file.split("/").map(encodeURIComponent).join("/")}`),
+    );
+    return out;
+  }
+
+  /**
+   * Files changed: start a new generation (fresh core
+   * session, shallow rediscovery), retransform only changed
+   * and closure-sensitive modules to compute the HMR update,
+   * and keep the last good generation serving on error.
+   * In-flight work stays pinned to its generation.
+   */
+  async invalidate(files: string[]): Promise<HmrUpdate> {
+    if (this.invalidating) {
+      await this.invalidating;
+      return this.invalidate(files);
+    }
+    const run = async (): Promise<HmrUpdate> => {
+      const previous = this.current();
+      await previous.session.invalidate(files);
+      for (const listener of this.listeners) listener(files);
+      let generation: Generation;
+      try {
+        generation = await this.createGeneration(previous.id + 1);
+        this.generations.set(generation.id, generation);
+      } catch (error) {
+        const update: HmrUpdate = {
+          type: "error",
+          error: error instanceof Error ? error.message : String(error),
+        };
+        for (const listener of this.updateListeners) listener(update);
+        return update;
+      }
+      const changedFiles = new Set(
+        files.map((file) => path.relative(this.root, canonicalPath(file))),
+      );
+      const changed: string[] = [];
+      try {
+        // Rediscover entry roots first so closure-sensitive
+        // retransforms (asset hints on server entries) see
+        // their importers in the new generation instead of
+        // expanding client-entry/CSS closures to nothing.
+        for (const bundle of Object.values(previous.graph.bundles)) {
+          for (const entry of [...bundle.entries, ...bundle.serverEntries]) {
+            await this.ensureModule(entry, generation.id);
+          }
+        }
+        // Structural gating: closure-sensitive retransforms
+        // (server entries, manifests) expand client-entry/CSS
+        // closures by crawling the reachable graph in the
+        // fresh core, which retransforms essentially every
+        // module on every edit. When the changed modules'
+        // structural metadata (imports, exports, directives,
+        // reference/CSS/client-entry edges) is unchanged, the
+        // previous graph's metadata is still exact, so seed
+        // it into the new generation and let closure
+        // expansion traverse metadata instead of reloading
+        // the graph. Any structural change, or a changed
+        // file that is not a known module (config, plugin
+        // dependency, new file), takes the full path.
+        const structural = await this.seedIfStructurallyUnchanged(
+          previous,
+          generation,
+          changedFiles,
+        );
+        const retransform = async (mod: GraphModule, report: boolean): Promise<boolean> => {
+          // Rediscover the module in the new generation by
+          // canonical id: resolving by file would recreate
+          // reference nodes (client/server entries) as plain
+          // modules and lose their kind.
+          await this.ensureModule(mod.id, generation.id).catch(() => null);
+          if (!generation.modules.has(mod.id)) {
+            // Identity moved (resolution change): full reload.
+            if (report) changed.push(mod.id);
+            return true;
+          }
+          const beforeVersion = this.version(mod.id);
+          await this.moduleCode(mod.id, generation.id);
+          if (this.version(mod.id) !== beforeVersion) {
+            if (report) changed.push(mod.id);
+            return true;
+          }
+          return false;
+        };
+        if (structural) {
+          // Only changed modules and modules whose emitted
+          // code embeds a changed module's version can
+          // change: direct importers (versioned specifiers),
+          // manifests referencing it, and server entries
+          // whose asset hints name it. Walk that frontier
+          // instead of retransforming every closure-
+          // sensitive module in the graph.
+          const queue = [...previous.modules.values()].filter(
+            (mod) => mod.loaded && mod.kind !== "external" && changedFiles.has(mod.file),
+          );
+          const processed = new Set<string>();
+          while (queue.length > 0) {
+            const mod = queue.shift()!;
+            if (processed.has(mod.id)) continue;
+            processed.add(mod.id);
+            const report =
+              changedFiles.has(mod.file) ||
+              mod.serverEntry ||
+              mod.client ||
+              mod.file === "jundle:ssr-manifest" ||
+              mod.file === "jundle:server-functions-manifest";
+            if (!(await retransform(mod, report))) continue;
+            for (const importer of previous.modules.values()) {
+              if (!importer.loaded || processed.has(importer.id)) continue;
+              if (importer.imports.some((imp) => imp.target === mod.id)) {
+                queue.push(importer);
+              }
+            }
+            const referenced = previous.graph.references.some(
+              (ref) => ref.target === mod.id || ref.file === mod.file,
+            );
+            if (referenced) {
+              for (const manifest of previous.modules.values()) {
+                if (
+                  manifest.loaded &&
+                  !processed.has(manifest.id) &&
+                  (manifest.file === "jundle:ssr-manifest" ||
+                    manifest.file === "jundle:server-functions-manifest")
+                ) {
+                  queue.push(manifest);
+                }
+              }
+            }
+            if (mod.css || mod.client || mod.kind === "client_entry") {
+              for (const entry of previous.modules.values()) {
+                if (entry.loaded && entry.serverEntry && !processed.has(entry.id)) {
+                  queue.push(entry);
+                }
+              }
+            }
+          }
+        } else {
+          for (const mod of previous.modules.values()) {
+            if (!mod.loaded || mod.kind === "external") continue;
+            const fileChanged = changedFiles.has(mod.file);
+            const closureSensitive =
+              mod.serverEntry ||
+              mod.client ||
+              mod.file === "jundle:ssr-manifest" ||
+              mod.file === "jundle:server-functions-manifest";
+            if (!fileChanged && !closureSensitive) continue;
+            await retransform(mod, true);
+          }
+        }
+      } catch (error) {
+        generation.disposed = true;
+        generation.session.close();
+        this.generations.delete(generation.id);
+        const update: HmrUpdate = {
+          type: "error",
+          error: error instanceof Error ? error.message : String(error),
+        };
+        for (const listener of this.updateListeners) listener(update);
+        return update;
+      }
+      // The new generation becomes current and the previous
+      // one becomes the single retained generation (see
+      // retainedId): explicit-?g= asset/CSS references from
+      // pages it rendered keep serving. The generation it
+      // displaces from retention is disposed now, or when
+      // its last in-flight pin drains.
+      const displaced =
+        this.retainedId === null ? undefined : this.generations.get(this.retainedId);
+      this.retainedId = previous.id;
+      this.currentId = generation.id;
+      if (displaced && displaced.id !== previous.id) this.maybeDispose(displaced);
+      const update = await this.computeUpdate(previous, generation, changed, changedFiles);
+      for (const listener of this.updateListeners) listener(update);
+      return update;
+    };
+    this.invalidating = run().finally(() => {
+      this.invalidating = null;
+    });
+    return this.invalidating;
+  }
+
+  private structuralSignature(mod: GraphModule): string {
+    return JSON.stringify([
+      mod.kind,
+      mod.client,
+      mod.server,
+      mod.serverEntry,
+      mod.splitPoint,
+      mod.css,
+      mod.hotBoundary,
+      mod.referenceTarget,
+      mod.exports,
+      mod.imports.map((imp) => [imp.specifier, imp.target, imp.external, imp.kind, imp.bindings]),
+      mod.cssImports,
+      mod.clientEntryImports,
+    ]);
+  }
+
+  /**
+   * If every changed file is a known loaded module and each
+   * such module's structural signature is unchanged in the
+   * new generation, seed the previous graph's metadata for
+   * the remaining modules (marked loaded; the core still
+   * loads a module shallowly on first code request) and
+   * return true. Otherwise return false and leave the new
+   * generation to rediscover everything itself.
+   */
+  private async seedIfStructurallyUnchanged(
+    previous: Generation,
+    generation: Generation,
+    changedFiles: Set<string>,
+  ): Promise<boolean> {
+    const changedModules = [...previous.modules.values()].filter(
+      (mod) => mod.loaded && mod.kind !== "external" && changedFiles.has(mod.file),
+    );
+    const knownFiles = new Set(changedModules.map((mod) => mod.file));
+    if ([...changedFiles].some((file) => !knownFiles.has(file))) return false;
+    for (const mod of changedModules) {
+      const fresh = await this.ensureModule(mod.id, generation.id).catch(() => null);
+      if (!fresh || fresh.id !== mod.id) return false;
+      if (this.structuralSignature(fresh) !== this.structuralSignature(mod)) {
+        return false;
+      }
+    }
+    for (const mod of previous.modules.values()) {
+      if (!generation.modules.has(mod.id)) {
+        generation.modules.set(mod.id, mod);
+        generation.seeded.add(mod.id);
+      }
+    }
+    const references = new Map(
+      generation.graph.references.map((ref) => [`${ref.target}\0${ref.isClient}`, ref]),
+    );
+    for (const ref of previous.graph.references) {
+      references.set(`${ref.target}\0${ref.isClient}`, ref);
+    }
+    const assets = new Map(generation.graph.assets.map((asset) => [asset.file, asset]));
+    for (const asset of previous.graph.assets) assets.set(asset.file, asset);
+    const cssAssets = new Map(generation.graph.cssAssets.map((asset) => [asset.id, asset]));
+    for (const asset of previous.graph.cssAssets) cssAssets.set(asset.id, asset);
+    generation.graph = {
+      ...generation.graph,
+      modules: [...generation.modules.values()],
+      references: [...references.values()],
+      assets: [...assets.values()],
+      cssAssets: [...cssAssets.values()],
+      watchFiles: [...new Set([...generation.graph.watchFiles, ...previous.graph.watchFiles])],
+      watchDirs: [...new Set([...generation.graph.watchDirs, ...previous.graph.watchDirs])],
+    };
+    return true;
+  }
+
+  private async computeUpdate(
+    previous: Generation,
+    generation: Generation,
+    changed: string[],
+    changedFiles: Set<string>,
+  ): Promise<HmrUpdate> {
+    if (changed.length === 0) return { type: "update", updates: [] };
+    const clientBundle = this.config.clientBundle ?? "browser";
+    const importers = new Map<string, string[]>();
+    for (const gen of [previous, generation]) {
+      for (const mod of gen.modules.values()) {
+        for (const imp of mod.imports) {
+          if (imp.external) continue;
+          const list = importers.get(imp.target) ?? [];
+          if (!list.includes(mod.id)) list.push(mod.id);
+          importers.set(imp.target, list);
+        }
+      }
+    }
+    const updates: { id: string; acceptedId: string; version: number }[] = [];
+    const visited = new Set<string>();
+    const queue = [...changed];
+    // A file built in both the client bundle and a server
+    // bundle changes in both copies. The browser copy's
+    // boundary/update handling decides the outcome; the
+    // server copy propagating to a root must not force a
+    // full reload on top of it. Server-only files (no
+    // changed browser copy) still propagate and reload.
+    const browserChangedFiles = new Set(
+      changed
+        .map((id) => generation.modules.get(id) ?? previous.modules.get(id))
+        .filter((mod) => mod?.bundle === clientBundle)
+        .map((mod) => mod!.file),
+    );
+    while (queue.length > 0) {
+      const id = queue.shift()!;
+      if (visited.has(id)) continue;
+      visited.add(id);
+      const mod = generation.modules.get(id) ?? previous.modules.get(id);
+      const isBrowserModule = mod?.bundle === clientBundle;
+      if (mod && !isBrowserModule && !mod.css && browserChangedFiles.has(mod.file)) {
+        continue;
+      }
+      // Manifest and server-entry modules re-emit when a
+      // client module they reference changes version. That
+      // derived change must not force a full reload (flight
+      // refetch) on top of the browser boundary update that
+      // already swaps the component in place — the refetch
+      // would remount it and lose the state the boundary
+      // preserved. Direct edits to those files still reload
+      // via the empty-updates path below.
+      if (
+        mod &&
+        !isBrowserModule &&
+        !changedFiles.has(mod.file) &&
+        (mod.serverEntry ||
+          mod.file === "jundle:ssr-manifest" ||
+          mod.file === "jundle:server-functions-manifest")
+      ) {
+        continue;
+      }
+      if (mod?.css || mod?.hotBoundary || (await this.isSelfAccepting(generation, id))) {
+        if (isBrowserModule || mod?.css) {
+          updates.push({ id, acceptedId: id, version: this.version(id) });
+          continue;
+        }
+      }
+      const parents = (importers.get(id) ?? []).filter((parent) => parent !== id);
+      if (parents.length === 0) return { type: "full-reload" };
+      let accepted = false;
+      for (const parent of parents) {
+        const parentMod = generation.modules.get(parent) ?? previous.modules.get(parent);
+        if (parentMod?.bundle !== clientBundle) continue;
+        if (await this.acceptsDependency(generation, parent, id)) {
+          updates.push({ id, acceptedId: parent, version: this.version(parent) });
+          accepted = true;
+        }
+      }
+      if (!accepted) queue.push(...parents);
+    }
+    // A server-only change with no browser boundary reloads
+    // the page so it re-renders from the new generation.
+    if (updates.length === 0) return { type: "full-reload" };
+    return { type: "update", updates };
+  }
+
+  private async codeText(generation: Generation, id: string): Promise<string> {
+    for (const [key, code] of generation.code) {
+      if (key.startsWith(`${id}\0`)) return code.code;
+    }
+    try {
+      return (await this.moduleCode(id, generation.id)).code;
+    } catch {
+      return "";
+    }
+  }
+
+  private async isSelfAccepting(generation: Generation, id: string): Promise<boolean> {
+    const code = await this.codeText(generation, id);
+    return (
+      /import\.meta\.hot\.accept\s*\(\s*\)/.test(code) ||
+      /import\.meta\.hot\.accept\s*\(\s*(async\s*)?\(/.test(code) ||
+      /import\.meta\.hot\.accept\s*\(\s*function/.test(code)
+    );
+  }
+
+  private async acceptsDependency(
+    generation: Generation,
+    parent: string,
+    dep: string,
+  ): Promise<boolean> {
+    const code = await this.codeText(generation, parent);
+    const parentMod = generation.modules.get(parent);
+    for (const match of code.matchAll(/import\.meta\.hot\.accept\s*\(([^)]*)\)/g)) {
+      const arg = match[1];
+      for (const imp of parentMod?.imports ?? []) {
+        if (imp.target === dep && arg.includes(JSON.stringify(imp.specifier))) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  close() {
+    this.closed = true;
+    for (const generation of this.generations.values()) {
+      generation.disposed = true;
+      generation.session.close();
+    }
+    this.generations.clear();
+    this.retainedId = null;
+  }
+}
+
+const devClientRuntime = `
+// jundle dev client: HMR runtime + error overlay.
+const contexts = new Map();
+const listeners = new Map();
+let socket;
+function connect() {
+  socket = new WebSocket(new URL("/__jundle/hmr", location.href).href.replace(/^http/, "ws"));
+  socket.addEventListener("message", async (event) => {
+    const payload = JSON.parse(event.data);
+    if (payload.type === "full-reload") {
+      // Frameworks may handle a server-side change without
+      // a document reload (e.g. RSC flight refetch) by
+      // returning true from a jundle:full-reload listener.
+      let handled = false;
+      for (const cb of listeners.get("jundle:full-reload") ?? []) {
+        if (cb(payload) === true) handled = true;
+      }
+      if (!handled) location.reload();
+    }
+    else if (payload.type === "error") showOverlay(payload.error);
+    else if (payload.type === "update") {
+      hideOverlay();
+      for (const update of payload.updates) await applyUpdate(update);
+    } else if (payload.type === "custom") {
+      for (const cb of listeners.get(payload.event) ?? []) cb(payload.data);
+    }
+  });
+  socket.addEventListener("close", () => setTimeout(connect, 1000));
+}
+async function applyUpdate(update) {
+  const url = "/__jundle/module/" + encodeURIComponent(update.acceptedId) + "?v=" + update.version;
+  const context = contexts.get(update.acceptedId);
+  const depContext = contexts.get(update.id);
+  // Snapshot the accept callbacks registered by the
+  // evaluations that are live now, before importing the new
+  // module: evaluating it registers a fresh accept callback
+  // on the same context (framework boundaries self-accept on
+  // every evaluation), and that new callback must not fire
+  // for its own arrival — only the previous evaluation's
+  // callbacks receive the new module. A dependency-accepting
+  // parent is not re-evaluated, so its snapshot is also its
+  // registration for future updates.
+  const acceptSnapshot = context ? [...context.acceptCallbacks] : [];
+  const depAcceptSnapshot =
+    depContext && depContext !== context ? [...depContext.acceptCallbacks] : [];
+  for (const cb of depContext?.disposeCallbacks ?? []) cb(depContext.data);
+  if (depContext) depContext.disposeCallbacks = [];
+  let mod;
+  try {
+    mod = await import(url);
+  } catch (error) {
+    showOverlay(String(error && error.stack || error));
+    return;
+  }
+  let handled = false;
+  for (const entry of acceptSnapshot) {
+    if (!entry.deps || entry.deps.includes(update.id)) { entry.cb(mod); handled = true; }
+  }
+  for (const entry of depAcceptSnapshot) {
+    if (!entry.deps) { entry.cb(mod); handled = true; }
+  }
+  for (const link of document.querySelectorAll("link[data-jundle-css]")) {
+    const id = link.getAttribute("data-jundle-css");
+    if (id === update.id) {
+      link.href = "/__jundle/css/" + encodeURIComponent(id) + "?v=" + update.version;
+      handled = true;
+    }
+  }
+  if (!handled && update.id === update.acceptedId) {
+    // Self-accepting module re-evaluated above; nothing else
+    // to do. A boundary with no callback still counts.
+    handled = true;
+  }
+  if (!handled) location.reload();
+}
+function showOverlay(message) {
+  let overlay = document.getElementById("__jundle_overlay");
+  if (!overlay) {
+    overlay = document.createElement("div");
+    overlay.id = "__jundle_overlay";
+    overlay.style.cssText = "position:fixed;inset:0;background:rgba(0,0,0,.85);color:#ff6b6b;font:14px monospace;padding:2rem;white-space:pre-wrap;z-index:99999;overflow:auto";
+    document.body.appendChild(overlay);
+  }
+  overlay.textContent = message;
+  overlay.style.display = "block";
+}
+function hideOverlay() {
+  const overlay = document.getElementById("__jundle_overlay");
+  if (overlay) overlay.style.display = "none";
+}
+export function createHotContext(id) {
+  let context = contexts.get(id);
+  if (!context) {
+    context = { data: {}, acceptCallbacks: [], disposeCallbacks: [], pruneCallbacks: [], evaluation: 0 };
+    contexts.set(id, context);
+  }
+  // Each evaluation of a module creates its hot context
+  // afresh (the preamble runs per evaluation) and registers
+  // its accept callbacks anew, so a new evaluation
+  // supersedes the previous one's registrations instead of
+  // accumulating alongside them. The evaluation counter
+  // also drops late registrations from a stale evaluation's
+  // hot object (e.g. an async accept registered after the
+  // module was already replaced). A module that is not
+  // re-evaluated — a dependency-accepting parent — never
+  // re-enters here, so its callbacks persist across updates.
+  context.evaluation++;
+  const evaluation = context.evaluation;
+  context.acceptCallbacks = [];
+  return {
+    get data() { return context.data; },
+    accept(deps, cb) {
+      if (context.evaluation !== evaluation) return;
+      if (typeof deps === "function") context.acceptCallbacks.push({ deps: null, cb: deps });
+      else if (deps === undefined) context.acceptCallbacks.push({ deps: null, cb: () => {} });
+      else if (typeof cb === "function") {
+        context.acceptCallbacks.push({ deps: Array.isArray(deps) ? deps : [deps], cb });
+      }
+    },
+    dispose(cb) { context.disposeCallbacks.push(cb); },
+    prune(cb) { context.pruneCallbacks.push(cb); },
+    decline() { location.reload(); },
+    invalidate() {
+      if (socket && socket.readyState === 1) {
+        socket.send(JSON.stringify({ type: "invalidate", id }));
+      } else location.reload();
+    },
+    on(event, cb) {
+      const list = listeners.get(event) ?? [];
+      list.push(cb);
+      listeners.set(event, list);
+    },
+    send(event, data) {
+      socket?.send(JSON.stringify({ type: "custom", event, data }));
+    },
+  };
+}
+connect();
+`;
+
+/**
+ * Dev responses carry a strong ETag (content hash) with
+ * Cache-Control: no-cache, so browsers revalidate stable
+ * dev URLs and reuse unchanged modules/assets between
+ * generations instead of refetching bodies. A matching
+ * If-None-Match answers 304 with no body.
+ */
+function etagResponse(
+  request: Request,
+  body: string | Uint8Array,
+  contentTypeValue: string,
+): Response {
+  const etag = `\"${createHash("sha256").update(body).digest("hex")}\"`;
+  const headers = {
+    "content-type": contentTypeValue,
+    "cache-control": "no-cache",
+    etag,
+  };
+  const ifNoneMatch = request.headers.get("if-none-match");
+  if (
+    ifNoneMatch &&
+    ifNoneMatch
+      .split(",")
+      .map((value) => value.trim().replace(/^W\//, ""))
+      .includes(etag)
+  ) {
+    return new Response(null, { status: 304, headers });
+  }
+  return new Response(body as BodyInit, { headers });
+}
+
+function contentType(file: string): string {
+  const ext = path.extname(file).toLowerCase();
+  const types: Record<string, string> = {
+    ".js": "text/javascript",
+    ".mjs": "text/javascript",
+    ".css": "text/css",
+    ".json": "application/json",
+    ".html": "text/html",
+    ".txt": "text/plain",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".svg": "image/svg+xml",
+    ".webp": "image/webp",
+    ".ico": "image/x-icon",
+    ".woff": "font/woff",
+    ".woff2": "font/woff2",
+    ".wasm": "application/wasm",
+  };
+  return types[ext] ?? "application/octet-stream";
+}
+
+/** Inline a source map, shifting mappings down by preamble lines. */
+export function inlineSourceMap(
+  code: string,
+  map: string | undefined,
+  preambleLines: number,
+): string {
+  if (!map) return code;
+  try {
+    const parsed = JSON.parse(map) as { mappings?: string };
+    if (typeof parsed.mappings === "string" && preambleLines > 0) {
+      parsed.mappings = ";".repeat(preambleLines) + parsed.mappings;
+    }
+    const encoded = Buffer.from(JSON.stringify(parsed)).toString("base64");
+    return `${code}\n//# sourceMappingURL=data:application/json;base64,${encoded}\n`;
+  } catch {
+    return code;
+  }
+}
+
+export async function dev(
+  config: JundleConfig,
+  options: DevOptions = {},
+): Promise<DevServer & { url: string; service: ModuleService }> {
+  // dev() always forces development mode.
+  const resolvedConfig: JundleConfig = { ...config, mode: "development" };
+  const service = new ModuleService(resolvedConfig);
+  await service.load();
+
+  const plugins = (resolvedConfig.plugins ?? []).filter(
+    (plugin): plugin is Exclude<typeof plugin, false | null | undefined> =>
+      typeof plugin === "object" && plugin !== null,
+  );
+  const runners: Record<string, ModuleRunner> = {};
+  for (const plugin of plugins) {
+    if (plugin.createRunners) {
+      Object.assign(runners, await plugin.createRunners(service));
+    }
+  }
+
+  const before: DevHandler[] = [];
+  const after: DevHandler[] = [];
+  let phase: "before" | "after" = "before";
+  const server: DevServer & { url: string; service: ModuleService } = {
+    use(handler) {
+      (phase === "before" ? before : after).push(handler);
+    },
+    runners,
+    url: "",
+    service,
+    async close() {
+      for (const watcher of watchers) watcher.close();
+      for (const runner of Object.values(runners)) await runner.close?.();
+      service.close();
+      await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+    },
+  };
+
+  const publicDir = resolvedConfig.publicDir
+    ? canonicalPath(path.resolve(service.root, resolvedConfig.publicDir))
+    : null;
+
+  const internal = async (request: Request): Promise<Response | null> => {
+    const url = new URL(request.url);
+    const pathname = url.pathname;
+    const generationParam = url.searchParams.get("g");
+    const generation = generationParam ? Number(generationParam) : undefined;
+    if (pathname === "/__jundle/ping") return new Response("pong");
+    if (pathname === "/__jundle/empty.js") {
+      return new Response("export {};\n", {
+        headers: { "content-type": "text/javascript" },
+      });
+    }
+    if (pathname === "/__jundle/client.js") {
+      return new Response(devClientRuntime, {
+        headers: { "content-type": "text/javascript" },
+      });
+    }
+    if (pathname.startsWith("/__jundle/module/")) {
+      const id = decodeURIComponent(pathname.slice("/__jundle/module/".length));
+      // Pin the requested generation for the whole request so
+      // an invalidation landing mid-transform cannot dispose
+      // the session this request is reading from. Module URLs
+      // are version-only (no ?g=), so this normally pins the
+      // current generation; an explicit g pins that one.
+      let pin: { generation: number; release: () => void } | undefined;
+      try {
+        pin = service.pinGeneration(generation);
+        const code = await service.moduleCode(id, pin.generation);
+        const mod = service.module(id, pin.generation);
+        let body = service.finalize(code, "browser", pin.generation);
+        const preamble =
+          `import { createHotContext as __jundle_createHotContext } from "/__jundle/client.js";\n` +
+          `import.meta.hot = __jundle_createHotContext(${JSON.stringify(id)});\n`;
+        body = preamble + body;
+        if (mod?.css) {
+          body +=
+            `\nconst __jundle_link = document.querySelector('link[data-jundle-css=${JSON.stringify(id)}]') ?? ` +
+            `Object.assign(document.createElement("link"), { rel: "stylesheet" });\n` +
+            `__jundle_link.setAttribute("data-jundle-css", ${JSON.stringify(id)});\n` +
+            `__jundle_link.href = "/__jundle/css/${encodeURIComponent(id)}";\n` +
+            `if (!__jundle_link.isConnected) document.head.appendChild(__jundle_link);\n`;
+        }
+        body = inlineSourceMap(body, code.map, 2);
+        return etagResponse(request, body, "text/javascript");
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        return new Response(`throw new Error(${JSON.stringify(message)});\n`, {
+          status: 500,
+          headers: { "content-type": "text/javascript" },
+        });
+      } finally {
+        pin?.release();
+      }
+    }
+    if (pathname.startsWith("/__jundle/css/")) {
+      const id = decodeURIComponent(pathname.slice("/__jundle/css/".length));
+      // Serve from the requested generation's session: CSS
+      // URLs are version-only, but an explicit ?g= naming a
+      // still-retained older generation serves that
+      // generation's CSS instead of failing. Only a
+      // generation that is actually gone is a 410.
+      let pin: { generation: number; release: () => void };
+      try {
+        pin = service.pinGeneration(generation);
+      } catch {
+        return new Response("generation gone", { status: 410 });
+      }
+      try {
+        const css = await service.css(id, pin.generation);
+        return etagResponse(request, css, "text/css");
+      } catch (error) {
+        return new Response(String(error), { status: 404 });
+      } finally {
+        pin.release();
+      }
+    }
+    if (pathname.startsWith("/__jundle/asset/")) {
+      const file = decodeURIComponent(pathname.slice("/__jundle/asset/".length));
+      // Asset URLs are stable (source path, no fingerprint
+      // or generation): serve the current generation and
+      // let ETag revalidation reuse unchanged bytes. An
+      // explicit ?g= still pins that retained generation.
+      let pin: { generation: number; release: () => void };
+      try {
+        pin = service.pinGeneration(generation);
+      } catch {
+        return new Response("generation gone", { status: 410 });
+      }
+      try {
+        const bytes = await service.asset(file, pin.generation);
+        return etagResponse(request, new Uint8Array(bytes), contentType(file));
+      } catch {
+        return new Response("not found", { status: 404 });
+      } finally {
+        pin.release();
+      }
+    }
+    // publicDir: exact files at the root path, dev only.
+    if (publicDir && (request.method === "GET" || request.method === "HEAD")) {
+      const relative = decodeURIComponent(pathname).replace(/^\/+/, "");
+      if (relative && !relative.split("/").includes("..")) {
+        const file = canonicalPath(path.join(publicDir, relative));
+        if (file.startsWith(publicDir + path.sep)) {
+          try {
+            const stat = await fs.promises.stat(file);
+            if (stat.isFile()) {
+              const bytes = await fs.promises.readFile(file);
+              return new Response(request.method === "HEAD" ? null : new Uint8Array(bytes), {
+                headers: { "content-type": contentType(file) },
+              });
+            }
+          } catch {
+            // fall through to app handlers
+          }
+        }
+      }
+    }
+    return null;
+  };
+
+  const dispatch = async (request: Request): Promise<Response> => {
+    const runChain = async (
+      handlers: DevHandler[],
+      fallback: () => Promise<Response>,
+    ): Promise<Response> => {
+      let index = -1;
+      const next = async (): Promise<Response> => {
+        index++;
+        if (index < handlers.length) {
+          const result = await handlers[index](request, next);
+          if (!(result instanceof Response)) {
+            throw new Error("dev handler must return a Response");
+          }
+          return result;
+        }
+        return fallback();
+      };
+      return next();
+    };
+    return runChain(before, async () => {
+      const internalResponse = await internal(request);
+      if (internalResponse) return internalResponse;
+      return runChain(after, async () => new Response("not found", { status: 404 }));
+    });
+  };
+
+  // configureServer hooks: plugins in order, root config last.
+  // Body registrations are before-handlers; returned-function
+  // registrations are after-handlers.
+  const hooks = [
+    ...plugins.map((plugin) => plugin.configureServer).filter(Boolean),
+    ...(resolvedConfig.configureServer ? [resolvedConfig.configureServer] : []),
+  ];
+  const afterRegistrars: (() => void)[] = [];
+  phase = "before";
+  for (const hook of hooks) {
+    const returned = await hook!(server);
+    if (typeof returned === "function") afterRegistrars.push(returned);
+  }
+  phase = "after";
+  for (const register of afterRegistrars) register();
+
+  // HMR websocket clients.
+  const wsClients = new Set<any>();
+  const broadcast = (update: HmrUpdate | { type: "custom"; event: string; data: unknown }) => {
+    const payload = JSON.stringify(update);
+    for (const socket of wsClients) sendWsText(socket, payload);
+  };
+  service.onUpdate(broadcast);
+
+  const httpServer = http.createServer(async (req, res) => {
+    const abort = new AbortController();
+    req.on("close", () => abort.abort());
+    const url = `http://${req.headers.host ?? "localhost"}${req.url ?? "/"}`;
+    const hasBody = req.method !== "GET" && req.method !== "HEAD";
+    const request = new Request(url, {
+      method: req.method,
+      headers: req.headers as HeadersInit,
+      body: hasBody ? (Readable.toWeb(req) as ReadableStream) : undefined,
+      signal: abort.signal,
+      // @ts-expect-error duplex required for streaming bodies
+      duplex: hasBody ? "half" : undefined,
+    });
+    try {
+      const response = await dispatch(request);
+      res.writeHead(response.status, Object.fromEntries(response.headers));
+      if (response.body) {
+        const reader = response.body.getReader();
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!res.write(value)) {
+            await new Promise((resolve) => res.once("drain", resolve));
+          }
+        }
+      }
+      res.end();
+    } catch (error) {
+      if (!res.headersSent) res.writeHead(500, { "content-type": "text/plain" });
+      res.end(error instanceof Error ? error.stack : String(error));
+    }
+  });
+  httpServer.on("upgrade", (req, socket) => {
+    if (!req.url?.startsWith("/__jundle/hmr")) {
+      socket.destroy();
+      return;
+    }
+    const key = req.headers["sec-websocket-key"];
+    if (!key) {
+      socket.destroy();
+      return;
+    }
+    const accept = createHash("sha1")
+      .update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+      .digest("base64");
+    socket.write(
+      "HTTP/1.1 101 Switching Protocols\r\n" +
+        "Upgrade: websocket\r\nConnection: Upgrade\r\n" +
+        `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+    );
+    wsClients.add(socket);
+    socket.on("close", () => wsClients.delete(socket));
+    socket.on("data", (data: Buffer) => {
+      for (const frame of parseWsFrames(data)) {
+        if (frame.opcode === 0x8) socket.end();
+        else if (frame.opcode === 0x9) socket.write(Buffer.from([0x8a, 0x00]));
+        else if (frame.opcode === 0x1) {
+          try {
+            const message = JSON.parse(frame.payload.toString());
+            if (message.type === "invalidate") broadcast({ type: "full-reload" });
+            else if (message.type === "custom") {
+              broadcast({ type: "custom", event: message.event, data: message.data });
+            }
+          } catch {
+            // ignore malformed client messages
+          }
+        }
+      }
+    });
+  });
+
+  // Watch discovered graph files + transform dependencies +
+  // glob dirs. Discovery reinstalls watchers as new modules
+  // are requested.
+  let watchers: fs.FSWatcher[] = [];
+  let reinstallTimer: NodeJS.Timeout | null = null;
+  const installWatchers = () => {
+    if (service.closed) return;
+    for (const watcher of watchers) watcher.close();
+    watchers = [];
+    const graph = service.graph;
+    const files = new Set([
+      ...graph.watchFiles.map((file) => canonicalPath(path.resolve(service.root, file))),
+      ...service.transformDependencies,
+      canonicalPath(path.join(service.root, "package.json")),
+      canonicalPath(path.join(service.root, "tsconfig.json")),
+    ]);
+    const dirs = new Map<string, boolean>();
+    for (const file of files) {
+      const dir = path.dirname(file);
+      if (!dirs.has(dir)) dirs.set(dir, false);
+    }
+    for (const dir of graph.watchDirs) {
+      dirs.set(canonicalPath(path.resolve(service.root, dir)), true);
+    }
+    let debounce: NodeJS.Timeout | null = null;
+    const changed = new Set<string>();
+    for (const [dir, recursive] of dirs) {
+      try {
+        const watcher = fs.watch(dir, { recursive }, (_event, filename) => {
+          if (!filename) return;
+          const file = canonicalPath(path.join(dir, filename.toString()));
+          const inGlobDir = graph.watchDirs.some((globDir) => {
+            const abs = canonicalPath(path.resolve(service.root, globDir));
+            return file.startsWith(abs + path.sep);
+          });
+          if (!files.has(file) && !inGlobDir) return;
+          changed.add(file);
+          if (debounce) clearTimeout(debounce);
+          debounce = setTimeout(async () => {
+            if (service.closed) return;
+            const batch = [...changed];
+            changed.clear();
+            await service.invalidate(batch);
+            installWatchers();
+          }, 30);
+        });
+        watcher.on("error", () => {});
+        watchers.push(watcher);
+      } catch {
+        // missing dir; reinstalled after next discovery
+      }
+    }
+  };
+  service.onDiscover(() => {
+    if (reinstallTimer) return;
+    reinstallTimer = setTimeout(() => {
+      reinstallTimer = null;
+      installWatchers();
+    }, 50);
+  });
+  installWatchers();
+
+  const port = options.port ?? resolvedConfig.server?.port ?? 5173;
+  const host = options.host ?? resolvedConfig.server?.host ?? "localhost";
+  await new Promise<void>((resolve) => httpServer.listen(port, host, resolve));
+  const address = httpServer.address();
+  const actualPort = typeof address === "object" && address ? address.port : port;
+  server.url = `http://${host}:${actualPort}`;
+  if (options.signal) {
+    if (options.signal.aborted) await server.close();
+    else
+      options.signal.addEventListener("abort", () => void server.close(), {
+        once: true,
+      });
+  }
+  return server;
+}
+
+function parseWsFrames(data: Buffer): { opcode: number; payload: Buffer }[] {
+  const frames: { opcode: number; payload: Buffer }[] = [];
+  let offset = 0;
+  while (offset + 2 <= data.length) {
+    const opcode = data[offset] & 0x0f;
+    const masked = (data[offset + 1] & 0x80) !== 0;
+    let length = data[offset + 1] & 0x7f;
+    offset += 2;
+    if (length === 126) {
+      if (offset + 2 > data.length) break;
+      length = data.readUInt16BE(offset);
+      offset += 2;
+    } else if (length === 127) {
+      if (offset + 8 > data.length) break;
+      length = Number(data.readBigUInt64BE(offset));
+      offset += 8;
+    }
+    let mask: Buffer | null = null;
+    if (masked) {
+      mask = data.subarray(offset, offset + 4);
+      offset += 4;
+    }
+    if (offset + length > data.length) break;
+    const payload = Buffer.from(data.subarray(offset, offset + length));
+    if (mask) {
+      for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i % 4];
+    }
+    offset += length;
+    frames.push({ opcode, payload });
+  }
+  return frames;
+}
+
+function sendWsText(socket: any, text: string) {
+  const payload = Buffer.from(text);
+  let header: Buffer;
+  if (payload.length < 126) {
+    header = Buffer.from([0x81, payload.length]);
+  } else if (payload.length < 65536) {
+    header = Buffer.alloc(4);
+    header[0] = 0x81;
+    header[1] = 126;
+    header.writeUInt16BE(payload.length, 2);
+  } else {
+    header = Buffer.alloc(10);
+    header[0] = 0x81;
+    header[1] = 127;
+    header.writeBigUInt64BE(BigInt(payload.length), 2);
+  }
+  socket.write(Buffer.concat([header, payload]));
+}

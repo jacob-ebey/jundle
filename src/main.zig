@@ -22,15 +22,27 @@ pub fn main() !void {
         // by graph.build itself.
         _ = arena.reset(.retain_capacity);
         const frame = host.readFrame(allocator) catch return;
-        if (frame.tag != 'C' or frame.fields.len == 0) {
+        if (frame.fields.len == 0) {
             try host.writeFrame('E', &.{"jundle core: expected config frame"});
             continue;
         }
-        const manifest = graph.build(frame.fields[0]) catch {
+        const result = switch (frame.tag) {
+            'C' => graph.build(frame.fields[0]),
+            'D' => graph.devLoad(frame.fields[0]),
+            'T' => graph.devModule(frame.fields[0]),
+            'R' => graph.devResolve(frame.fields[0]),
+            'L' => graph.devLoadRoot(frame.fields[0]),
+            'A' => graph.devAsset(frame.fields[0]),
+            'Y' => graph.devCss(frame.fields[0]),
+            else => {
+                try host.writeFrame('E', &.{"jundle core: unknown frame"});
+                continue;
+            },
+        } catch {
             const message = graph.errorMessage();
             try host.writeFrame('E', &.{if (message.len > 0) message else "jundle build failed"});
             continue;
         };
-        try host.writeFrame('M', &.{manifest});
+        try host.writeFrame('M', &.{result});
     }
 }

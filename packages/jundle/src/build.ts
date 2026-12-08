@@ -15,7 +15,13 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 
-import type { BuildManifest, JundleConfig, JundlePlugin } from "./types.ts";
+import type {
+  BuildManifest,
+  DevGraph,
+  DevModuleCode,
+  JundleConfig,
+  JundlePlugin,
+} from "./types.ts";
 
 export type * from "./types.ts";
 
@@ -342,7 +348,7 @@ function envNonNegativeInt(name: string): number | undefined {
  */
 export async function serializeConfig(
   config: JundleConfig,
-  opts?: { watch?: boolean },
+  opts?: { watch?: boolean; dev?: boolean },
 ): Promise<{
   json: string;
   plugins: JundlePlugin[];
@@ -444,16 +450,34 @@ export async function serializeConfig(
     })),
     pluginHooks: {
       resolve: plugins.some(
-        (p) => !["jundle:cjs-to-esm", "jundle:react"].includes(p.name) && p.resolve,
+        (p) =>
+          (p.name !== "jundle:cjs-to-esm" &&
+            (opts?.dev || p.name !== "jundle:react")) &&
+          p.resolve,
       ),
-      load: plugins.some((p) => !["jundle:cjs-to-esm", "jundle:react"].includes(p.name) && p.load),
+      load: plugins.some(
+        (p) =>
+          p.name !== "jundle:cjs-to-esm" &&
+          (opts?.dev || p.name !== "jundle:react") &&
+          p.load,
+      ),
       transform: plugins.some(
         (p) =>
-          !["jundle:cjs-to-esm", "jundle:react"].includes(p.name) &&
+          p.name !== "jundle:cjs-to-esm" &&
+          (opts?.dev || p.name !== "jundle:react") &&
           (p.transform || (p as { transformSource?: unknown }).transformSource),
       ),
       moduleSideEffects: plugins.some(
         (p) => !["jundle:cjs-to-esm", "jundle:react"].includes(p.name) && p.moduleSideEffects,
+      ),
+      transformClientModuleForServerGraph: plugins.some(
+        (p) => !builtinNames.has(p.name) && p.transformClientModuleForServerGraph,
+      ),
+      transformServerModuleForClientGraph: plugins.some(
+        (p) => !builtinNames.has(p.name) && p.transformServerModuleForClientGraph,
+      ),
+      transformServerModuleForServerGraph: plugins.some(
+        (p) => !builtinNames.has(p.name) && p.transformServerModuleForServerGraph,
       ),
     },
     plugins: plugins.map((plugin) => ({
@@ -497,6 +521,11 @@ type TransformCacheEntry = {
  * transform cache) alive across rebuilds. Builds are serialized:
  * the core services one config frame at a time.
  */
+export type CoreSessionShared = {
+  transformCache: Map<string, TransformCacheEntry>;
+  transformDependencies: Set<string>;
+};
+
 export class CoreSession {
   private child: ChildProcess;
   private chunks: Buffer[] = [];
@@ -505,19 +534,22 @@ export class CoreSession {
   private queue: Promise<void> = Promise.resolve();
   private buildQueue: Promise<unknown> = Promise.resolve();
   private pending: {
-    resolve: (manifest: BuildManifest) => void;
+    resolve: (payload: Buffer) => void;
     reject: (error: Error) => void;
   } | null = null;
   private plugins: JundlePlugin[] = [];
+  private devSession = false;
   private root = process.cwd();
   private virtualIds = new Set<string>();
-  private transformCache = new Map<string, TransformCacheEntry>();
+  private transformCache: Map<string, TransformCacheEntry>;
   private cacheTransforms = false;
   private closed = false;
   /** Absolute dependency files declared by transforms, for watching. */
-  readonly transformDependencies = new Set<string>();
+  readonly transformDependencies: Set<string>;
 
-  constructor() {
+  constructor(shared?: CoreSessionShared) {
+    this.transformCache = shared?.transformCache ?? new Map();
+    this.transformDependencies = shared?.transformDependencies ?? new Set();
     this.child = spawn(binaryPath(), [], { stdio: ["pipe", "pipe", "inherit"] });
     this.child.on("error", (error) => this.failPending(error));
     this.child.on("close", (code) => {
@@ -574,19 +606,91 @@ export class CoreSession {
   ): Promise<{ manifest: BuildManifest }> {
     const run = async () => {
       this.cacheTransforms = opts?.watch ?? false;
+      this.devSession = false;
       const { json, plugins, root } = await serializeConfig(config, opts);
       this.plugins = plugins;
       this.root = root;
       this.virtualIds = new Set();
-      const manifest = await new Promise<BuildManifest>((resolve, reject) => {
-        this.pending = { resolve, reject };
-        this.child.stdin!.write(encodeFrame("C", [json]));
-      });
-      return { manifest };
+      const payload = await this.request("C", json);
+      return { manifest: JSON.parse(payload.toString()) as BuildManifest };
     };
     const result = this.buildQueue.then(run, run);
     this.buildQueue = result.catch(() => {});
     return result;
+  }
+
+  private request(tag: string, payload: string): Promise<Buffer> {
+    return new Promise<Buffer>((resolve, reject) => {
+      this.pending = { resolve, reject };
+      this.child.stdin!.write(encodeFrame(tag, [payload]));
+    });
+  }
+
+  private enqueue<T>(run: () => Promise<T>): Promise<T> {
+    const result = this.buildQueue.then(run, run);
+    this.buildQueue = result.catch(() => {});
+    return result;
+  }
+
+  /** Load (or reload) the dev graph; returns graph metadata. */
+  async devLoad(config: JundleConfig): Promise<DevGraph> {
+    return this.enqueue(async () => {
+      this.cacheTransforms = true;
+      this.devSession = true;
+      const { json, plugins, root } = await serializeConfig(config, {
+        watch: true,
+        dev: true,
+      });
+      this.plugins = plugins;
+      this.root = root;
+      this.virtualIds = new Set();
+      const payload = await this.request("D", json);
+      return JSON.parse(payload.toString()) as DevGraph;
+    });
+  }
+
+  async devModule(id: string): Promise<DevModuleCode> {
+    return this.enqueue(async () => {
+      const payload = await this.request("T", JSON.stringify({ id }));
+      return JSON.parse(payload.toString()) as DevModuleCode;
+    });
+  }
+
+  async devResolve(request: {
+    bundle: string;
+    environment?: string;
+    specifier: string;
+    importer?: string;
+  }): Promise<{
+    id: string;
+    external: boolean;
+    file: string;
+    moduleType: string;
+    graph: DevGraph;
+  }> {
+    return this.enqueue(async () => {
+      const payload = await this.request("R", JSON.stringify(request));
+      return JSON.parse(payload.toString());
+    });
+  }
+
+  async devLoadRoot(request: {
+    bundle: string;
+    environment?: string;
+    request: string;
+  }): Promise<{ id: string; graph: DevGraph }> {
+    return this.enqueue(async () => {
+      const payload = await this.request("L", JSON.stringify(request));
+      return JSON.parse(payload.toString());
+    });
+  }
+
+  async devAsset(file: string): Promise<Buffer> {
+    return this.enqueue(() => this.request("A", file));
+  }
+
+  async devCss(id: string): Promise<string> {
+    return this.enqueue(async () => (await this.request("Y", id)).toString());
   }
 
   private peekUInt32(): number {
@@ -683,7 +787,7 @@ export class CoreSession {
       case "M": {
         const pending = this.pending;
         this.pending = null;
-        pending?.resolve(JSON.parse(field(0)) as BuildManifest);
+        pending?.resolve(frame.fields[0] ?? Buffer.alloc(0));
         break;
       }
       case "E": {
@@ -702,7 +806,13 @@ export class CoreSession {
   // built-in plugins interleaved in the plugin list.
   private async runPluginHooks(hook: string, payload: string): Promise<string | null> {
     const { root, virtualIds } = this;
-    const userPlugins = this.plugins.filter((plugin) => !builtinNames.has(plugin.name));
+    // Built-ins run in Zig, except jundle:react's host hooks
+    // (React Refresh), which exist only in dev sessions.
+    const userPlugins = this.plugins.filter(
+      (plugin) =>
+        !builtinNames.has(plugin.name) ||
+        (this.devSession && plugin.name === "jundle:react"),
+    );
     if (hook === "resolve") {
       const args = JSON.parse(payload) as {
         request: string;
@@ -725,6 +835,11 @@ export class CoreSession {
           );
         }
         if (pluginResult) {
+          for (const dep of pluginResult.dependencies ?? []) {
+            this.transformDependencies.add(
+              canonicalPath(path.isAbsolute(dep) ? dep : path.resolve(root, dep)),
+            );
+          }
           const coreId = pluginResult.external
             ? pluginResult.id
             : pluginIdToCore(root, pluginResult.id);
@@ -751,6 +866,11 @@ export class CoreSession {
           );
         }
         if (pluginResult) {
+          for (const dep of pluginResult.dependencies ?? []) {
+            this.transformDependencies.add(
+              canonicalPath(path.isAbsolute(dep) ? dep : path.resolve(root, dep)),
+            );
+          }
           return JSON.stringify({
             content:
               args.moduleType === "url"
@@ -843,6 +963,15 @@ export class CoreSession {
             const header = JSON.stringify({
               moduleType: pluginResult.moduleType ?? args.moduleType,
               ...(pluginResult.assets ? { assets: pluginResult.assets } : {}),
+              ...(pluginResult.map
+                ? {
+                    map:
+                      typeof pluginResult.map === "string"
+                        ? pluginResult.map
+                        : JSON.stringify(pluginResult.map),
+                  }
+                : {}),
+              ...(pluginResult.hot ? { hot: pluginResult.hot } : {}),
             });
             response = `${header}\n${content}`;
           }
@@ -861,6 +990,56 @@ export class CoreSession {
         for (const dep of dependencies) this.transformDependencies.add(dep);
       }
       return response;
+    }
+    if (
+      hook === "transformClientModuleForServerGraph" ||
+      hook === "transformServerModuleForClientGraph" ||
+      hook === "transformServerModuleForServerGraph"
+    ) {
+      const nl = payload.indexOf("\n");
+      const args = JSON.parse(nl === -1 ? payload : payload.slice(0, nl)) as any;
+      const plugin = userPlugins.find((p) => p.name === args.plugin);
+      const fn = plugin?.[hook] as ((args: any) => Promise<any>) | undefined;
+      if (!plugin || !fn) return null;
+      const hookArgs =
+        hook === "transformServerModuleForServerGraph"
+          ? { ...args, content: nl === -1 ? "" : payload.slice(nl + 1) }
+          : args;
+      delete hookArgs.plugin;
+      if (hookArgs.fromContext === null) hookArgs.fromContext = undefined;
+      let pluginResult;
+      try {
+        pluginResult = await fn.call(plugin, hookArgs);
+      } catch (error) {
+        throw new Error(
+          `plugin "${plugin.name}" ${hook} hook failed for "${args.id}": ${(error as Error).message ?? error}`,
+        );
+      }
+      if (!pluginResult) return null;
+      if (typeof pluginResult.content !== "string") {
+        throw new Error(
+          "returning a SourceFile AST from a cross-context transform is not supported by the Zig core; return source text",
+        );
+      }
+      for (const dep of pluginResult.dependencies ?? []) {
+        this.transformDependencies.add(
+          canonicalPath(path.isAbsolute(dep) ? dep : path.resolve(root, dep)),
+        );
+      }
+      const header = JSON.stringify({
+        moduleType: pluginResult.moduleType ?? "module",
+        ...(pluginResult.assets ? { assets: pluginResult.assets } : {}),
+        ...(pluginResult.map
+          ? {
+              map:
+                typeof pluginResult.map === "string"
+                  ? pluginResult.map
+                  : JSON.stringify(pluginResult.map),
+            }
+          : {}),
+        ...(pluginResult.hot ? { hot: pluginResult.hot } : {}),
+      });
+      return `${header}\n${pluginResult.content}`;
     }
     if (hook === "moduleSideEffects") {
       const args = JSON.parse(payload) as { id: string };

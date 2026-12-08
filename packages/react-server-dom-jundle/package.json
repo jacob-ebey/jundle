@@ -45,6 +45,25 @@
       "types": "./dist/server.node.d.ts",
       "default": "./dist/server.node.js"
     },
+    "./prerender": {
+      "types": "./dist/prerender.edge.d.ts",
+      "browser": "./dist/prerender.browser.js",
+      "edge": "./dist/prerender.edge.js",
+      "node": "./dist/prerender.node.js",
+      "default": "./dist/prerender.browser.js"
+    },
+    "./prerender.browser": {
+      "types": "./dist/prerender.browser.d.ts",
+      "default": "./dist/prerender.browser.js"
+    },
+    "./prerender.edge": {
+      "types": "./dist/prerender.edge.d.ts",
+      "default": "./dist/prerender.edge.js"
+    },
+    "./prerender.node": {
+      "types": "./dist/prerender.node.d.ts",
+      "default": "./dist/prerender.node.js"
+    },
     "./package.json": "./package.json"
   },
   "scripts": {

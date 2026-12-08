@@ -154,6 +154,12 @@ export type JundleConfig = {
    * module serving happen by default.
    */
   configureServer?: ConfigureServerHook;
+  /**
+   * Directory of static files served by the dev server at the
+   * root path (relative to `root` unless absolute). Dev only
+   * for now; production builds do not copy or serve it.
+   */
+  publicDir?: string;
   /** Dev server listen options. */
   server?: { port?: number; host?: string };
 };
@@ -166,10 +172,14 @@ export type DevHandler = (
 /** A module runner for one bundle, containing all its graphs. */
 export type ModuleRunner = {
   bundle: string;
-  /** Import a module (entry request or root-relative path) in the runner. */
-  import(id: string): Promise<Record<string, unknown>>;
-  /** Dispatch a fetch request to the runner, when it supports it. */
-  fetch?(request: Request): Promise<Response>;
+  /**
+   * Dispatch a fetch request to an entry's default fetch
+   * export. The entry is a module id/request string, or an
+   * EntryConfig object naming the request and environment.
+   * There is deliberately no runner.import(): runners are
+   * fetch dispatchers, not cross-boundary module namespaces.
+   */
+  fetch(entry: string | EntryConfig, request: Request): Promise<Response>;
   close?(): Promise<void>;
 };
 
@@ -196,6 +206,8 @@ export type DevModule = {
   /** Root-relative file (or virtual id). */
   file: string;
   code: string;
+  /** Source map JSON for `code`, when available. */
+  map?: string;
   /** Import specifiers in the transformed code, with resolutions. */
   imports: { specifier: string; resolvedId: string | null; external: boolean }[];
   /** Files this module's transform depends on (absolute paths). */
@@ -213,7 +225,12 @@ export type DevModuleService = {
   root: string;
   config: JundleConfig;
   /** Transform one module for a bundle/environment. */
-  transform(bundle: string, environment: string | undefined, id: string): Promise<DevModule>;
+  transform(
+    bundle: string,
+    environment: string | undefined,
+    id: string,
+    generation?: number,
+  ): Promise<DevModule>;
   /** Resolve a specifier from an importer, without transforming. */
   resolve(
     bundle: string,
@@ -234,6 +251,59 @@ export type DevModuleService = {
 export type CreateRunnersHook = (
   service: DevModuleService,
 ) => Record<string, ModuleRunner> | Promise<Record<string, ModuleRunner>>;
+
+/** Dev graph metadata returned by the core dev load. */
+export type DevGraph = {
+  bundles: Record<string, { platform: string; entries: string[]; serverEntries: string[] }>;
+  modules: {
+    id: string;
+    bundle: string | null;
+    environment: string | null;
+    file: string;
+    variant: string | null;
+    kind: string;
+    loaded: boolean;
+    client: boolean;
+    server: boolean;
+    serverEntry: boolean;
+    splitPoint: boolean;
+    css: boolean;
+    hotBoundary: boolean;
+    referenceTarget: string | null;
+    imports: {
+      specifier: string;
+      target: string;
+      external: boolean;
+      kind: string;
+      bindings: { imported: string; local: string; typeOnly: boolean }[];
+    }[];
+    cssImports: { target: string; order: number }[];
+    clientEntryImports: string[];
+    exports: string[];
+  }[];
+  references: { target: string; file: string; isClient: boolean; exports: string[] }[];
+  assets: { file: string; source: string; bundle: string }[];
+  cssAssets: { id: string; file: string }[];
+  watchFiles: string[];
+  watchDirs: string[];
+};
+
+/** One emitted dev module with tokenized import specifiers. */
+export type DevModuleCode = {
+  id: string;
+  code: string;
+  map?: string;
+  /** Graph metadata discovered by transforming this module. */
+  graph?: DevGraph;
+  imports: {
+    specifier: string;
+    token: string;
+    target: string;
+    external: boolean;
+    kind: string;
+    bindings: { imported: string; local: string; typeOnly: boolean }[];
+  }[];
+};
 
 export type WatchOptions = {
   /** Called after every build attempt, including the first. */
@@ -389,6 +459,8 @@ export type ModuleType =
 
 export type ResolveResult = {
   external: boolean;
+  /** Files consulted to resolve (watch/dev invalidation). */
+  dependencies?: string[];
   id: string;
   moduleType: ModuleType;
 };
@@ -396,6 +468,19 @@ export type ResolveResult = {
 export type LoadResult = {
   content: string | Uint8Array;
   moduleType: ModuleType;
+  /** Files this loaded module depends on (watch/dev invalidation). */
+  dependencies?: string[];
+};
+
+/** A version 3 source map, as an object or JSON string. */
+export type SourceMap = string | {
+  version: 3;
+  file?: string;
+  sourceRoot?: string | null;
+  sources: string[];
+  sourcesContent?: (string | null)[];
+  names: string[];
+  mappings: string;
 };
 
 export type TransformResult = {
@@ -428,6 +513,19 @@ export type TransformResult = {
    * and they are added to the watch set.
    */
   dependencies?: string[];
+  /**
+   * Source map from the returned content back to the content
+   * the hook received. Composed with later transforms and
+   * code generation so dev/build maps reach original sources.
+   */
+  map?: SourceMap;
+  /**
+   * HMR behavior for this module copy: `boundary: true` means
+   * updates to this module are accepted here (the transform
+   * is responsible for injecting the runtime accept/rerender
+   * code); without it, updates propagate to importers.
+   */
+  hot?: { boundary?: boolean };
 };
 
 export type ResolvedBundle = {
