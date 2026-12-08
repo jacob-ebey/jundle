@@ -27,6 +27,7 @@
 
 const std = @import("std");
 const profile = @import("profile.zig");
+const spin = @import("spin.zig");
 
 const Allocator = std.mem.Allocator;
 const Alignment = std.mem.Alignment;
@@ -67,6 +68,21 @@ threadlocal var local_cursor: usize = 0;
 threadlocal var local_end: usize = 0;
 threadlocal var local_generation: u64 = 0;
 
+/// Per-thread scratch arena for transient per-module work
+/// (mangling maps/lists): reset per module and reuse faulted
+/// pages instead of accumulating every module's scratch in
+/// the build-lifetime bump arena. Callers must not let
+/// scratch allocations escape the reset scope.
+threadlocal var scratch_arena: ?std.heap.ArenaAllocator = null;
+
+pub fn scratchReset() Allocator {
+    if (scratch_arena == null) {
+        scratch_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    }
+    _ = scratch_arena.?.reset(.retain_capacity);
+    return scratch_arena.?.allocator();
+}
+
 /// Profile-only allocation accounting: bytes/calls requested
 /// through the allocator interface (tree-arena chunk requests
 /// included, so this is capacity asked for, not live data),
@@ -83,6 +99,10 @@ var stat_chunks: std.atomic.Value(u64) = .init(0);
 /// (large buckets) from hash-map/list growth (small).
 var stat_bucket_bytes: [7]std.atomic.Value(u64) = @splat(.init(0));
 var stat_bucket_calls: [7]std.atomic.Value(u64) = @splat(.init(0));
+/// Cursor advance not in requested: tree slack reservations
+/// and resize growth into them (touched, so RSS-relevant).
+var stat_slack_bytes: std.atomic.Value(u64) = .init(0);
+var stat_resize_bytes: std.atomic.Value(u64) = .init(0);
 threadlocal var tls_gen: u64 = 0;
 threadlocal var tls_requested: u64 = 0;
 threadlocal var tls_calls: u64 = 0;
@@ -120,6 +140,8 @@ pub const Stats = struct {
     chunks: u64,
     bucket_bytes: [7]u64,
     bucket_calls: [7]u64,
+    slack_bytes: u64 = 0,
+    resize_bytes: u64 = 0,
 };
 
 pub fn stats() Stats {
@@ -137,6 +159,8 @@ pub fn stats() Stats {
         .chunks = stat_chunks.load(.monotonic),
         .bucket_bytes = bucket_bytes,
         .bucket_calls = bucket_calls,
+        .slack_bytes = stat_slack_bytes.load(.monotonic),
+        .resize_bytes = stat_resize_bytes.load(.monotonic),
     };
 }
 
@@ -157,6 +181,8 @@ pub fn reset() void {
     stat_alloc_calls.store(0, .monotonic);
     stat_reserved_bytes.store(0, .monotonic);
     stat_chunks.store(0, .monotonic);
+    stat_slack_bytes.store(0, .monotonic);
+    stat_resize_bytes.store(0, .monotonic);
     for (&stat_bucket_bytes) |*value| value.store(0, .monotonic);
     for (&stat_bucket_calls) |*value| value.store(0, .monotonic);
 }
@@ -191,20 +217,22 @@ fn newChunk(len: usize) ?*Chunk {
     return chunk;
 }
 
+var install_mutex: spin.Mutex = .init;
+
 /// Install a fresh current chunk unless another thread beat
-/// us to it. Returns the chunk to retry allocation in.
+/// us to it. Serialized: racing installers used to each mmap
+/// a 64MB chunk before the CAS and strand the losers fully
+/// unused (reserved, never touched) until reset.
 fn installChunk(stale: ?*Chunk) ?*Chunk {
+    install_mutex.lock();
+    defer install_mutex.unlock();
+    const cur = current.load(.acquire);
+    if (cur != stale) return cur;
     const installs = chunk_installs.fetchAdd(1, .monotonic);
     const shift: u6 = @intCast(@min(installs, 2));
     const size = @min(@as(usize, first_chunk_len) << shift, @as(usize, max_chunk_len));
     const chunk = newChunk(size) orelse return null;
-    // Publish only if current is still the chunk that ran
-    // out; otherwise the new chunk stays in the reset list
-    // (its space is simply unused) and we retry in the
-    // winner's chunk.
-    if (current.cmpxchgStrong(stale, chunk, .acq_rel, .acquire)) |winner| {
-        return winner;
-    }
+    current.store(chunk, .release);
     return chunk;
 }
 
@@ -318,8 +346,12 @@ fn free(_: *anyopaque, _: []u8, _: Alignment, _: usize) void {}
 /// bytes show the virtual cost.
 ///
 /// Sizing: live tree bytes scale with yuku's node capacity
-/// estimate (max(256, len/2) nodes) plus semantic arrays, so
-/// slack is max(64KB, 4x first chunk) capped at 8MB; beyond
+/// estimate (max(256, len/2) nodes) plus semantic arrays.
+/// The first chunk is already 1.5x the node buffer; semantic
+/// growth past it is a fraction of the chunk for typical
+/// modules, so reserve max(48KB, 2x first chunk) capped at
+/// 8MB (was 64KB/4x: ~120KB virtual per small tree, the
+/// dominant reserved-bytes term at 20k modules); beyond
 /// that the arena allocates further chunks normally.
 const TreeChild = struct {
     base: ?[*]u8 = null,
@@ -341,12 +373,13 @@ const TreeChild = struct {
         if (self.base == null and len >= 4096) {
             // Clamp before multiplying (len * 4 overflows for
             // a huge first chunk); honor alignments past 64.
-            const capped: usize = @min(len, 2 * 1024 * 1024);
-            const reserve = @max(len, @min(@max(64 * 1024, capped * 4), 8 * 1024 * 1024));
+            const capped: usize = @min(len, 4 * 1024 * 1024);
+            const reserve = @max(len, @min(@max(48 * 1024, capped * 2), 8 * 1024 * 1024));
             const ptr = allocGlobal(reserve, @max(64, alignment.toByteUnits())) orelse return null;
             self.base = ptr;
             self.capacity = reserve;
             account(len);
+            if (profile.enabled()) _ = stat_slack_bytes.fetchAdd(reserve - len, .monotonic);
             return ptr;
         }
         return alloc(undefined, len, alignment, ret_addr);
@@ -355,7 +388,10 @@ const TreeChild = struct {
     fn treeResize(ctx: *anyopaque, memory: []u8, alignment: Alignment, new_len: usize, ret_addr: usize) bool {
         const self: *TreeChild = @ptrCast(@alignCast(ctx));
         if (self.base != null and memory.ptr == self.base.?) {
-            return new_len <= self.capacity;
+            if (new_len > self.capacity) return false;
+            if (profile.enabled() and new_len > memory.len)
+                _ = stat_resize_bytes.fetchAdd(new_len - memory.len, .monotonic);
+            return true;
         }
         return resize(undefined, memory, alignment, new_len, ret_addr);
     }

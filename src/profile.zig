@@ -192,11 +192,24 @@ pub const BumpStats = struct {
     chunks: u64 = 0,
     bucket_bytes: [7]u64 = @splat(0),
     bucket_calls: [7]u64 = @splat(0),
+    slack_bytes: u64 = 0,
+    resize_bytes: u64 = 0,
 };
 var bump_stats: BumpStats = .{};
 
 pub fn setBumpStats(stats: BumpStats) void {
     bump_stats = stats;
+}
+
+/// Phase-boundary memory snapshot (profile only): cumulative
+/// bump requested + resize growth vs reserved, so allocation
+/// can be attributed to phases instead of only end-of-build.
+pub fn snapshot(label: []const u8, stats: BumpStats) void {
+    if (!enabled_state) return;
+    std.debug.print(
+        "jundle-profile snapshot phase={s} requested={d} resize={d} slack={d} reserved={d} calls={d}\n",
+        .{ label, stats.requested_bytes, stats.resize_bytes, stats.slack_bytes, stats.reserved_bytes, stats.alloc_calls },
+    );
 }
 
 /// Concurrent-openat cap in effect (0 = unlimited), supplied
@@ -329,12 +342,14 @@ pub fn print(modules: usize, chunks: usize, threads: usize) void {
     }
     if (bump_stats.alloc_calls > 0) {
         writer.print(
-            " bump_requested_bytes={d} bump_alloc_calls={d} bump_reserved_bytes={d} bump_chunks={d}",
+            " bump_requested_bytes={d} bump_alloc_calls={d} bump_reserved_bytes={d} bump_chunks={d} bump_slack_bytes={d} bump_resize_bytes={d}",
             .{
                 bump_stats.requested_bytes,
                 bump_stats.alloc_calls,
                 bump_stats.reserved_bytes,
                 bump_stats.chunks,
+                bump_stats.slack_bytes,
+                bump_stats.resize_bytes,
             },
         ) catch return;
         for (bump_stats.bucket_bytes, bump_stats.bucket_calls, 0..) |bytes, calls, i| {

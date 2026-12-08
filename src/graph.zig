@@ -50,6 +50,21 @@ fn alloc() Allocator {
     return bump.allocator();
 }
 
+fn memSnapshot(label: []const u8) void {
+    if (!profile.enabled()) return;
+    const s = bump.stats();
+    profile.snapshot(label, .{
+        .requested_bytes = s.requested_bytes,
+        .alloc_calls = s.alloc_calls,
+        .reserved_bytes = s.reserved_bytes,
+        .chunks = s.chunks,
+        .bucket_bytes = s.bucket_bytes,
+        .bucket_calls = s.bucket_calls,
+        .slack_bytes = s.slack_bytes,
+        .resize_bytes = s.resize_bytes,
+    });
+}
+
 /// Io handle for the discovery queue's condition futex
 /// waits (the one place threads block waiting for work;
 /// critical sections use spin.Mutex). Same global the host
@@ -10783,6 +10798,7 @@ const MangleScan = struct {
 };
 
 fn scanModuleForMangling(
+    allocator: Allocator,
     index: usize,
     collect_labels: bool,
 ) BuildError!MangleScan {
@@ -10816,12 +10832,12 @@ fn scanModuleForMangling(
                 if (tree.data(member.object) != .identifier_reference) continue;
                 if (@backingInt(member.object) >= sem.node_links.len) continue;
                 if (sem.symbolOf(member.object)) |symbol| {
-                    try observed.append(alloc(), symbol);
+                    try observed.append(allocator, symbol);
                 }
             },
             .label_identifier => {
                 if (collect_labels) {
-                    try labels.append(alloc(), nodeName(tree, node));
+                    try labels.append(allocator, nodeName(tree, node));
                 }
             },
             else => {},
@@ -10954,7 +10970,7 @@ fn manglePrep(names: *ChunkNames, index: usize) BuildError!ManglePrep {
             }
         }
     }
-    const scan = try scanModuleForMangling(index, false);
+    const scan = try scanModuleForMangling(alloc(), index, false);
     return .{
         .bail = scan.bail,
         .observed = scan.observed,
@@ -11512,7 +11528,11 @@ fn mangleChunkNames(chunk_index: usize) BuildError!void {
 fn mangleNestedModule(names: *ChunkNames, index: usize) BuildError!void {
     const start = profile.begin();
     defer profile.end(.minify_nested, start);
-    const scan = try scanModuleForMangling(index, true);
+    // All allocations here are per-module scratch (maps,
+    // candidate lists); chosen names are copied into the
+    // tree via addString before returning.
+    const scratch = bump.scratchReset();
+    const scan = try scanModuleForMangling(scratch, index, true);
     if (scan.bail) return;
     const module = modulePtr(index) orelse return;
     const tree = module.tree orelse return;
@@ -11520,7 +11540,7 @@ fn mangleNestedModule(names: *ChunkNames, index: usize) BuildError!void {
     const root_scope = emit_root_scopes[index].?;
     const observed = scan.observed;
 
-    var avoid = std.StringHashMap(void).init(alloc());
+    var avoid = std.StringHashMap(void).init(scratch);
     try avoid.ensureTotalCapacity(32);
     for (semantic.references) |reference| {
         if (reference.symbol == .none and !reference.flags.type_position) {
@@ -11537,7 +11557,7 @@ fn mangleNestedModule(names: *ChunkNames, index: usize) BuildError!void {
         var it = avoid.keyIterator();
         while (it.next()) |name| {
             if (minify_mod.shortNameIndex(name.*)) |candidate| {
-                try blocked_indices.append(alloc(), candidate);
+                try blocked_indices.append(scratch, candidate);
             }
         }
     }
@@ -11638,8 +11658,8 @@ fn mangleNestedModule(names: *ChunkNames, index: usize) BuildError!void {
         }
     };
     var used: UsedNames = .{
-        .direct = .init(alloc()),
-        .subtree = .init(alloc()),
+        .direct = .init(scratch),
+        .subtree = .init(scratch),
     };
     try used.direct.ensureTotalCapacity(
         @intCast(@min(semantic.symbols.len, 1 << 16)),
@@ -11673,7 +11693,7 @@ fn mangleNestedModule(names: *ChunkNames, index: usize) BuildError!void {
             }
             continue;
         }
-        try candidates.append(alloc(), .{
+        try candidates.append(scratch, .{
             .symbol = symbol_id,
             .original = original,
             .freq = semantic.uses(symbol_id).len + semantic.decls(symbol_id).len,
@@ -11690,9 +11710,9 @@ fn mangleNestedModule(names: *ChunkNames, index: usize) BuildError!void {
     // Per-scope candidate scan pointers (general and JSX):
     // every index below the pointer is permanently
     // unavailable for that kind of candidate in that scope.
-    const next_general = try alloc().alloc(usize, semantic.scopes.list.len);
+    const next_general = try scratch.alloc(usize, semantic.scopes.list.len);
     @memset(next_general, 0);
-    const next_jsx = try alloc().alloc(usize, semantic.scopes.list.len);
+    const next_jsx = try scratch.alloc(usize, semantic.scopes.list.len);
     @memset(next_jsx, 0);
 
     for (candidates.items) |candidate| {
@@ -11724,12 +11744,12 @@ fn mangleNestedModule(names: *ChunkNames, index: usize) BuildError!void {
             }
             var buf: [16]u8 = undefined;
             const name = minify_mod.shortNameBuf(index_, &buf) orelse
-                try minify_mod.shortName(alloc(), index_);
+                try minify_mod.shortName(scratch, index_);
             if (used.overlaps(semantic, name, scope)) continue;
             break index_;
         };
         pointers[@backingInt(scope)] = chosen_index + 1;
-        const chosen = try minify_mod.shortName(alloc(), chosen_index);
+        const chosen = try minify_mod.shortName(scratch, chosen_index);
         try used.record(semantic, chosen, scope);
         if (std.mem.eql(u8, chosen, candidate.original)) continue;
         const name_string = try tree.addString(chosen);
@@ -14135,7 +14155,7 @@ fn emitChunk(chunk_index: usize) BuildError!EmitResult {
             if (ctx.minify) {
                 const start = profile.begin();
                 defer profile.end(.minify_compress, start);
-                minify_mod.compress(alloc(), tree) catch |err|
+                minify_mod.compress(bump.scratchReset(), tree) catch |err|
                     return oom(err);
             }
             const result = generateCode(tree, .{
@@ -15051,6 +15071,8 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
             .chunks = bump_stats.chunks,
             .bucket_bytes = bump_stats.bucket_bytes,
             .bucket_calls = bump_stats.bucket_calls,
+            .slack_bytes = bump_stats.slack_bytes,
+            .resize_bytes = bump_stats.resize_bytes,
         });
         profile.print(nodes.items.len, chunks.items.len, workerCount());
     }
@@ -15073,6 +15095,7 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
     const graph_result = loadEntryModules();
     stopDiscovery();
     profile.end(.graph_load, graph_start);
+    memSnapshot("graph_load");
     try graph_result;
     // Export indexes before validation/shake: resolveExport
     // otherwise scans barrel exports per import.
@@ -15092,6 +15115,7 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
         // early indexes are stale. Rebuilt after manifest gen.
         export_indexes = &.{};
     }
+    memSnapshot("shake");
     {
         const start = profile.begin();
         defer profile.end(.chunk, start);
@@ -15110,6 +15134,7 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
         try generateManifestModules();
     }
     try buildExportIndexes();
+    memSnapshot("chunk");
     chunk_names = try alloc().alloc(*ChunkNames, chunks.items.len);
     {
         const start = profile.begin();
@@ -15135,6 +15160,7 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
         try computeFacades();
     }
 
+    memSnapshot("assign_names");
     const emit_results = try alloc().alloc(EmitResult, chunks.items.len);
     {
         const start = profile.begin();
@@ -15183,6 +15209,7 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
         };
         try parallelFor(flat.items.len, WriteCtx{ .files = flat.items }, WriteCtx.run);
     }
+    memSnapshot("emit");
     const manifest_start = profile.begin();
     defer profile.end(.manifest_json, manifest_start);
 
