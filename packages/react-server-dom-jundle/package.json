@@ -9,9 +9,12 @@
   "exports": {
     "./client": {
       "types": "./dist/client.browser.d.ts",
-      "browser": "./dist/client.browser.js",
+      "workerd": "./dist/client.edge.js",
+      "worker": "./dist/client.edge.js",
+      "edge-light": "./dist/client.edge.js",
       "edge": "./dist/client.edge.js",
       "node": "./dist/client.node.js",
+      "browser": "./dist/client.browser.js",
       "default": "./dist/client.browser.js"
     },
     "./client.browser": {
@@ -28,9 +31,12 @@
     },
     "./server": {
       "types": "./dist/server.edge.d.ts",
-      "browser": "./dist/server.browser.js",
+      "workerd": "./dist/server.edge.js",
+      "worker": "./dist/server.edge.js",
+      "edge-light": "./dist/server.edge.js",
       "edge": "./dist/server.edge.js",
       "node": "./dist/server.node.js",
+      "browser": "./dist/server.browser.js",
       "default": "./dist/server.browser.js"
     },
     "./server.browser": {
@@ -47,9 +53,12 @@
     },
     "./prerender": {
       "types": "./dist/prerender.edge.d.ts",
-      "browser": "./dist/prerender.browser.js",
+      "workerd": "./dist/prerender.edge.js",
+      "worker": "./dist/prerender.edge.js",
+      "edge-light": "./dist/prerender.edge.js",
       "edge": "./dist/prerender.edge.js",
       "node": "./dist/prerender.node.js",
+      "browser": "./dist/prerender.browser.js",
       "default": "./dist/prerender.browser.js"
     },
     "./prerender.browser": {

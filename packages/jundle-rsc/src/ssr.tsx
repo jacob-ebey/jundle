@@ -1,3 +1,4 @@
+import "./async-local-storage.ts";
 import "client-only";
 
 import { use } from "react";

@@ -1,0 +1,38 @@
+{
+  "name": "template-react-cloudflare",
+  "private": true,
+  "type": "module",
+  "imports": {
+    "#components/*.ts": "./src/components/*.ts",
+    "#components/*.tsx": "./src/components/*.tsx"
+  },
+  "scripts": {
+    "analyze": "jundle analyze dist/report.json",
+    "build": "jundle --report dist/report.json && tsc",
+    "deploy": "jundle && wrangler deploy",
+    "dev": "jundle dev",
+    "preview": "wrangler dev"
+  },
+  "dependencies": {
+    "remix": "catalog:"
+  },
+  "devDependencies": {
+    "@jundle/cloudflare": "workspace:*",
+    "@jundle/rsc": "workspace:*",
+    "@jundle/tailwindcss": "workspace:*",
+    "@tsconfig/node-ts": "catalog:",
+    "@tsconfig/node26": "catalog:",
+    "@types/node": "catalog:",
+    "@types/react": "catalog:",
+    "@types/react-dom": "catalog:",
+    "client-only": "catalog:",
+    "jundle": "workspace:*",
+    "react": "catalog:",
+    "react-dom": "catalog:",
+    "react-server-dom-jundle": "catalog:",
+    "rsc-html-stream": "catalog:",
+    "server-only": "catalog:",
+    "typescript": "catalog:",
+    "wrangler": "catalog:"
+  }
+}

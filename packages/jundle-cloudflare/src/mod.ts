@@ -2394,8 +2394,27 @@ async function writeOutputConfigs(
     }
     // jundle already bundled: wrangler uploads the built
     // modules as-is, discovering chunk imports beside main.
+    // find_additional_modules only collects files matching
+    // `rules`, and renames them with a content hash unless
+    // file names are preserved — either way the entry's
+    // relative chunk imports would not resolve in workerd,
+    // so the output config declares the built JS modules
+    // explicitly. User rules for other module types are
+    // kept; an existing ESModule rule is left alone.
     output.no_bundle = true;
     output.find_additional_modules = true;
+    output.preserve_file_names = true;
+    const rules = Array.isArray(output.rules) ? [...(output.rules as unknown[])] : [];
+    const hasEsModuleRule = rules.some(
+      (rule) =>
+        rule !== null &&
+        typeof rule === "object" &&
+        (rule as Record<string, unknown>).type === "ESModule",
+    );
+    if (!hasEsModuleRule) {
+      rules.push({ type: "ESModule", globs: ["**/*.js"] });
+    }
+    output.rules = rules;
     if (prepared.uploadSourceMaps !== undefined) {
       output.upload_source_maps = prepared.uploadSourceMaps;
     }

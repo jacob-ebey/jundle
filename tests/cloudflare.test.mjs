@@ -1309,6 +1309,13 @@ test("watch mode rebuilds on wrangler config edits", async (t) => {
   // output config points at a built chunk that exists.
   const outputConfig = JSON.parse(fs.readFileSync(path.join(root, "dist/wrangler.json"), "utf8"));
   assert.ok(fs.existsSync(path.join(root, "dist", outputConfig.main)));
+  // Built chunk imports beside main resolve under wrangler:
+  // additional modules are collected by rule and keep their
+  // file names.
+  assert.equal(outputConfig.no_bundle, true);
+  assert.equal(outputConfig.find_additional_modules, true);
+  assert.equal(outputConfig.preserve_file_names, true);
+  assert.deepEqual(outputConfig.rules, [{ type: "ESModule", globs: ["**/*.js"] }]);
   // The deploy redirect beside the input config names the
   // generated config, relative to the redirect file.
   assert.deepEqual(
