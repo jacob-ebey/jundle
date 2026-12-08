@@ -11,7 +11,6 @@ export default defineConfig({
   serverBundle: "node",
   bundles: {
     browser: {
-      platform: "browser",
       graph: {
         resolution: {
           context: "svelte-client",
@@ -19,7 +18,6 @@ export default defineConfig({
       },
     },
     node: {
-      platform: "node",
       entries: ["./src/router-hono.ts", "./src/router-remix.ts"],
       graph: {
         resolution: {

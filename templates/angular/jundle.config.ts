@@ -10,11 +10,8 @@ export default defineConfig({
   clientBundle: "browser",
   serverBundle: "node",
   bundles: {
-    browser: {
-      platform: "browser",
-    },
+    browser: {},
     node: {
-      platform: "node",
       entries: ["./src/router-hono.ts", "./src/router-remix.ts"],
       graph: {
         resolution: {

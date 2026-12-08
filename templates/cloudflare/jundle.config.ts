@@ -5,9 +5,7 @@ export default defineConfig({
   clientBundle: "browser",
   serverBundle: "worker",
   bundles: {
-    browser: {
-      platform: "browser",
-    },
+    browser: {},
     worker: {},
   },
   plugins: [cloudflare({ bundles: { worker: true } })],
