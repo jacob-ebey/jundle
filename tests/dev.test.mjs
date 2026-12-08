@@ -63,10 +63,10 @@ test("dev serves modules individually and dispatches to the node runner", async 
   assert.equal(await page.text(), "hello /hello");
 
   const client = server.service.graph.modules.find((m) => m.file === "src/client.js");
-  const code = await (
-    await fetch(`${server.url}/__jundle/module/${encodeURIComponent(client.id)}`)
-  ).text();
-  assert.ok(code.includes("/__jundle/module/"), "imports rewritten to module URLs");
+  assert.equal(server.service.moduleUrl(client.id), "/@browser/src/client.js?v=1");
+  const code = await (await fetch(`${server.url}/@browser/src/client.js?v=1`)).text();
+  assert.ok(code.includes('"/@browser/src/msg.js?v=1"'), "imports rewritten to module URLs");
+  assert.ok(!code.includes("%2F") && !code.includes("%3A"), "no encoded canonical ids");
   assert.ok(!code.includes("modulepreload"), "no preloads in dev");
 });
 
@@ -272,7 +272,7 @@ test("unchanged browser module URLs stay stable across generations", async (t) =
   t.after(() => server.close());
   const client = server.service.graph.modules.find((m) => m.file === "src/client.js");
   const before = server.service.finalize(await server.service.moduleCode(client.id), "browser");
-  const urlBefore = before.match(/\/__jundle\/module\/[^"]+msg[^"]*/)?.[0];
+  const urlBefore = before.match(/\/@browser\/src\/msg\.js\?v=\d+/)?.[0];
   assert.ok(urlBefore, "client imports msg by dev module URL");
 
   // Act: a server-only edit creates a new generation.
@@ -283,7 +283,7 @@ test("unchanged browser module URLs stay stable across generations", async (t) =
   );
   await server.service.invalidate([path.join(root, "src/server.js")]);
   const after = server.service.finalize(await server.service.moduleCode(client.id), "browser");
-  const urlAfter = after.match(/\/__jundle\/module\/[^"]+msg[^"]*/)?.[0];
+  const urlAfter = after.match(/\/@browser\/src\/msg\.js\?v=\d+/)?.[0];
 
   // Assert: identity is version-only, so an unchanged module
   // keeps its browser identity (and React state) across a
@@ -359,7 +359,10 @@ test("broken edit keeps the last good generation serving and fixing it recovers"
   // Assert: the invalidation reports and broadcasts an error
   // update, and the last good generation keeps serving.
   assert.equal(broken.type, "error");
-  assert.ok(broadcasts.some((update) => update.type === "error"), "error update broadcast");
+  assert.ok(
+    broadcasts.some((update) => update.type === "error"),
+    "error update broadcast",
+  );
   assert.equal(await (await fetch(`${server.url}/`)).text(), "hello /");
 
   // Act: fix the module and invalidate again.
@@ -393,14 +396,25 @@ test("old-generation asset and CSS requests serve after invalidation; a pin hold
   const assetUrl = await (await fetch(`${server.url}/`)).text();
   // Dev asset URLs are stable: source path, no fingerprint,
   // no generation query.
-  assert.equal(assetUrl, "/__jundle/asset/src/logo.png");
+  assert.equal(assetUrl, "/@browser/src/logo.png");
   const oldAssetUrl = `${assetUrl}?g=1`;
   const client = server.service.graph.modules.find((m) => m.file === "src/client.js");
-  await server.service.moduleCode(client.id);
+  const clientCode = server.service.finalize(await server.service.moduleCode(client.id), "browser");
+  // The plain CSS path is the stylesheet; its JS stub is
+  // the same path with &import. The url-variant module
+  // carries its variant as ?type=.
+  assert.ok(clientCode.includes('"/@browser/src/styles.css?v=1&import"'), clientCode);
+  assert.ok(clientCode.includes('"/@browser/src/logo.png?v=1&type=url:browser"'), clientCode);
   const css = server.service.graph.modules.find((m) => m.css);
   assert.ok(css, "css module discovered");
-  const oldCssUrl = `/__jundle/css/${encodeURIComponent(css.id)}?v=1&g=1`;
+  const oldCssUrl = "/@browser/src/styles.css?v=1&g=1";
   assert.match(await (await fetch(`${server.url}${oldCssUrl}`)).text(), /red/);
+  // Pin generation 1 now: the file watcher may invalidate
+  // again after the manual invalidation below, and two
+  // generations later generation 1 is legitimately gone
+  // unless pinned.
+  const pin = server.service.pinGeneration(1);
+  assert.equal(pin.generation, 1);
 
   // Act: change the asset and stylesheet, then invalidate.
   fs.writeFileSync(path.join(root, "src/logo.png"), "LOGO-V2");
@@ -420,15 +434,10 @@ test("old-generation asset and CSS requests serve after invalidation; a pin hold
   assert.match(await oldCss.text(), /red/);
   const newAssetUrl = await (await fetch(`${server.url}/`)).text();
   assert.equal(await (await fetch(`${server.url}${newAssetUrl}`)).text(), "LOGO-V2");
-  assert.match(
-    await (await fetch(`${server.url}/__jundle/css/${encodeURIComponent(css.id)}`)).text(),
-    /blue/,
-  );
+  assert.match(await (await fetch(`${server.url}/@browser/src/styles.css`)).text(), /blue/);
 
-  // Act: pin the old generation explicitly, then invalidate
-  // again so it falls out of retention.
-  const pin = server.service.pinGeneration(1);
-  assert.equal(pin.generation, 1);
+  // Act: invalidate again so the pinned generation falls
+  // out of retention.
   fs.writeFileSync(path.join(root, "src/msg.js"), 'export const msg = "later";\n');
   await server.service.invalidate([path.join(root, "src/msg.js")]);
 
@@ -451,8 +460,7 @@ test("plugin source maps compose into the dev module map", async (t) => {
   // Arrange: msg sits on original line 6 (0-based 5); the
   // plugin emits it on generated line 0 with a map saying so
   // (AAKA = generated col 0, source 0, original line 5, col 0).
-  const original =
-    "// one\n// two\n// three\n// four\n// five\n" + 'export const msg = "hello";\n';
+  const original = "// one\n// two\n// three\n// four\n// five\n" + 'export const msg = "hello";\n';
   const plugin = {
     name: "compact",
     transform(_type, content, id) {
@@ -477,14 +485,9 @@ test("plugin source maps compose into the dev module map", async (t) => {
   t.after(() => server.close());
   const client = server.service.graph.modules.find((m) => m.file === "src/client.js");
   await server.service.moduleCode(client.id);
-  const msg = server.service.graph.modules.find(
-    (m) => m.file === "src/msg.js" && m.bundle === "browser",
-  );
 
   // Act: fetch the served module and decode its inline map.
-  const body = await (
-    await fetch(`${server.url}/__jundle/module/${encodeURIComponent(msg.id)}`)
-  ).text();
+  const body = await (await fetch(`${server.url}/@browser/src/msg.js`)).text();
   const encoded = body.match(/sourceMappingURL=data:application\/json;base64,(\S+)/)?.[1];
   assert.ok(encoded, "inline source map served");
   const map = JSON.parse(Buffer.from(encoded, "base64").toString());
@@ -595,11 +598,13 @@ test("shallow startup transforms nothing until modules are requested", async (t)
 
   // Assert: load resolves entry placeholders only.
   assert.deepEqual(transformed, []);
-  assert.ok(server.service.graph.modules.every((m) => !m.loaded), "entries are placeholders");
+  assert.ok(
+    server.service.graph.modules.every((m) => !m.loaded),
+    "entries are placeholders",
+  );
 
   // Act: request the client module.
-  const client = server.service.graph.modules.find((m) => m.file === "src/client.js");
-  await fetch(`${server.url}/__jundle/module/${encodeURIComponent(client.id)}`);
+  await fetch(`${server.url}/@browser/src/client.js`);
 
   // Assert: the client and its direct dependency transform
   // (the dependency is loaded to link the client's edges),
@@ -610,8 +615,7 @@ test("shallow startup transforms nothing until modules are requested", async (t)
   assert.equal(b.loaded, false);
 
   // Act: request a.js.
-  const a = server.service.graph.modules.find((m) => m.file === "src/a.js");
-  await fetch(`${server.url}/__jundle/module/${encodeURIComponent(a.id)}`);
+  await fetch(`${server.url}/@browser/src/a.js`);
 
   // Assert: only now does b transform.
   assert.ok(transformed.includes("b.js"));
@@ -620,10 +624,7 @@ test("shallow startup transforms nothing until modules are requested", async (t)
 test("CLI dev restarts on config change", async (t) => {
   // Arrange: the served message comes from a config define,
   // so only a session restart can change it.
-  const runnerUrl = new URL(
-    "../packages/jundle/dist/node/node-runner.js",
-    import.meta.url,
-  ).href;
+  const runnerUrl = new URL("../packages/jundle/dist/node/node-runner.js", import.meta.url).href;
   const configText = (msg) =>
     `import { nodeRunner } from ${JSON.stringify(runnerUrl)};\n` +
     "export default {\n" +
@@ -649,8 +650,7 @@ test("CLI dev restarts on config change", async (t) => {
   let stderr = "";
   child.stdout.on("data", (chunk) => (stdout += chunk));
   child.stderr.on("data", (chunk) => (stderr += chunk));
-  const listeningUrls = () =>
-    [...stdout.matchAll(/listening at (\S+)/g)].map((match) => match[1]);
+  const listeningUrls = () => [...stdout.matchAll(/listening at (\S+)/g)].map((match) => match[1]);
   const waitFor = async (read, label) => {
     const deadline = Date.now() + 15000;
     while (Date.now() < deadline) {
@@ -710,7 +710,7 @@ test("HMR accept callbacks do not accumulate across module re-evaluations", asyn
     "let clientModule;",
     "async function importModuleDynamically(specifier) {",
     "  if (cache.has(specifier)) return cache.get(specifier);",
-    '  const id = decodeURIComponent(specifier.split("/__jundle/module/")[1].split("?")[0]);',
+    '  const id = specifier.split("/")[2].split("?")[0];',
     '  const version = Number(new URL(specifier, "http://localhost").searchParams.get("v"));',
     '  if (id === "mod") {',
     "    clientModule.namespace.createHotContext(id).accept((mod) =>",
@@ -727,8 +727,12 @@ test("HMR accept callbacks do not accumulate across module re-evaluations", asyn
     "clientModule = new vm.SourceTextModule(clientCode, { context, importModuleDynamically });",
     'await clientModule.link(() => { throw new Error("no deps"); });',
     "await clientModule.evaluate();",
+    // The server sends the pretty module/CSS URLs with
+    // each update; the client imports/swaps exactly those.
     "const update = (id, acceptedId, version) => wsHandler({ data: JSON.stringify(",
-    '  { type: "update", updates: [{ id, acceptedId, version }] }) });',
+    "  { type: 'update', updates: [{ id, acceptedId, version,",
+    "    url: '/@browser/' + acceptedId + '?v=' + version,",
+    "    cssUrl: '/@browser/' + id + '?v=' + version }] }) });",
     // mod v1 evaluates and self-accepts.
     'clientModule.namespace.createHotContext("mod").accept((mod) =>',
     '  calls.push("mod-v1-cb:" + mod.value));',
@@ -742,7 +746,7 @@ test("HMR accept callbacks do not accumulate across module re-evaluations", asyn
     "}, { context });",
     'await parentModule.link(() => { throw new Error("no deps"); });',
     "await parentModule.evaluate();",
-    'cache.set("/__jundle/module/parent?v=1", parentModule);',
+    'cache.set("/@browser/parent?v=1", parentModule);',
     'clientModule.namespace.createHotContext("parent").accept("dep", (mod) =>',
     '  calls.push("parent-cb:" + mod.value));',
     'await update("dep", "parent", 1);',
@@ -790,7 +794,7 @@ test("dev assets use stable URLs with ETag revalidation", async (t) => {
 
   // Assert: no fingerprint or generation in the URL, a
   // strong ETag, and revalidation cache control.
-  assert.equal(assetUrl, "/__jundle/asset/src/logo.png");
+  assert.equal(assetUrl, "/@browser/src/logo.png");
   assert.equal(first.status, 200);
   assert.equal(await first.text(), "LOGO-V1");
   const etag = first.headers.get("etag");
@@ -883,10 +887,7 @@ test("style-only edit of a component updates only its derived CSS module", async
   assert.equal(update.type, "update");
   assert.deepEqual(update.updates, [{ id: css.id, acceptedId: css.id, version: cssVersion + 1 }]);
   assert.equal(server.service.version(widget.id), widgetVersion);
-  assert.match(
-    await (await fetch(`${server.url}/__jundle/css/${encodeURIComponent(css.id)}`)).text(),
-    /blue/,
-  );
+  assert.match(await (await fetch(`${server.url}${server.service.cssUrl(css.id)}`)).text(), /blue/);
 });
 
 test("editing an external stylesheet updates only the CSS module", async (t) => {
@@ -903,10 +904,7 @@ test("editing an external stylesheet updates only the CSS module", async (t) => 
   await server.service.moduleCode(client.id);
   const css = server.service.graph.modules.find((m) => m.css);
   assert.ok(css, "css module discovered");
-  assert.match(
-    await (await fetch(`${server.url}/__jundle/css/${encodeURIComponent(css.id)}`)).text(),
-    /red/,
-  );
+  assert.match(await (await fetch(`${server.url}${server.service.cssUrl(css.id)}`)).text(), /red/);
   const clientVersion = server.service.version(client.id);
   const cssVersion = server.service.version(css.id);
 
@@ -919,10 +917,7 @@ test("editing an external stylesheet updates only the CSS module", async (t) => 
   assert.equal(update.type, "update");
   assert.deepEqual(update.updates, [{ id: css.id, acceptedId: css.id, version: cssVersion + 1 }]);
   assert.equal(server.service.version(client.id), clientVersion);
-  assert.match(
-    await (await fetch(`${server.url}/__jundle/css/${encodeURIComponent(css.id)}`)).text(),
-    /blue/,
-  );
+  assert.match(await (await fetch(`${server.url}${server.service.cssUrl(css.id)}`)).text(), /blue/);
 });
 
 test("server edit after client HMR edit/restore cycles still reloads with new content", async (t) => {
@@ -954,10 +949,7 @@ test("server edit after client HMR edit/restore cycles still reloads with new co
     const restore = await server.service.invalidate([path.join(root, "src/client.js")]);
     assert.equal(restore.type, "update", `client restore ${cycle} is an HMR update`);
   }
-  fs.writeFileSync(
-    path.join(root, "src/server-msg.js"),
-    'export const serverMsg = "server-v2";\n',
-  );
+  fs.writeFileSync(path.join(root, "src/server-msg.js"), 'export const serverMsg = "server-v2";\n');
   const serverEdit = await server.service.invalidate([path.join(root, "src/server-msg.js")]);
 
   // Assert: the server edit still produces a full reload
@@ -1004,4 +996,202 @@ test("angular HMR boundary fingerprint ignores template edits, catches logic edi
   fs.writeFileSync(counter, source("Total", 100)); // method body
   plugin.watchChange(counter);
   assert.notEqual(fingerprint(), initial);
+});
+
+test("dev URLs are workspace-relative for outside-root dependencies, with ETag revalidation", async (t) => {
+  // Arrange: a pnpm workspace; the app root is templates-like
+  // app/, the dependency lives in packages/ outside the root.
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "jundle-dev-ws-"));
+  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+  const write = (file, contents) => {
+    const dest = path.join(workspace, file);
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.writeFileSync(dest, contents);
+  };
+  write("pnpm-workspace.yaml", "packages:\n  - app\n  - packages/*\n");
+  write("package.json", '{"type":"module"}');
+  write("app/package.json", '{"type":"module"}');
+  write("packages/dep/package.json", '{"name":"dep","type":"module","exports":{".":"./index.js"}}');
+  write("packages/dep/index.js", 'export const dep = "from-packages";\n');
+  write(
+    "app/src/client.js",
+    'import { dep } from "../../packages/dep/index.js";\nconsole.log(dep);\n',
+  );
+  write("app/src/server.js", "export default { fetch() { return new Response('ok'); } };\n");
+  const server = await dev(config(path.join(workspace, "app")), { port: 0 });
+  t.after(() => server.close());
+
+  // Act: fetch the client by its workspace-relative URL.
+  const clientResponse = await fetch(`${server.url}/@browser/app/src/client.js?v=1`);
+  const clientCode = await clientResponse.text();
+
+  // Assert: the outside-root dependency is named from the
+  // workspace root, with no encoded canonical id and no dot
+  // segments, and it loads through that URL.
+  assert.equal(clientResponse.status, 200);
+  assert.ok(
+    clientCode.includes('"/@browser/packages/dep/index.js?v=1"'),
+    `dependency URL is workspace-relative: ${clientCode}`,
+  );
+  assert.ok(!clientCode.includes("%2F") && !clientCode.includes("%3A"), "no %2F/%3A encoding");
+  assert.ok(!clientCode.includes(".."), "no dot segments");
+  const depResponse = await fetch(`${server.url}/@browser/packages/dep/index.js?v=1`);
+  assert.equal(depResponse.status, 200);
+  assert.match(await depResponse.text(), /from-packages/);
+
+  // Assert: ETag revalidation answers 304 with no body.
+  const etag = depResponse.headers.get("etag");
+  assert.match(etag, /^"[0-9a-f]{64}"$/);
+  const revalidated = await fetch(`${server.url}/@browser/packages/dep/index.js?v=1`, {
+    headers: { "if-none-match": etag },
+  });
+  assert.equal(revalidated.status, 304);
+  assert.equal(await revalidated.text(), "");
+});
+
+test("dev URLs use @fs for files outside the workspace", async (t) => {
+  // Arrange: a dependency outside the project root, which
+  // is its own workspace (no marker above it).
+  const root = makeProject(t, basicFiles);
+  const outside = path.join(os.tmpdir(), `jundle-dev-outside-${process.pid}-${Date.now()}.mjs`);
+  t.after(() => fs.rmSync(outside, { force: true }));
+  fs.writeFileSync(outside, 'export const outside = "outside";\n');
+  const specifier = `../../${path.basename(outside)}`;
+  fs.writeFileSync(
+    path.join(root, "src/client.js"),
+    `import { outside } from ${JSON.stringify(specifier)};\nconsole.log(outside);\n`,
+  );
+  const server = await dev(config(root), { port: 0 });
+  t.after(() => server.close());
+
+  // Act
+  const clientCode = await (await fetch(`${server.url}/@browser/src/client.js`)).text();
+  const expected = `/@browser/@fs${fs.realpathSync(outside)}?v=1`;
+
+  // Assert: @fs form, no dot segments, and it loads.
+  assert.ok(clientCode.includes(JSON.stringify(expected)), `expected ${expected} in ${clientCode}`);
+  const response = await fetch(`${server.url}${expected}`);
+  assert.equal(response.status, 200);
+  assert.match(await response.text(), /outside/);
+});
+
+test("context segment disambiguates multiple copies of one file", async (t) => {
+  // Arrange: the same file built in the root environment
+  // and the alt environment of one bundle.
+  const root = makeProject(t, {
+    ...basicFiles,
+    "src/shared.js": 'export const shared = "shared";\n',
+    "src/client.js":
+      'import { shared } from "./shared.js";\n' +
+      'import { shared as altShared } from "./shared.js" with { env: "alt" };\n' +
+      "console.log(shared, altShared);\n",
+  });
+  const cfg = config(root);
+  cfg.bundles.browser.graph = { environments: { alt: {} } };
+  const server = await dev(cfg, { port: 0 });
+  t.after(() => server.close());
+  const client = server.service.graph.modules.find((m) => m.file === "src/client.js");
+  await server.service.moduleCode(client.id);
+  const copies = server.service.graph.modules.filter((m) => m.file === "src/shared.js");
+  assert.equal(copies.length, 2, "both copies discovered");
+
+  // Act: finalize the client (both copies known, so the
+  // alt copy carries its context segment) and fetch both.
+  const code = server.service.finalize(await server.service.moduleCode(client.id), "browser");
+  assert.ok(code.includes('"/@browser/src/shared.js?v=1"'), `root copy plain: ${code}`);
+  assert.ok(code.includes('"/@browser/alt/src/shared.js?v=1"'), `alt copy contextual: ${code}`);
+  const rootCopy = await (await fetch(`${server.url}/@browser/src/shared.js?v=1`)).text();
+  const altCopy = await (await fetch(`${server.url}/@browser/alt/src/shared.js?v=1`)).text();
+
+  // Assert: each URL round-trips to its exact canonical id
+  // (the hot-context preamble names it).
+  assert.ok(rootCopy.includes('createHotContext("browser::src/shared.js")'), rootCopy);
+  assert.ok(altCopy.includes('createHotContext("browser:alt::src/shared.js")'), altCopy);
+});
+
+test("virtual ids load through readable @virtual URLs", async (t) => {
+  // Arrange: a jundle: scheme id, another scheme id, and a
+  // \0-prefixed id, all plugin-provided.
+  const plugin = {
+    name: "virtuals",
+    resolve(request) {
+      if (
+        request === "jundle:react-refresh-runtime" ||
+        request === "virtual:thing" ||
+        request === "\0secret"
+      ) {
+        return { external: false, id: request, moduleType: "module" };
+      }
+      return null;
+    },
+    load(id) {
+      if (id === "jundle:react-refresh-runtime")
+        return { content: 'export default "runtime";\n', moduleType: "module" };
+      if (id === "virtual:thing")
+        return { content: 'export const thing = "thing";\n', moduleType: "module" };
+      if (id === "\0secret")
+        return { content: 'export const secret = "secret";\n', moduleType: "module" };
+      return null;
+    },
+  };
+  const root = makeProject(t, {
+    ...basicFiles,
+    "src/client.js":
+      'import runtime from "jundle:react-refresh-runtime";\n' +
+      'import { thing } from "virtual:thing";\n' +
+      'import { secret } from "\\u0000secret";\n' +
+      "console.log(runtime, thing, secret);\n",
+  });
+  const cfg = config(root);
+  cfg.plugins = [nodeRunner({ bundles: ["node"] }), plugin];
+  const server = await dev(cfg, { port: 0 });
+  t.after(() => server.close());
+  const client = server.service.graph.modules.find((m) => m.file === "src/client.js");
+  const code = server.service.finalize(await server.service.moduleCode(client.id), "browser");
+
+  // Assert: readable mappings, and each loads.
+  for (const [url, marker] of [
+    ["/@browser/@virtual/react-refresh-runtime?v=1", "runtime"],
+    ["/@browser/@virtual/virtual/thing?v=1", "thing"],
+    ["/@browser/@virtual/@0/secret?v=1", "secret"],
+  ]) {
+    assert.ok(code.includes(JSON.stringify(url)), `expected ${url} in ${code}`);
+    const response = await fetch(`${server.url}${url}`);
+    assert.equal(response.status, 200, url);
+    assert.match(await response.text(), new RegExp(marker));
+  }
+});
+
+test("HMR update loads the new module version through its dev URL", async (t) => {
+  // Arrange: a self-accepting client module.
+  const root = makeProject(t, {
+    ...basicFiles,
+    "src/client.js":
+      'import { msg } from "./msg.js";\nconsole.log(msg);\nif (import.meta.hot) import.meta.hot.accept();\n',
+  });
+  const server = await dev(config(root), { port: 0 });
+  t.after(() => server.close());
+  const before = await fetch(`${server.url}/@browser/src/client.js?v=1`);
+  assert.equal(before.status, 200);
+  await before.text();
+
+  // Act: edit and invalidate.
+  fs.writeFileSync(
+    path.join(root, "src/client.js"),
+    'import { msg } from "./msg.js";\nconsole.log(msg + "!");\nif (import.meta.hot) import.meta.hot.accept();\n',
+  );
+  const update = await server.service.invalidate([path.join(root, "src/client.js")]);
+
+  // Assert: the update names the accepted module at its new
+  // version, and that version's URL serves the new code.
+  assert.equal(update.type, "update");
+  const entry = update.updates.find((u) => u.acceptedId === "browser::src/client.js");
+  assert.ok(entry, "client update present");
+  assert.equal(
+    server.service.moduleUrl(entry.acceptedId),
+    `/@browser/src/client.js?v=${entry.version}`,
+  );
+  const after = await fetch(`${server.url}/@browser/src/client.js?v=${entry.version}`);
+  assert.equal(after.status, 200);
+  assert.match(await after.text(), /msg \+ "!"/);
 });

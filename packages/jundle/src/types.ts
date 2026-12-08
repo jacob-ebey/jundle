@@ -214,16 +214,34 @@ export type DevModule = {
   dependencies: string[];
 };
 
+/** HMR update computed after a dev invalidation. */
+export type DevHmrUpdate =
+  | { type: "update"; updates: { id: string; acceptedId: string; version: number }[] }
+  | { type: "full-reload" }
+  | { type: "error"; error: string };
+
 /**
  * The service runner plugins use to fetch transformed modules
  * on request. No dependency pre-bundling: every resolved file,
  * including node_modules files, is its own module with a stable
  * identity, so discovering a new subpath import never
  * invalidates existing modules.
+ *
+ * Generations: every edit starts a new generation (a fresh
+ * core session). The current generation and the one it
+ * superseded stay alive unpinned; older generations live only
+ * while pinned by in-flight work. Runner plugins pin the
+ * generation a request binds to, serve that generation's
+ * module code for the request's whole lifetime, and dispose
+ * per-generation runtime state from `onDisposeGeneration`,
+ * which fires once a generation is neither current, retained,
+ * nor pinned.
  */
 export type DevModuleService = {
   root: string;
   config: JundleConfig;
+  /** The current generation id. */
+  readonly generation: number;
   /** Transform one module for a bundle/environment. */
   transform(
     bundle: string,
@@ -237,9 +255,51 @@ export type DevModuleService = {
     environment: string | undefined,
     specifier: string,
     importer: string,
+    generation?: number,
   ): Promise<{ id: string; external: boolean }>;
   /** Subscribe to file invalidations (absolute paths). */
   onInvalidate(listener: (files: string[]) => void): void;
+  /**
+   * Pin a generation for in-flight work: the current one by
+   * default, or a specific retained generation by id. The
+   * generation stays alive until every pin drains. Pinning a
+   * generation that is already gone is a loud error, never a
+   * silent fall-back to the current generation.
+   */
+  pinGeneration(generation?: number): { generation: number; release: () => void };
+  /**
+   * Canonical id for an entry (request string or EntryConfig),
+   * transforming that entry shallowly in the given generation.
+   */
+  entryId(
+    bundle: string,
+    environment: string | undefined,
+    entry: string | EntryConfig,
+    generation?: number,
+  ): Promise<string>;
+  /** Graph metadata for a discovered module, if known. */
+  module(id: string, generation?: number): DevGraph["modules"][number] | undefined;
+  /**
+   * Emitted code for one module with tokenized import
+   * specifiers, transforming it shallowly on first request.
+   */
+  moduleCode(id: string, generation?: number): Promise<DevModuleCode>;
+  /**
+   * Finalize tokenized code for a consumer: browser module
+   * URLs, or runner canonical ids (externals keep their exact
+   * specifier either way).
+   */
+  finalize(code: DevModuleCode, consumer: "browser" | "runner", generation?: number): string;
+  /** Content version of a module; bumps when its code changes. */
+  version(id: string): number;
+  /** Subscribe to HMR updates (a new generation becoming current). */
+  onUpdate(listener: (update: DevHmrUpdate) => void): void;
+  /**
+   * Subscribe to generation disposal: the generation is gone
+   * (not current, not retained, no pins left) and `ids` are
+   * the module ids it knew.
+   */
+  onDisposeGeneration(listener: (generation: number, ids: string[]) => void): void;
 };
 
 /**
@@ -437,12 +497,46 @@ export type JundlePlugin = {
   /** Register module runners for configured bundles (dev only). */
   createRunners?: CreateRunnersHook;
   /**
+   * A bundle build finished and its output is on disk: the
+   * manifest describes every bundle's chunks and output
+   * directory, and `config` is the resolved config (after
+   * config hooks, root canonicalized). Runs after every
+   * successful `build()` and every watch rebuild, in plugin
+   * order; a throwing hook fails the build. This is where a
+   * plugin writes generated files derived from the build
+   * output (e.g. a deploy config pointing at the built entry
+   * chunk). Not called in dev, which serves modules on
+   * request instead of building.
+   */
+  buildEnd?: (result: { manifest: BuildManifest }, config: JundleConfig) => void | Promise<void>;
+  /**
    * A watched file changed (absolute path). Plugin state that
    * depends on files outside transform results should
    * invalidate here; declared transform dependencies are
    * invalidated automatically.
    */
   watchChange?: (id: string) => void | Promise<void>;
+  /**
+   * Files and directories outside the module graph whose
+   * changes must invalidate dev/watch (a plugin's own config
+   * files, env files, ...). Paths are absolute or relative to
+   * the config root; files need not exist yet (creation is
+   * watched through the parent directory), directories are
+   * watched recursively. Called with the config (root
+   * canonicalized) when watching starts and again after every
+   * invalidation/rebuild, so the set may change as config
+   * files appear or move. A throwing hook is logged loudly
+   * and contributes no paths that round.
+   */
+  watchFiles?: (
+    config: JundleConfig,
+  ) => WatchFilesResult | null | undefined | Promise<WatchFilesResult | null | undefined>;
+};
+
+/** Extra watch paths declared by a plugin's `watchFiles` hook. */
+export type WatchFilesResult = {
+  files?: string[];
+  dirs?: string[];
 };
 
 export type ModuleType =
@@ -473,15 +567,17 @@ export type LoadResult = {
 };
 
 /** A version 3 source map, as an object or JSON string. */
-export type SourceMap = string | {
-  version: 3;
-  file?: string;
-  sourceRoot?: string | null;
-  sources: string[];
-  sourcesContent?: (string | null)[];
-  names: string[];
-  mappings: string;
-};
+export type SourceMap =
+  | string
+  | {
+      version: 3;
+      file?: string;
+      sourceRoot?: string | null;
+      sources: string[];
+      sourcesContent?: (string | null)[];
+      names: string[];
+      mappings: string;
+    };
 
 export type TransformResult = {
   /**

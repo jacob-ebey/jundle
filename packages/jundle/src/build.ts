@@ -451,15 +451,10 @@ export async function serializeConfig(
     pluginHooks: {
       resolve: plugins.some(
         (p) =>
-          (p.name !== "jundle:cjs-to-esm" &&
-            (opts?.dev || p.name !== "jundle:react")) &&
-          p.resolve,
+          p.name !== "jundle:cjs-to-esm" && (opts?.dev || p.name !== "jundle:react") && p.resolve,
       ),
       load: plugins.some(
-        (p) =>
-          p.name !== "jundle:cjs-to-esm" &&
-          (opts?.dev || p.name !== "jundle:react") &&
-          p.load,
+        (p) => p.name !== "jundle:cjs-to-esm" && (opts?.dev || p.name !== "jundle:react") && p.load,
       ),
       transform: plugins.some(
         (p) =>
@@ -486,6 +481,43 @@ export async function serializeConfig(
     })),
   });
   return { json, plugins, root, resolved };
+}
+
+/**
+ * Collect plugin-declared watch paths (`watchFiles` hooks) for
+ * dev/watch. Paths are canonicalized absolute; a throwing hook
+ * is logged and contributes nothing, so one plugin's broken
+ * config cannot take down watching for everything else (the
+ * config error itself surfaces through the config hook on the
+ * next invalidation/rebuild).
+ */
+export async function pluginWatchFiles(
+  config: JundleConfig,
+  root: string,
+): Promise<{ files: Set<string>; dirs: Set<string> }> {
+  const files = new Set<string>();
+  const dirs = new Set<string>();
+  const plugins = (config.plugins ?? []).filter(
+    (plugin): plugin is JundlePlugin => typeof plugin === "object" && plugin !== null,
+  );
+  for (const plugin of plugins) {
+    if (!plugin.watchFiles) continue;
+    try {
+      const result = await plugin.watchFiles({ ...config, root });
+      for (const file of result?.files ?? []) {
+        files.add(canonicalPath(path.resolve(root, file)));
+      }
+      for (const dir of result?.dirs ?? []) {
+        dirs.add(canonicalPath(path.resolve(root, dir)));
+      }
+    } catch (error) {
+      console.error(
+        `jundle: plugin "${plugin.name}" watchFiles hook failed: ` +
+          `${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+  return { files, dirs };
 }
 
 type Frame = { tag: string; fields: Buffer[] };
@@ -607,12 +639,26 @@ export class CoreSession {
     const run = async () => {
       this.cacheTransforms = opts?.watch ?? false;
       this.devSession = false;
-      const { json, plugins, root } = await serializeConfig(config, opts);
+      const { json, plugins, root, resolved } = await serializeConfig(config, opts);
       this.plugins = plugins;
       this.root = root;
       this.virtualIds = new Set();
       const payload = await this.request("C", json);
-      return { manifest: JSON.parse(payload.toString()) as BuildManifest };
+      const result = { manifest: JSON.parse(payload.toString()) as BuildManifest };
+      // buildEnd hooks run with output on disk, in plugin
+      // order, after every successful build/watch rebuild.
+      for (const plugin of plugins) {
+        if (!plugin.buildEnd) continue;
+        try {
+          await plugin.buildEnd(result, { ...resolved, root });
+        } catch (error) {
+          throw new Error(
+            `plugin "${plugin.name}" buildEnd hook failed: ` +
+              `${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+      }
+      return result;
     };
     const result = this.buildQueue.then(run, run);
     this.buildQueue = result.catch(() => {});
@@ -810,8 +856,7 @@ export class CoreSession {
     // (React Refresh), which exist only in dev sessions.
     const userPlugins = this.plugins.filter(
       (plugin) =>
-        !builtinNames.has(plugin.name) ||
-        (this.devSession && plugin.name === "jundle:react"),
+        !builtinNames.has(plugin.name) || (this.devSession && plugin.name === "jundle:react"),
     );
     if (hook === "resolve") {
       const args = JSON.parse(payload) as {

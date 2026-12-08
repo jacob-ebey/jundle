@@ -85,9 +85,10 @@ export const assets: {
     async getScriptEntry(filePath: string): Promise<ScriptEntry> {
       const href = filePath.replace(/^file:/, "");
       const { preloads } = assets();
-      // Dev module URLs: no preloads in dev; the browser
-      // discovers the module graph by importing.
-      const isDevModule = href.startsWith("/__jundle/module/");
+      // Dev module URLs (/@<bundle>/<path>): no preloads in
+      // dev; the browser discovers the module graph by
+      // importing.
+      const isDevModule = /^\/@[^/]+\//.test(href);
       return {
         href,
         preloads: isDevModule ? [] : [href, ...preloads.filter((p) => p !== href)],

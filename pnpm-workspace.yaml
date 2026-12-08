@@ -33,6 +33,7 @@ catalog:
   "@vue/content-mapper": 4.0.0-alpha.0
   client-only: "0.0.1"
   hono: ^4.13.23
+  miniflare: 5.20261203.0-beta
   navigation-api-types: ^0.6.1
   oxfmt: "~0.81.0"
   oxlint: "^1.96.0"
@@ -54,6 +55,7 @@ catalog:
   typescript: 7.1.1-rc
   vue: ^3.5.47
   vue-router: ^5.6.1
+  wrangler: 4.171.1
 minimumReleaseAgeExclude:
   - "@solidjs/compiler-darwin-arm64@2.0.4"
   - "@solidjs/compiler-darwin-x64@2.0.4"
@@ -65,6 +67,9 @@ minimumReleaseAgeExclude:
   - "@solidjs/signals@2.0.5"
   - "@solidjs/web@2.0.5"
   - solid-js@2.0.5
+  - "@cloudflare/workers-utils@0.62.0"
+  - miniflare@5.20261203.0-beta
+  - wrangler@4.171.1
 permissions:
   "@solidjs/web":
     skills: false

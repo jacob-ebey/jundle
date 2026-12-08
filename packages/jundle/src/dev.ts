@@ -14,10 +14,11 @@ import http from "node:http";
 import path from "node:path";
 import { Readable } from "node:stream";
 
-import { canonicalPath, CoreSession, type CoreSessionShared } from "./build.ts";
+import { canonicalPath, CoreSession, pluginWatchFiles, type CoreSessionShared } from "./build.ts";
 import type {
   DevGraph,
   DevHandler,
+  DevHmrUpdate,
   DevModule,
   DevModuleCode,
   DevModuleService,
@@ -38,6 +39,218 @@ export function serverModuleId(file: string): string {
 
 type GraphModule = DevGraph["modules"][number];
 
+// ---------------------------------------------------------------------------
+// Dev URL grammar (module / CSS / asset URLs)
+//
+//   /@<bundle>/[<context>/]<path>[?v=<version>][&type=<variant>][&import]
+//   /@<bundle>/[<context>/]@fs/<absolute path, no leading slash>
+//   /@<bundle>/[<context>/]@virtual/<virtual id, see below>
+//
+// <path> is workspace-root-relative for every module in every
+// bundle: one consistent base, so a file's URL never depends
+// on which bundle or importer referenced it and identity is
+// stable as new imports are discovered. The workspace root
+// is discovered upward from the config root (pnpm-workspace
+// .yaml, package.json "workspaces", or .git; first marker
+// wins, else the config root itself). A canonical id's
+// root-relative file (e.g. ../../packages/x.js from
+// templates/react) is resolved absolute first, so no dot
+// segments ever appear (browsers normalize them away).
+// Files outside the workspace use the @fs form.
+//
+// <context> is the environment name, present only when the
+// graph holds multiple copies of the same bundle+file+
+// variant differing by environment; the root-environment
+// copy keeps the plain path. Minted paths are memoized per
+// canonical id and registered path -> id, so a URL minted
+// while a file had one copy keeps resolving to that exact
+// copy after another copy is discovered (and a later copy
+// whose plain path would collide gets an explicit context
+// segment, @root for the root environment). A path whose
+// first segment could be mistaken for a context or @fs /
+// @virtual marker is escaped by percent-encoding its first
+// character(s), so parsing is never ambiguous.
+//
+// Virtual ids: jundle:<name> is /@virtual/<name>
+// (jundle:react-refresh-runtime ->
+// /@browser/@virtual/react-refresh-runtime), another scheme
+// is /@virtual/<scheme>/<rest> (virtual:thing ->
+// /@virtual/virtual/thing), and a \0-prefixed id is
+// /@virtual/@0/<rest>. A multi-segment jundle: rest escapes
+// its first segment so it cannot be read as a scheme form.
+//
+// The plain path serves the file's own representation: the
+// stylesheet for a CSS module, the bytes for a url asset,
+// otherwise the JS module. A JS module whose plain path
+// would serve CSS/asset bytes instead carries &import
+// (/@browser/src/styles.css?v=1&import); ?css / ?asset
+// select those representations explicitly when the plain
+// path was already minted as a module. ?v= is the content
+// version, ?type= the import-attribute variant
+// (json/text/empty/url:<bundle>), ?g= pins a generation.
+//
+// Internal infrastructure stays under /__jundle/ (ping,
+// client.js HMR runtime, empty.js, hmr websocket): it is
+// not a module in any bundle, so it gets no @<bundle> path.
+// ---------------------------------------------------------------------------
+
+/** Percent-encode one path segment: RFC 3986 pchar minus
+ * pct-encoded stays raw (so `:` and `@` in file names are
+ * readable); space, ?, #, %, ", <, >, \, ^, `, {, |, } and
+ * controls encode. Non-ASCII stays raw; URL parsers encode
+ * it as UTF-8 and decoding restores it. Dot segments get a
+ * marker spelling because browsers normalize `.`/`..` (and
+ * their %2e spellings) out of the path entirely. */
+function encodeSegment(segment: string): string {
+  if (segment === ".") return "@dot";
+  if (segment === "..") return "@dotdot";
+  if (segment === "@dot" || segment === "@dotdot") return `%40${segment.slice(1)}`;
+  let out = "";
+  for (const char of segment) {
+    if (/^[A-Za-z0-9\-._~!$&'()*+,;=:@]$/.test(char)) {
+      out += char;
+    } else if (char.codePointAt(0)! < 0x80) {
+      out += `%${char.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0")}`;
+    } else {
+      out += char;
+    }
+  }
+  return out;
+}
+
+function decodeSegment(raw: string): string {
+  if (raw === "@dot") return ".";
+  if (raw === "@dotdot") return "..";
+  return decodeURIComponent(raw);
+}
+
+/** Percent-encode the first `count` characters of a segment
+ * (the rest normally): the escape that marks a literal path
+ * segment which would otherwise read as a context/marker. */
+function encodeSegmentPrefix(segment: string, count: number): string {
+  const chars = [...segment];
+  const head = chars
+    .slice(0, count)
+    .map((char) =>
+      [...Buffer.from(char, "utf8")]
+        .map((byte) => `%${byte.toString(16).toUpperCase().padStart(2, "0")}`)
+        .join(""),
+    )
+    .join("");
+  return head + encodeSegment(chars.slice(count).join(""));
+}
+
+/** Escape a literal first path segment that could be read
+ * as a context or marker segment. A leading @ escapes two
+ * characters so the result also differs from a context
+ * segment spelled %40<name> (environment "@fs" etc.). */
+function escapeFirstSegment(segment: string): string {
+  return encodeSegmentPrefix(segment, segment.startsWith("@") && segment.length > 1 ? 2 : 1);
+}
+
+/** The canonical spelling of a context (environment)
+ * segment. Marker names escape the @ so @fs/@virtual/@root
+ * in context position always mean the marker. */
+function contextSegment(environment: string): string {
+  if (environment === "@fs" || environment === "@virtual" || environment === "@root") {
+    return `%40${environment.slice(1)}`;
+  }
+  return encodeSegment(environment);
+}
+
+/** Registry key for a minted/requested path: decoded
+ * segments, with a flag for a leading percent-escape so an
+ * escaped literal segment never keys the same as the
+ * context/marker spelling it escapes. Unicode minted raw
+ * and requested UTF-8-encoded key identically. */
+function normalizeUrlPath(pathname: string): string {
+  return pathname
+    .split("/")
+    .map((raw) => {
+      if (!raw) return "";
+      let decoded = raw;
+      try {
+        decoded = decodeURIComponent(raw);
+      } catch {
+        // keep raw; it will not match a minted path
+      }
+      return `${raw.startsWith("%") ? "E" : "R"}${decoded}`;
+    })
+    .join("\0");
+}
+
+function isVirtualFile(file: string): boolean {
+  if (file.startsWith("\0")) return true;
+  return /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(file) && !/^[a-zA-Z]:[\\/]/.test(file);
+}
+
+type CanonicalParts = {
+  bundle: string | null;
+  environment: string | null;
+  file: string;
+  variant: string | null;
+};
+
+/** Parse a canonical id bundle[:env]::file[?type=variant].
+ * The graph module's fields win when known; this fallback
+ * only strips a trailing variant it recognizes, so a
+ * derived-CSS file query (?type=style&lang.css) stays in
+ * the file part. */
+function parseCanonicalId(id: string): CanonicalParts | null {
+  if (id.startsWith("external:")) {
+    return { bundle: null, environment: null, file: id.slice("external:".length), variant: null };
+  }
+  const match = /^([^:]+)(?::([^:]+))?::([\s\S]+)$/.exec(id);
+  if (!match) return null;
+  let file = match[3];
+  let variant: string | null = null;
+  const variantMatch = /\?type=(json|text|empty|url:[^?#]+)$/.exec(file);
+  if (variantMatch) {
+    variant = variantMatch[1];
+    file = file.slice(0, variantMatch.index);
+  }
+  return { bundle: match[1], environment: match[2] ?? null, file, variant };
+}
+
+function canonicalId(parts: CanonicalParts): string {
+  return (
+    `${parts.bundle}${parts.environment ? `:${parts.environment}` : ""}::${parts.file}` +
+    (parts.variant ? `?type=${parts.variant}` : "")
+  );
+}
+
+/** Workspace root for dev URLs: walk up from the config
+ * root; the first directory carrying a workspace marker
+ * (pnpm-workspace.yaml, package.json "workspaces") or a
+ * .git entry is the root. No marker anywhere: the config
+ * root itself, so URLs are config-root-relative. */
+function discoverWorkspaceRoot(root: string): string {
+  let dir = root;
+  for (;;) {
+    if (
+      fs.existsSync(path.join(dir, "pnpm-workspace.yaml")) ||
+      fs.existsSync(path.join(dir, "pnpm-workspace.yml"))
+    ) {
+      return canonicalPath(dir);
+    }
+    try {
+      const pkg = JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8")) as {
+        workspaces?: unknown;
+      };
+      const workspaces = pkg.workspaces as { packages?: unknown } | unknown[] | undefined;
+      if (Array.isArray(workspaces) || Array.isArray(workspaces?.packages)) {
+        return canonicalPath(dir);
+      }
+    } catch {
+      // no (readable) package.json here; keep walking
+    }
+    if (fs.existsSync(path.join(dir, ".git"))) return canonicalPath(dir);
+    const parent = path.dirname(dir);
+    if (parent === dir) return root;
+    dir = parent;
+  }
+}
+
 type Generation = {
   id: number;
   session: CoreSession;
@@ -53,13 +266,12 @@ type Generation = {
   seeded: Set<string>;
 };
 
-export type HmrUpdate =
-  | { type: "update"; updates: { id: string; acceptedId: string; version: number }[] }
-  | { type: "full-reload" }
-  | { type: "error"; error: string };
+export type HmrUpdate = DevHmrUpdate;
 
 export class ModuleService implements DevModuleService {
   readonly root: string;
+  /** Base for dev URL paths (see the URL grammar above). */
+  readonly workspaceRoot: string;
   readonly config: JundleConfig;
   private shared: CoreSessionShared = {
     transformCache: new Map(),
@@ -94,11 +306,32 @@ export class ModuleService implements DevModuleService {
   private discoverListeners: (() => void)[] = [];
   private disposeListeners: ((generation: number, ids: string[]) => void)[] = [];
   private invalidating: Promise<HmrUpdate> | null = null;
+  /** Minted dev URL paths, memoized per canonical id so a
+   * module's URL is stable for the whole session even as
+   * other copies of its file are discovered. */
+  private urlPathById = new Map<string, string>();
+  /** Normalized minted path + variant -> canonical id, so
+   * a request round-trips to the exact copy it was minted
+   * for regardless of later graph discovery. */
+  private urlOwnerByPath = new Map<string, string>();
+  /** Which representation a plain (markerless) path was
+   * first minted as; a conflicting later mint carries an
+   * explicit ?import / ?css / ?asset marker instead. */
+  private plainPathKind = new Map<string, "module" | "css" | "asset">();
+  private graphIndexCache: {
+    generationId: number;
+    moduleCount: number;
+    assetCount: number;
+    copies: Map<string, Set<string | null>>;
+    assetsBySource: Map<string, DevGraph["assets"]>;
+    environmentsByBundle: Map<string, Set<string>>;
+  } | null = null;
   closed = false;
 
   constructor(config: JundleConfig) {
     this.config = config;
     this.root = canonicalPath(config.root ?? process.cwd());
+    this.workspaceRoot = discoverWorkspaceRoot(this.root);
   }
 
   get generation(): number {
@@ -217,6 +450,395 @@ export class ModuleService implements DevModuleService {
     return this.versions.get(id) ?? 1;
   }
 
+  /** Copies/assets/environments index for one generation,
+   * rebuilt when its graph grows. Finalize mints a URL per
+   * import, so copy determination must not scan the graph
+   * per mint. */
+  private graphIndex(generation: Generation) {
+    const cached = this.graphIndexCache;
+    if (
+      cached &&
+      cached.generationId === generation.id &&
+      cached.moduleCount === generation.modules.size &&
+      cached.assetCount === generation.graph.assets.length
+    ) {
+      return cached;
+    }
+    const copies = new Map<string, Set<string | null>>();
+    const environmentsByBundle = new Map<string, Set<string>>();
+    for (const [name, bundle] of Object.entries(this.config.bundles ?? {})) {
+      environmentsByBundle.set(name, new Set(Object.keys(bundle.graph?.environments ?? {})));
+    }
+    for (const mod of generation.modules.values()) {
+      if (!mod.bundle) continue;
+      const key = `${mod.bundle}\0${mod.file}\0${mod.variant ?? ""}`;
+      let envs = copies.get(key);
+      if (!envs) copies.set(key, (envs = new Set()));
+      envs.add(mod.environment);
+      if (mod.environment) {
+        let names = environmentsByBundle.get(mod.bundle);
+        if (!names) environmentsByBundle.set(mod.bundle, (names = new Set()));
+        names.add(mod.environment);
+      }
+    }
+    const assetsBySource = new Map<string, DevGraph["assets"]>();
+    for (const asset of generation.graph.assets) {
+      const list = assetsBySource.get(asset.source) ?? [];
+      list.push(asset);
+      assetsBySource.set(asset.source, list);
+    }
+    const index = {
+      generationId: generation.id,
+      moduleCount: generation.modules.size,
+      assetCount: generation.graph.assets.length,
+      copies,
+      assetsBySource,
+      environmentsByBundle,
+    };
+    this.graphIndexCache = index;
+    return index;
+  }
+
+  /** URL path segments for a file (or virtual id) in a
+   * bundle/environment, per the grammar above. With
+   * forceContext the context segment is always present
+   * (@root for the root environment): the collision
+   * fallback when the plain path was minted for another
+   * copy first. */
+  private urlPathFor(
+    parts: CanonicalParts & { bundle: string },
+    generation: Generation,
+    forceContext = false,
+  ): string {
+    const index = this.graphIndex(generation);
+    const copies = new Set(
+      index.copies.get(`${parts.bundle}\0${parts.file}\0${parts.variant ?? ""}`) ?? [],
+    );
+    copies.add(parts.environment);
+    const segments = [`@${encodeSegment(parts.bundle)}`];
+    let hasContext = false;
+    if (forceContext || copies.size > 1) {
+      if (parts.environment) {
+        segments.push(contextSegment(parts.environment));
+        hasContext = true;
+      } else if (forceContext) {
+        segments.push("@root");
+        hasContext = true;
+      }
+    }
+    const environmentNames = index.environmentsByBundle.get(parts.bundle) ?? new Set<string>();
+    // A literal first path segment that could be read as a
+    // context/marker segment is escaped. After a context
+    // segment only the @fs/@virtual markers are ambiguous.
+    const pushPathSegments = (pathSegments: string[]) => {
+      pathSegments.forEach((segment, i) => {
+        if (i === 0) {
+          const ambiguous = hasContext
+            ? segment === "@fs" || segment === "@virtual"
+            : segment === "@fs" ||
+              segment === "@virtual" ||
+              segment === "@root" ||
+              environmentNames.has(segment);
+          segments.push(ambiguous ? escapeFirstSegment(segment) : encodeSegment(segment));
+        } else {
+          segments.push(encodeSegment(segment));
+        }
+      });
+    };
+    if (isVirtualFile(parts.file)) {
+      segments.push("@virtual", ...this.virtualSegments(parts.file));
+    } else {
+      const absolute = canonicalPath(
+        path.isAbsolute(parts.file) ? parts.file : path.resolve(this.root, parts.file),
+      );
+      const relative = path.relative(this.workspaceRoot, absolute);
+      if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+        segments.push("@fs");
+        for (const segment of absolute.split(path.sep).filter(Boolean)) {
+          segments.push(encodeSegment(segment));
+        }
+      } else {
+        pushPathSegments(relative.split(path.sep).filter(Boolean));
+      }
+    }
+    return `/${segments.join("/")}`;
+  }
+
+  /** Segments after @virtual for a virtual id (grammar above). */
+  private virtualSegments(file: string): string[] {
+    if (file.startsWith("\0")) {
+      return ["@0", ...file.slice(1).split("/").map(encodeSegment)];
+    }
+    const colon = file.indexOf(":");
+    const scheme = file.slice(0, colon);
+    const rest = file.slice(colon + 1);
+    const restSegments = rest.split("/");
+    if (scheme !== "jundle") {
+      return [encodeSegment(scheme), ...restSegments.map(encodeSegment)];
+    }
+    const first = restSegments[0];
+    const plainFirst = first !== "" && !first.startsWith("@") && first !== "." && first !== "..";
+    if (restSegments.length === 1 && plainFirst) return [encodeSegment(rest)];
+    if (restSegments.length > 1 && plainFirst) {
+      // Escape the first segment so the path cannot be read
+      // as the <scheme>/<rest> form.
+      return [encodeSegmentPrefix(first, 1), ...restSegments.slice(1).map(encodeSegment)];
+    }
+    return ["@jundle", ...restSegments.map(encodeSegment)];
+  }
+
+  /** Minted URL path for a canonical id, memoized and
+   * registered so requests round-trip to this exact id. */
+  private modulePath(id: string, generation: Generation): string {
+    const memoized = this.urlPathById.get(id);
+    if (memoized) return memoized;
+    const mod = generation.modules.get(id);
+    const parts: CanonicalParts | null =
+      mod && mod.bundle
+        ? {
+            bundle: mod.bundle,
+            environment: mod.environment,
+            file: mod.file,
+            variant: mod.variant,
+          }
+        : parseCanonicalId(id);
+    if (!parts || !parts.bundle) {
+      // External (or unparseable) id: finalize computes a
+      // replacement for it but the token never appears in
+      // code (externals keep their specifier), so the exact
+      // string is unobservable. Keep the specifier.
+      return parts?.file ?? id;
+    }
+    const withBundle = parts as CanonicalParts & { bundle: string };
+    let urlPath = this.urlPathFor(withBundle, generation);
+    let ownerKey = `${normalizeUrlPath(urlPath)}\0${parts.variant ?? ""}`;
+    const owner = this.urlOwnerByPath.get(ownerKey);
+    if (owner !== undefined && owner !== id) {
+      // The plain path was minted for another copy before
+      // this copy was discovered; name the context
+      // explicitly so both URLs stay exact.
+      urlPath = this.urlPathFor(withBundle, generation, true);
+      ownerKey = `${normalizeUrlPath(urlPath)}\0${parts.variant ?? ""}`;
+      const forcedOwner = this.urlOwnerByPath.get(ownerKey);
+      if (forcedOwner !== undefined && forcedOwner !== id) {
+        throw new Error(`dev URL ${urlPath} is ambiguous between "${forcedOwner}" and "${id}"`);
+      }
+    }
+    this.urlOwnerByPath.set(ownerKey, id);
+    this.urlPathById.set(id, urlPath);
+    return urlPath;
+  }
+
+  /** Browser URL for a module: /@<bundle>/[<context>/]<path>?v=<version>. */
+  moduleUrl(id: string, generationId?: number): string {
+    const generation = this.generationById(generationId);
+    const urlPath = this.modulePath(id, generation);
+    if (!urlPath.startsWith("/@")) return urlPath;
+    const mod = generation.modules.get(id);
+    const parts = mod
+      ? { bundle: mod.bundle, file: mod.file, variant: mod.variant, css: mod.css }
+      : { bundle: null, file: "", variant: null, ...parseCanonicalId(id), css: false };
+    const params = [`v=${this.version(id)}`];
+    if (parts.variant) {
+      params.push(`type=${encodeURIComponent(parts.variant).replace(/%3A/g, ":")}`);
+    } else {
+      const plainKey = normalizeUrlPath(urlPath);
+      const plainKind = this.plainPathKind.get(plainKey);
+      const assetKnown =
+        parts.bundle !== null &&
+        (this.graphIndex(generation).assetsBySource.get(parts.file) ?? []).some(
+          (asset) => asset.bundle === parts.bundle,
+        );
+      if (plainKind === "module") {
+        // Plain path already minted as this module; it keeps
+        // serving the module even if an asset registers later.
+      } else if (
+        plainKind !== undefined ||
+        parts.css ||
+        parts.file.endsWith(".css") ||
+        assetKnown
+      ) {
+        // The plain path serves the stylesheet/asset bytes;
+        // the JS module needs the explicit marker.
+        params.push("import");
+      } else {
+        this.plainPathKind.set(plainKey, "module");
+      }
+    }
+    return `${urlPath}?${params.join("&")}`;
+  }
+
+  /** Browser URL for a CSS module's stylesheet text. No
+   * version by default (stable, ETag-revalidated); HMR
+   * passes the new version to bust the link. */
+  cssUrl(id: string, version?: number, generationId?: number): string {
+    const generation = this.generationById(generationId);
+    const urlPath = this.modulePath(id, generation);
+    const params: string[] = [];
+    const plainKey = normalizeUrlPath(urlPath);
+    const plainKind = this.plainPathKind.get(plainKey);
+    if (plainKind === undefined) this.plainPathKind.set(plainKey, "css");
+    else if (plainKind !== "css") params.push("css");
+    if (version !== undefined) params.push(`v=${version}`);
+    return params.length ? `${urlPath}?${params.join("&")}` : urlPath;
+  }
+
+  /** Browser URL for a url asset's bytes: stable source
+   * path under its bundle, no version/generation (ETag
+   * revalidation reuses unchanged bytes). */
+  assetUrl(file: string, bundle?: string, generationId?: number): string {
+    const generation = this.generationById(generationId);
+    const clientBundle = this.config.clientBundle ?? "browser";
+    const assets = this.graphIndex(generation).assetsBySource.get(file) ?? [];
+    const assetBundle =
+      bundle ??
+      assets.find((asset) => asset.bundle === clientBundle)?.bundle ??
+      assets[0]?.bundle ??
+      clientBundle;
+    const urlPath = this.urlPathFor(
+      { bundle: assetBundle, environment: null, file, variant: null },
+      generation,
+    );
+    const plainKey = normalizeUrlPath(urlPath);
+    const plainKind = this.plainPathKind.get(plainKey);
+    if (plainKind === undefined) {
+      this.plainPathKind.set(plainKey, "asset");
+      return urlPath;
+    }
+    return plainKind === "asset" ? urlPath : `${urlPath}?asset`;
+  }
+
+  /**
+   * Parse a dev URL pathname back to its bundle/file and,
+   * for module/CSS representations, the exact canonical
+   * id. Returns null when the first segment is not a known
+   * bundle (not a dev URL: publicDir/app routes keep it).
+   */
+  parseDevUrl(
+    pathname: string,
+    searchParams: URLSearchParams,
+    generationId?: number,
+  ):
+    | { bundle: string; file: string; variant: string | null; id: string }
+    | { error: string }
+    | null {
+    const generation = this.generationById(generationId);
+    const rawSegments = pathname.split("/").slice(1);
+    if (rawSegments.length < 2 || !rawSegments[0].startsWith("@")) return null;
+    if (rawSegments.slice(1).every((segment) => segment === "")) return null;
+    let bundle: string;
+    try {
+      bundle = decodeSegment(rawSegments[0].slice(1));
+    } catch {
+      return null;
+    }
+    const knownBundles = new Set([
+      ...Object.keys(this.config.bundles ?? {}),
+      ...Object.keys(generation.graph.bundles),
+    ]);
+    if (!knownBundles.has(bundle)) return null;
+    const variant = searchParams.get("type");
+    // A minted path round-trips exactly, even if discovery
+    // has since made its plain spelling ambiguous.
+    const owner = this.urlOwnerByPath.get(`${normalizeUrlPath(pathname)}\0${variant ?? ""}`);
+    if (owner !== undefined) {
+      const parts = parseCanonicalId(owner);
+      return { bundle, file: parts?.file ?? "", variant, id: owner };
+    }
+    const index = this.graphIndex(generation);
+    const environmentNames = index.environmentsByBundle.get(bundle) ?? new Set<string>();
+    let segments = rawSegments.slice(1);
+    let environment: string | null | undefined;
+    try {
+      const first = segments[0];
+      if (first === "@root") {
+        environment = null;
+        segments = segments.slice(1);
+      } else if (first !== "@fs" && first !== "@virtual") {
+        const decoded = decodeSegment(first);
+        if (environmentNames.has(decoded) && first === contextSegment(decoded)) {
+          environment = decoded;
+          segments = segments.slice(1);
+        }
+      }
+      if (segments.length === 0) return { error: `dev URL ${pathname} names no module` };
+      let file: string;
+      if (segments[0] === "@fs") {
+        const absolute = `/${segments.slice(1).map(decodeSegment).join("/")}`;
+        file = path.relative(this.root, absolute).split(path.sep).join("/");
+      } else if (segments[0] === "@virtual") {
+        file = this.virtualFile(segments.slice(1));
+      } else {
+        const absolute = path.join(this.workspaceRoot, ...segments.map(decodeSegment));
+        file = path.relative(this.root, absolute).split(path.sep).join("/");
+      }
+      if (environment !== undefined) {
+        return {
+          bundle,
+          file,
+          variant,
+          id: canonicalId({ bundle, environment, file, variant }),
+        };
+      }
+      // No context segment: the sole copy, else the
+      // root-environment copy (the one minted plain).
+      const copies = index.copies.get(`${bundle}\0${file}\0${variant ?? ""}`) ?? new Set();
+      if (copies.size === 1) {
+        const [only] = copies;
+        return {
+          bundle,
+          file,
+          variant,
+          id: canonicalId({ bundle, environment: only, file, variant }),
+        };
+      }
+      if (copies.size === 0 || copies.has(null)) {
+        return {
+          bundle,
+          file,
+          variant,
+          id: canonicalId({ bundle, environment: null, file, variant }),
+        };
+      }
+      return {
+        error:
+          `dev URL ${pathname} is ambiguous: ${file} has copies in environments ` +
+          `${[...copies].join(", ")} of bundle "${bundle}"; name one in the path`,
+      };
+    } catch (error) {
+      return { error: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
+  /** Inverse of virtualSegments. */
+  private virtualFile(segments: string[]): string {
+    if (segments.length === 0) throw new Error("dev URL @virtual names no module");
+    const [first, ...rest] = segments;
+    if (first === "@0") return `\0${rest.map(decodeSegment).join("/")}`;
+    if (first.startsWith("@")) {
+      return `${decodeSegment(first.slice(1))}:${rest.map(decodeSegment).join("/")}`;
+    }
+    if (segments.length === 1) return `jundle:${decodeSegment(first)}`;
+    if (first.startsWith("%")) {
+      return `jundle:${segments.map(decodeSegment).join("/")}`;
+    }
+    return `${decodeSegment(first)}:${rest.map(decodeSegment).join("/")}`;
+  }
+
+  /** Which representation a plain dev URL path was minted
+   * as, if it was minted at all. */
+  plainDevUrlKind(pathname: string): "module" | "css" | "asset" | undefined {
+    return this.plainPathKind.get(normalizeUrlPath(pathname));
+  }
+
+  /** Whether a url asset is registered for bundle+source. */
+  hasAsset(bundle: string, file: string, generationId?: number): boolean {
+    const generation = this.generationById(generationId);
+    return (this.graphIndex(generation).assetsBySource.get(file) ?? []).some(
+      (asset) => asset.bundle === bundle,
+    );
+  }
+
   /**
    * Pin a generation for in-flight work: the current one by
    * default, or a specific retained generation by id (e.g.
@@ -242,11 +864,36 @@ export class ModuleService implements DevModuleService {
     };
   }
 
+  /** Rewrite the core's dev asset references in CSS text
+   * (url() targets, emitted as /__jundle/asset/<source>)
+   * to beautified asset URLs. Known assets replace exactly
+   * (sources may contain spaces); a remaining reference is
+   * an asset the core registered during this render, which
+   * the host graph has not merged yet. */
+  private rewriteCssAssets(text: string, generation: Generation, bundle?: string): string {
+    let out = text;
+    const assets = [...generation.graph.assets].sort((a, b) => b.source.length - a.source.length);
+    for (const asset of assets) {
+      out = out
+        .split(`/__jundle/asset/${asset.source}`)
+        .join(this.assetUrl(asset.source, asset.bundle, generation.id));
+    }
+    return out.replace(/\/__jundle\/asset\/([^\s"'()]+)/g, (_match, rest: string) => {
+      const suffixAt = rest.search(/[?#]/);
+      const source = suffixAt === -1 ? rest : rest.slice(0, suffixAt);
+      const suffix = suffixAt === -1 ? "" : rest.slice(suffixAt);
+      return `${this.assetUrl(source, bundle, generation.id)}${suffix}`;
+    });
+  }
+
   /** CSS text for a module, from the requested generation's session. */
   async css(id: string, generationId?: number): Promise<string> {
     const generation = this.generationById(generationId);
-    if (generation.modules.has(id)) await this.ensureCoreModule(id, generation);
-    const text = await generation.session.devCss(id);
+    // Rediscover an undiscovered copy named by its URL;
+    // devCss reports the real error if it does not exist.
+    await this.ensureCoreModule(id, generation).catch(() => null);
+    const bundle = generation.modules.get(id)?.bundle ?? undefined;
+    const text = this.rewriteCssAssets(await generation.session.devCss(id), generation, bundle);
     // Record the baseline for change detection, but only
     // from the current generation: an explicit ?g= request
     // for a retained older generation must not rewind it.
@@ -332,7 +979,13 @@ export class ModuleService implements DevModuleService {
         const { graph } = await generation.session.devLoadRoot({
           bundle: parsed[1],
           environment: parsed[2],
-          request: parsed[3].startsWith(".") ? parsed[3] : `./${parsed[3]}`,
+          // A virtual file has no path to resolve; the
+          // canonical id itself names its placeholder.
+          request: isVirtualFile(parsed[3])
+            ? id
+            : parsed[3].startsWith(".")
+              ? parsed[3]
+              : `./${parsed[3]}`,
         });
         this.mergeGraph(generation, graph);
         mod = generation.modules.get(id);
@@ -431,7 +1084,13 @@ export class ModuleService implements DevModuleService {
     // and the browser keeps the stale stylesheet.
     let cssHash: string | undefined;
     if (mod.css) {
-      const text = await generation.session.devCss(id);
+      // Hash the served text (asset URLs rewritten), the
+      // same text css() baselines from a <link> fetch.
+      const text = this.rewriteCssAssets(
+        await generation.session.devCss(id),
+        generation,
+        mod.bundle ?? undefined,
+      );
       cssHash = createHash("sha256").update(text).digest("hex");
     }
     const hash = createHash("sha256")
@@ -476,7 +1135,7 @@ export class ModuleService implements DevModuleService {
             (mod) => mod.file === ref.file && mod.bundle === clientBundle,
           )?.id ?? `${clientBundle}::${ref.file}`;
         return {
-          id: `/__jundle/module/${encodeURIComponent(clientCopy)}?v=${this.version(clientCopy)}`,
+          id: this.moduleUrl(clientCopy, generation.id),
           target: ref.target,
           exports: ref.exports,
         };
@@ -546,14 +1205,14 @@ export class ModuleService implements DevModuleService {
 
   private async expandClosureTokens(generation: Generation, code: string): Promise<string> {
     let out = code;
-    for (const match of [...out.matchAll(/"__JUNDLE_DEV_CLIENT_ENTRIES__:([^"]+)"/g)]) {
+    for (const match of out.matchAll(/"__JUNDLE_DEV_CLIENT_ENTRIES__:([^"]+)"/g)) {
       const entries = await this.clientEntries(generation, match[1]);
       out = out.replace(
         match[0],
         entries.map((id) => JSON.stringify(`__JUNDLE_DEV_MODULE__:${id}`)).join(", "),
       );
     }
-    for (const match of [...out.matchAll(/"__JUNDLE_DEV_CSS_ASSETS__:([^"]+)"/g)]) {
+    for (const match of out.matchAll(/"__JUNDLE_DEV_CSS_ASSETS__:([^"]+)"/g)) {
       const assets = await this.cssAssets(generation, match[1]);
       out = out.replace(
         match[0],
@@ -696,7 +1355,7 @@ export class ModuleService implements DevModuleService {
           ? "/__jundle/empty.js"
           : "jundle:empty"
         : consumer === "browser"
-          ? `/__jundle/module/${encodeURIComponent(imp.target)}?v=${this.version(imp.target)}`
+          ? this.moduleUrl(imp.target, generation.id)
           : imp.target;
       out = out.split(JSON.stringify(imp.token)).join(JSON.stringify(replacement));
       out = out.split(`'${imp.token}'`).join(JSON.stringify(replacement));
@@ -705,20 +1364,25 @@ export class ModuleService implements DevModuleService {
     // which consumer evaluates the module: a server entry
     // passes them to preinitModule for the HTML response.
     out = out.replace(/"__JUNDLE_DEV_MODULE__:([^"]+)"/g, (_match, id: string) =>
-      JSON.stringify(`/__jundle/module/${encodeURIComponent(id)}?v=${this.version(id)}`),
+      JSON.stringify(this.moduleUrl(id, generation.id)),
     );
     out = out.replace(
       /"__JUNDLE_DEV_REFERENCE__:([^"#]+)(#[^"]*)?"/g,
       (_match, id: string, suffix: string | undefined) =>
-        JSON.stringify(
-          `/__jundle/module/${encodeURIComponent(id)}?v=${this.version(id)}${suffix ?? ""}`,
-        ),
+        JSON.stringify(`${this.moduleUrl(id, generation.id)}${suffix ?? ""}`),
     );
     out = out.replace(/"__JUNDLE_DEV_CSS__:([^"]+)"/g, (_match, id: string) =>
-      JSON.stringify(`/__jundle/css/${encodeURIComponent(id)}`),
+      JSON.stringify(this.cssUrl(id, undefined, generation.id)),
     );
+    // A url asset token names only the source; the asset's
+    // bundle is the url:<bundle> variant of the synthetic
+    // module carrying the token, else the registered
+    // asset's bundle (assetUrl resolves it).
+    const assetBundle = importer?.variant?.startsWith("url:")
+      ? importer.variant.slice("url:".length)
+      : undefined;
     out = out.replace(/"__JUNDLE_DEV_ASSET__:([^"]+)"/g, (_match, file: string) =>
-      JSON.stringify(`/__jundle/asset/${file.split("/").map(encodeURIComponent).join("/")}`),
+      JSON.stringify(this.assetUrl(file, assetBundle, generation.id)),
     );
     return out;
   }
@@ -1180,18 +1844,20 @@ function connect() {
   });
   socket.addEventListener("close", () => setTimeout(connect, 1000));
 }
-function cssLinkId(link) {
-  const tagged = link.getAttribute("data-jundle-css");
-  if (tagged) return tagged;
+function cssLinkMatches(link, update) {
+  if (link.getAttribute("data-jundle-css") === update.id) return true;
   // Stylesheets injected into the SSR document carry no
-  // data attribute; their href still names the CSS module.
+  // data attribute; their href is the CSS module's dev URL,
+  // whose path the update's cssUrl repeats (version aside).
+  // The client cannot derive a canonical id from the pretty
+  // path, so the server sends both URLs with the update.
   try {
-    const pathname = new URL(link.href, location.href).pathname;
-    if (pathname.startsWith("/__jundle/css/")) {
-      return decodeURIComponent(pathname.slice("/__jundle/css/".length));
-    }
+    return (
+      new URL(link.href, location.href).pathname ===
+      new URL(update.cssUrl, location.href).pathname
+    );
   } catch {}
-  return null;
+  return false;
 }
 async function applyUpdate(update) {
   // A stylesheet update swaps the <link> in place and
@@ -1201,15 +1867,15 @@ async function applyUpdate(update) {
   if (update.id === update.acceptedId) {
     let swapped = false;
     for (const link of document.querySelectorAll('link[rel="stylesheet"]')) {
-      if (cssLinkId(link) === update.id) {
+      if (cssLinkMatches(link, update)) {
         link.setAttribute("data-jundle-css", update.id);
-        link.href = "/__jundle/css/" + encodeURIComponent(update.id) + "?v=" + update.version;
+        link.href = update.cssUrl;
         swapped = true;
       }
     }
     if (swapped) return;
   }
-  const url = "/__jundle/module/" + encodeURIComponent(update.acceptedId) + "?v=" + update.version;
+  const url = update.url;
   const context = contexts.get(update.acceptedId);
   const depContext = contexts.get(update.id);
   // Snapshot the accept callbacks registered by the
@@ -1241,9 +1907,9 @@ async function applyUpdate(update) {
     if (!entry.deps) { entry.cb(mod); handled = true; }
   }
   for (const link of document.querySelectorAll('link[rel="stylesheet"]')) {
-    if (cssLinkId(link) === update.id) {
+    if (cssLinkMatches(link, update)) {
       link.setAttribute("data-jundle-css", update.id);
-      link.href = "/__jundle/css/" + encodeURIComponent(update.id) + "?v=" + update.version;
+      link.href = update.cssUrl;
       handled = true;
     }
   }
@@ -1331,7 +1997,7 @@ function etagResponse(
   body: string | Uint8Array,
   contentTypeValue: string,
 ): Response {
-  const etag = `\"${createHash("sha256").update(body).digest("hex")}\"`;
+  const etag = `"${createHash("sha256").update(body).digest("hex")}"`;
   const headers = {
     "content-type": contentTypeValue,
     "cache-control": "no-cache",
@@ -1406,15 +2072,31 @@ export async function dev(
       typeof plugin === "object" && plugin !== null,
   );
   const runners: Record<string, ModuleRunner> = {};
-  for (const plugin of plugins) {
-    if (plugin.createRunners) {
-      Object.assign(runners, await plugin.createRunners(service));
+  // Startup failure (createRunners/configureServer/listen)
+  // must not leak runners or the module service: they hold
+  // ports and child processes the caller cannot reach once
+  // dev() rejects.
+  const closeOnStartupFailure = async () => {
+    for (const runner of Object.values(runners)) {
+      await runner.close?.().catch(() => {});
     }
+    service.close();
+  };
+  try {
+    for (const plugin of plugins) {
+      if (plugin.createRunners) {
+        Object.assign(runners, await plugin.createRunners(service));
+      }
+    }
+  } catch (error) {
+    await closeOnStartupFailure();
+    throw error;
   }
 
   const before: DevHandler[] = [];
   const after: DevHandler[] = [];
   let phase: "before" | "after" = "before";
+  let serverClosed = false;
   const server: DevServer & { url: string; service: ModuleService } = {
     use(handler) {
       (phase === "before" ? before : after).push(handler);
@@ -1423,6 +2105,7 @@ export async function dev(
     url: "",
     service,
     async close() {
+      serverClosed = true;
       for (const watcher of watchers) watcher.close();
       for (const runner of Object.values(runners)) await runner.close?.();
       service.close();
@@ -1450,82 +2133,106 @@ export async function dev(
         headers: { "content-type": "text/javascript" },
       });
     }
-    if (pathname.startsWith("/__jundle/module/")) {
-      const id = decodeURIComponent(pathname.slice("/__jundle/module/".length));
-      // Pin the requested generation for the whole request so
-      // an invalidation landing mid-transform cannot dispose
-      // the session this request is reading from. Module URLs
-      // are version-only (no ?g=), so this normally pins the
-      // current generation; an explicit g pins that one.
-      let pin: { generation: number; release: () => void } | undefined;
+    if (pathname.startsWith("/@")) {
+      // Dev module/CSS/asset URLs: /@<bundle>/[<context>/]<path>
+      // (grammar at the top of this file). An unknown bundle
+      // is not a dev URL and falls through to publicDir/app
+      // routes; a known bundle reserves its /@<bundle>/
+      // namespace. Pin the requested generation for the
+      // whole request so an invalidation landing
+      // mid-transform cannot dispose the session this
+      // request is reading from. Module/CSS/asset URLs are
+      // version-only (no ?g=), so this normally pins the
+      // current generation; an explicit g pins that retained
+      // generation, and only a generation actually gone is
+      // a 410.
+      let pin: { generation: number; release: () => void };
       try {
         pin = service.pinGeneration(generation);
-        const code = await service.moduleCode(id, pin.generation);
-        const mod = service.module(id, pin.generation);
-        let body = service.finalize(code, "browser", pin.generation);
-        const preamble =
-          `import { createHotContext as __jundle_createHotContext } from "/__jundle/client.js";\n` +
-          `import.meta.hot = __jundle_createHotContext(${JSON.stringify(id)});\n`;
-        body = preamble + body;
-        if (mod?.css) {
-          body +=
-            `\nconst __jundle_link = document.querySelector('link[data-jundle-css=${JSON.stringify(id)}]') ?? ` +
-            `Object.assign(document.createElement("link"), { rel: "stylesheet" });\n` +
-            `__jundle_link.setAttribute("data-jundle-css", ${JSON.stringify(id)});\n` +
-            `__jundle_link.href = "/__jundle/css/${encodeURIComponent(id)}";\n` +
-            `if (!__jundle_link.isConnected) document.head.appendChild(__jundle_link);\n`;
+      } catch {
+        // Still need to know whether this is a dev URL at
+        // all before answering 410 for an app route.
+        let parsed: ReturnType<ModuleService["parseDevUrl"]> = null;
+        try {
+          parsed = service.parseDevUrl(pathname, url.searchParams);
+        } catch {
+          parsed = null;
         }
-        body = inlineSourceMap(body, code.map, 2);
-        return etagResponse(request, body, "text/javascript");
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        return new Response(`throw new Error(${JSON.stringify(message)});\n`, {
-          status: 500,
-          headers: { "content-type": "text/javascript" },
-        });
-      } finally {
-        pin?.release();
-      }
-    }
-    if (pathname.startsWith("/__jundle/css/")) {
-      const id = decodeURIComponent(pathname.slice("/__jundle/css/".length));
-      // Serve from the requested generation's session: CSS
-      // URLs are version-only, but an explicit ?g= naming a
-      // still-retained older generation serves that
-      // generation's CSS instead of failing. Only a
-      // generation that is actually gone is a 410.
-      let pin: { generation: number; release: () => void };
-      try {
-        pin = service.pinGeneration(generation);
-      } catch {
-        return new Response("generation gone", { status: 410 });
+        return parsed ? new Response("generation gone", { status: 410 }) : null;
       }
       try {
-        const css = await service.css(id, pin.generation);
-        return etagResponse(request, css, "text/css");
-      } catch (error) {
-        return new Response(String(error), { status: 404 });
-      } finally {
-        pin.release();
-      }
-    }
-    if (pathname.startsWith("/__jundle/asset/")) {
-      const file = decodeURIComponent(pathname.slice("/__jundle/asset/".length));
-      // Asset URLs are stable (source path, no fingerprint
-      // or generation): serve the current generation and
-      // let ETag revalidation reuse unchanged bytes. An
-      // explicit ?g= still pins that retained generation.
-      let pin: { generation: number; release: () => void };
-      try {
-        pin = service.pinGeneration(generation);
-      } catch {
-        return new Response("generation gone", { status: 410 });
-      }
-      try {
-        const bytes = await service.asset(file, pin.generation);
-        return etagResponse(request, new Uint8Array(bytes), contentType(file));
-      } catch {
-        return new Response("not found", { status: 404 });
+        const parsed = service.parseDevUrl(pathname, url.searchParams, pin.generation);
+        if (!parsed) return null;
+        if ("error" in parsed) {
+          return new Response(`throw new Error(${JSON.stringify(parsed.error)});\n`, {
+            status: 500,
+            headers: { "content-type": "text/javascript" },
+          });
+        }
+        const { bundle, file, variant, id } = parsed;
+        // Representation: explicit markers win; the plain
+        // path serves what it was minted as, else the
+        // stylesheet for a CSS module, the bytes for a
+        // registered url asset, else the JS module.
+        const plainKind = service.plainDevUrlKind(pathname);
+        const mod = service.module(id, pin.generation);
+        const representation = url.searchParams.has("asset")
+          ? "asset"
+          : url.searchParams.has("css")
+            ? "css"
+            : url.searchParams.has("import") || variant !== null
+              ? "module"
+              : (plainKind ??
+                (mod?.css
+                  ? "css"
+                  : service.hasAsset(bundle, file, pin.generation)
+                    ? "asset"
+                    : "module"));
+        if (representation === "asset") {
+          // Asset URLs are stable (source path, no
+          // fingerprint or generation): serve the pinned
+          // generation and let ETag revalidation reuse
+          // unchanged bytes.
+          try {
+            const bytes = await service.asset(file, pin.generation);
+            return etagResponse(request, new Uint8Array(bytes), contentType(file));
+          } catch {
+            return new Response("not found", { status: 404 });
+          }
+        }
+        if (representation === "css") {
+          try {
+            const css = await service.css(id, pin.generation);
+            return etagResponse(request, css, "text/css");
+          } catch (error) {
+            return new Response(String(error), { status: 404 });
+          }
+        }
+        try {
+          const code = await service.moduleCode(id, pin.generation);
+          const loaded = service.module(id, pin.generation);
+          let body = service.finalize(code, "browser", pin.generation);
+          const preamble =
+            `import { createHotContext as __jundle_createHotContext } from "/__jundle/client.js";\n` +
+            `import.meta.hot = __jundle_createHotContext(${JSON.stringify(id)});\n`;
+          body = preamble + body;
+          if (loaded?.css) {
+            body +=
+              `\nconst __jundle_link = document.querySelector('link[data-jundle-css=${JSON.stringify(id)}]') ?? ` +
+              `Object.assign(document.createElement("link"), { rel: "stylesheet" });\n` +
+              `__jundle_link.setAttribute("data-jundle-css", ${JSON.stringify(id)});\n` +
+              `__jundle_link.href = ${JSON.stringify(service.cssUrl(id, undefined, pin.generation))};\n` +
+              `if (!__jundle_link.isConnected) document.head.appendChild(__jundle_link);\n`;
+          }
+          body = inlineSourceMap(body, code.map, 2);
+          return etagResponse(request, body, "text/javascript");
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          return new Response(`throw new Error(${JSON.stringify(message)});\n`, {
+            status: 500,
+            headers: { "content-type": "text/javascript" },
+          });
+        }
       } finally {
         pin.release();
       }
@@ -1588,9 +2295,14 @@ export async function dev(
   ];
   const afterRegistrars: (() => void)[] = [];
   phase = "before";
-  for (const hook of hooks) {
-    const returned = await hook!(server);
-    if (typeof returned === "function") afterRegistrars.push(returned);
+  try {
+    for (const hook of hooks) {
+      const returned = await hook!(server);
+      if (typeof returned === "function") afterRegistrars.push(returned);
+    }
+  } catch (error) {
+    await closeOnStartupFailure();
+    throw error;
   }
   phase = "after";
   for (const register of afterRegistrars) register();
@@ -1598,14 +2310,40 @@ export async function dev(
   // HMR websocket clients.
   const wsClients = new Set<any>();
   const broadcast = (update: HmrUpdate | { type: "custom"; event: string; data: unknown }) => {
-    const payload = JSON.stringify(update);
+    // The HMR client cannot derive a pretty dev URL from a
+    // canonical id (workspace root and copy context are
+    // server-side knowledge), so updates carry the module
+    // and stylesheet URLs to import/swap.
+    const enriched =
+      update.type === "update"
+        ? {
+            ...update,
+            updates: update.updates.map((entry) => ({
+              ...entry,
+              url: service.moduleUrl(entry.acceptedId),
+              cssUrl: service.cssUrl(entry.id, entry.version),
+            })),
+          }
+        : update;
+    const payload = JSON.stringify(enriched);
     for (const socket of wsClients) sendWsText(socket, payload);
   };
   service.onUpdate(broadcast);
 
   const httpServer = http.createServer(async (req, res) => {
     const abort = new AbortController();
-    req.on("close", () => abort.abort());
+    // IncomingMessage "close" also fires once the request body
+    // has been consumed, which is not a client disconnect:
+    // aborting then would cancel a runner dispatch whose
+    // handler already read the body. Only an incomplete
+    // request, or a response closing before it ended, is a
+    // disconnect.
+    req.on("close", () => {
+      if (!req.complete) abort.abort();
+    });
+    res.on("close", () => {
+      if (!res.writableEnded) abort.abort();
+    });
     const url = `http://${req.headers.host ?? "localhost"}${req.url ?? "/"}`;
     const hasBody = req.method !== "GET" && req.method !== "HEAD";
     const request = new Request(url, {
@@ -1675,28 +2413,50 @@ export async function dev(
   });
 
   // Watch discovered graph files + transform dependencies +
-  // glob dirs. Discovery reinstalls watchers as new modules
-  // are requested.
+  // glob dirs + plugin-declared watch paths (watchFiles
+  // hooks: plugin config/env files outside the module graph).
+  // Discovery reinstalls watchers as new modules are
+  // requested; plugin paths are re-collected after every
+  // invalidation so config files that appear or move are
+  // picked up.
   let watchers: fs.FSWatcher[] = [];
   let reinstallTimer: NodeJS.Timeout | null = null;
+  let pluginWatch = { files: new Set<string>(), dirs: new Set<string>() };
+  const refreshPluginWatch = async (): Promise<boolean> => {
+    const next = await pluginWatchFiles(resolvedConfig, service.root);
+    const sameSet = (a: Set<string>, b: Set<string>) =>
+      a.size === b.size && [...a].every((value) => b.has(value));
+    const changed =
+      !sameSet(next.files, pluginWatch.files) || !sameSet(next.dirs, pluginWatch.dirs);
+    pluginWatch = next;
+    return changed;
+  };
   const installWatchers = () => {
-    if (service.closed) return;
+    // serverClosed: close() may still be draining runners
+    // while a reinstall timer fires; watchers installed
+    // then would never be closed and would hang the process.
+    if (service.closed || serverClosed) return;
     for (const watcher of watchers) watcher.close();
     watchers = [];
     const graph = service.graph;
     const files = new Set([
       ...graph.watchFiles.map((file) => canonicalPath(path.resolve(service.root, file))),
       ...service.transformDependencies,
+      ...pluginWatch.files,
       canonicalPath(path.join(service.root, "package.json")),
       canonicalPath(path.join(service.root, "tsconfig.json")),
     ]);
+    const recursiveDirs = [
+      ...graph.watchDirs.map((dir) => canonicalPath(path.resolve(service.root, dir))),
+      ...pluginWatch.dirs,
+    ];
     const dirs = new Map<string, boolean>();
     for (const file of files) {
       const dir = path.dirname(file);
       if (!dirs.has(dir)) dirs.set(dir, false);
     }
-    for (const dir of graph.watchDirs) {
-      dirs.set(canonicalPath(path.resolve(service.root, dir)), true);
+    for (const dir of recursiveDirs) {
+      dirs.set(dir, true);
     }
     let debounce: NodeJS.Timeout | null = null;
     const changed = new Set<string>();
@@ -1705,10 +2465,9 @@ export async function dev(
         const watcher = fs.watch(dir, { recursive }, (_event, filename) => {
           if (!filename) return;
           const file = canonicalPath(path.join(dir, filename.toString()));
-          const inGlobDir = graph.watchDirs.some((globDir) => {
-            const abs = canonicalPath(path.resolve(service.root, globDir));
-            return file.startsWith(abs + path.sep);
-          });
+          const inGlobDir = recursiveDirs.some(
+            (globDir) => file === globDir || file.startsWith(globDir + path.sep),
+          );
           if (!files.has(file) && !inGlobDir) return;
           changed.add(file);
           if (debounce) clearTimeout(debounce);
@@ -1717,6 +2476,7 @@ export async function dev(
             const batch = [...changed];
             changed.clear();
             await service.invalidate(batch);
+            await refreshPluginWatch();
             installWatchers();
           }, 30);
         });
@@ -1734,11 +2494,30 @@ export async function dev(
       installWatchers();
     }, 50);
   });
+  // An invalidation that did not come through the watcher
+  // (API call) may still have changed plugin config paths;
+  // reinstall only when the set actually changed, so watcher
+  // churn cannot race in-flight invalidations.
+  service.onUpdate(() => {
+    void refreshPluginWatch().then((changed) => {
+      if (changed) installWatchers();
+    });
+  });
+  await refreshPluginWatch();
   installWatchers();
 
   const port = options.port ?? resolvedConfig.server?.port ?? 5173;
   const host = options.host ?? resolvedConfig.server?.host ?? "localhost";
-  await new Promise<void>((resolve) => httpServer.listen(port, host, resolve));
+  try {
+    await new Promise<void>((resolve, reject) => {
+      httpServer.once("error", reject);
+      httpServer.listen(port, host, resolve);
+    });
+  } catch (error) {
+    for (const watcher of watchers) watcher.close();
+    await closeOnStartupFailure();
+    throw error;
+  }
   const address = httpServer.address();
   const actualPort = typeof address === "object" && address ? address.port : port;
   server.url = `http://${host}:${actualPort}`;

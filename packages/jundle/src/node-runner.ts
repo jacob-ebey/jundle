@@ -5,8 +5,8 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
 
-import { inlineSourceMap, type ModuleService } from "./dev.ts";
-import type { EntryConfig, JundlePlugin, ModuleRunner } from "./types.ts";
+import { inlineSourceMap } from "./dev.ts";
+import type { DevModuleService, EntryConfig, JundlePlugin, ModuleRunner } from "./types.ts";
 
 export type NodeRunnerOptions = {
   bundles: string[];
@@ -29,8 +29,8 @@ class NodeRunner implements ModuleRunner {
   >();
 
   readonly bundle: string;
-  private service: ModuleService;
-  constructor(bundle: string, service: ModuleService) {
+  private service: DevModuleService;
+  constructor(bundle: string, service: DevModuleService) {
     this.bundle = bundle;
     this.service = service;
     this.worker = new Worker(new URL("./node-runner-worker.js", import.meta.url), {
@@ -274,7 +274,7 @@ export function nodeRunner(options: NodeRunnerOptions): JundlePlugin {
     createRunners(service) {
       const runners: Record<string, ModuleRunner> = {};
       for (const bundle of options.bundles) {
-        runners[bundle] = new NodeRunner(bundle, service as ModuleService);
+        runners[bundle] = new NodeRunner(bundle, service);
       }
       return runners;
     },

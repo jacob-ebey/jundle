@@ -1,0 +1,20 @@
+{
+  "name": "template-cloudflare",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "jundle && tsc",
+    "deploy": "jundle && node deploy.ts",
+    "dev": "jundle dev",
+    "preview": "node preview.ts"
+  },
+  "devDependencies": {
+    "@jundle/cloudflare": "workspace:*",
+    "@tsconfig/node-ts": "catalog:",
+    "@tsconfig/node26": "catalog:",
+    "@types/node": "catalog:",
+    "jundle": "workspace:*",
+    "typescript": "catalog:",
+    "wrangler": "catalog:"
+  }
+}

@@ -8,7 +8,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
-import { canonicalPath, CoreSession } from "./build.ts";
+import { canonicalPath, CoreSession, pluginWatchFiles } from "./build.ts";
 import type { BuildManifest, JundleConfig, WatchOptions } from "./types.ts";
 
 function manifestOutputs(root: string, manifest: BuildManifest): Set<string> {
@@ -108,18 +108,23 @@ export async function watch(
             }
           }
           previousOutputs = outputs;
+          const pluginWatch = await pluginWatchFiles(config, root);
           watchedFiles = new Set([
             ...(result.manifest.watchFiles ?? []).map((file) =>
               canonicalPath(path.resolve(root, file)),
             ),
             ...session.transformDependencies,
+            ...pluginWatch.files,
             ...entryFiles(),
             path.join(root, "tsconfig.json"),
             path.join(root, "package.json"),
           ]);
-          watchedDirs = (result.manifest.watchDirs ?? []).map((dir) =>
-            canonicalPath(path.resolve(root, dir)),
-          );
+          watchedDirs = [
+            ...(result.manifest.watchDirs ?? []).map((dir) =>
+              canonicalPath(path.resolve(root, dir)),
+            ),
+            ...pluginWatch.dirs,
+          ];
           installWatchers();
           options.onBuild?.(null, result);
         } catch (error) {

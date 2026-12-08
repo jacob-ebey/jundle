@@ -1,0 +1,9 @@
+{
+  "assets": { "binding": "ASSETS", "directory": "./dist/browser" },
+  "compatibility_date": "2026-01-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "main": "src/index.ts",
+  "name": "template-cloudflare",
+  "observability": { "enabled": true },
+  "upload_source_maps": true,
+}
