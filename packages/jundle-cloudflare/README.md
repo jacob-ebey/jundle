@@ -38,6 +38,15 @@ on the dev server links to DevTools. `tunnel: true` starts a Quick
 Tunnel, `tunnel: "name"` a named tunnel, using the `cloudflared`
 binary from `$CLOUDFLARED_PATH` or `PATH`.
 
+workerd forbids `eval` in production, which some development
+builds rely on. `unsafeEvalBinding: "__JUNDLE_UNSAFE_EVAL_BINDING__"`
+(runner-level, or per bundle; `false` opts a bundle out) exposes
+Miniflare's unsafe-eval function as that global in dev and
+preview, and in development mode the plugin defines `eval` as
+that identifier in the bundle, binding it from `env` in modules
+that reference it. Production builds keep the native
+`eval` and never reference the binding.
+
 ## Build, preview, deploy
 
 `build()` writes a generated `wrangler.json` into each cloudflare

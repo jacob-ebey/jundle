@@ -400,6 +400,98 @@ export default {
   });
 });
 
+test("unsafeEvalBinding defines eval in dev and leaves production output alone", async (t) => {
+  const files = {
+    "wrangler.jsonc": wranglerConfig(),
+    "src/index.js": `
+export default {
+  fetch() {
+    try {
+      return Response.json({ sum: eval("1 + 2"), binding: typeof __JUNDLE_UNSAFE_EVAL_BINDING__ });
+    } catch (error) {
+      return Response.json({ error: String(error) });
+    }
+  },
+};
+`,
+  };
+  const root = makeProject(t, files);
+  const config = {
+    root,
+    bundles: { worker: {} },
+    plugins: [
+      cloudflareRunner({
+        bundles: { worker: { persistState: false } },
+        unsafeEvalBinding: "__JUNDLE_UNSAFE_EVAL_BINDING__",
+      }),
+    ],
+  };
+  const server = await startDev(t, root, config);
+  const response = await server.runners.worker.fetch(
+    "./src/index.js",
+    new Request("http://localhost/"),
+  );
+  assert.deepEqual(await response.json(), { sum: 3, binding: "function" });
+  await server.close();
+
+  // A bundle can opt out of the runner-level binding; native
+  // workerd eval then fails as usual.
+  const optedOut = await startDev(t, root, {
+    root,
+    bundles: { worker: {} },
+    plugins: [
+      cloudflareRunner({
+        bundles: { worker: { persistState: false, unsafeEvalBinding: false } },
+        unsafeEvalBinding: "__JUNDLE_UNSAFE_EVAL_BINDING__",
+      }),
+    ],
+  });
+  const optedOutResponse = await optedOut.runners.worker.fetch(
+    "./src/index.js",
+    new Request("http://localhost/"),
+  );
+  assert.match((await optedOutResponse.json()).error, /eval|Code generation/i);
+  await optedOut.close();
+
+  // Production build: no eval define, so the output keeps the
+  // native eval and never references the Miniflare binding
+  // (the source's own typeof probe is the only mention, and
+  // it is not rewritten).
+  await build(config);
+  const built = fs
+    .readdirSync(path.join(root, "dist/worker"))
+    .filter((name) => name.endsWith(".js"))
+    .map((name) => fs.readFileSync(path.join(root, "dist/worker", name), "utf8"))
+    .join("\n");
+  assert.match(built, /eval\(/);
+  assert.doesNotMatch(built, /__JUNDLE_UNSAFE_EVAL_BINDING__\(/);
+
+  // Preview is Miniflare: a development-mode build's eval
+  // define resolves against the binding there too.
+  await build({ ...config, mode: "development" });
+  const preview = await previewCloudflare(config, { port: 0, inspector: false });
+  t.after(() => preview.close());
+  assert.deepEqual(await (await fetch(`${preview.url}/`)).json(), { sum: 3, binding: "function" });
+  await preview.close();
+
+  assert.throws(
+    () =>
+      cloudflareRunner({
+        bundles: { worker: true },
+        unsafeEvalBinding: "not an identifier",
+      }),
+    /unsafeEvalBinding for cloudflareRunner must be a valid identifier/,
+  );
+  assert.throws(
+    () => cloudflareRunner({ bundles: { worker: { unsafeEvalBinding: "eval" } } }),
+    /unsafeEvalBinding for bundle "worker" must be a valid identifier/,
+  );
+  assert.throws(
+    () => cloudflareRunner({ bundles: { worker: true }, nope: true }),
+    /unknown cloudflareRunner option "nope"/,
+  );
+});
+
 test("missing assets directory does not crash dev", async (t) => {
   const root = makeProject(t, {
     "wrangler.jsonc": wranglerConfig({

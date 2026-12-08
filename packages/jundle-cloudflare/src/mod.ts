@@ -199,6 +199,23 @@ export type CloudflareBundleOptions = {
    * Dev always serves the configured directory.
    */
   assetsBundle?: string | false;
+  /**
+   * Name of a Miniflare `unsafeEvalBinding` for this bundle,
+   * e.g. `"__JUNDLE_UNSAFE_EVAL_BINDING__"`. workerd forbids
+   * `eval` (and `new Function`) in production, which some
+   * development builds rely on (React's dev server renderer
+   * probes it); Miniflare can expose an eval-capable
+   * UnsafeEval object on `env` instead. When set, the plugin
+   * passes the binding to Miniflare in dev and preview and,
+   * in development mode only, defines `eval` as that
+   * identifier in this bundle, binding the identifier from
+   * `env` in modules that reference it (a bundle `define`
+   * for `eval` still wins). Production builds keep the
+   * native `eval` and never reference the binding, so
+   * deployed output does not depend on it. `false` opts this
+   * bundle out of a runner-level `unsafeEvalBinding`.
+   */
+  unsafeEvalBinding?: string | false;
 };
 
 export type CloudflareRunnerOptions = {
@@ -208,6 +225,13 @@ export type CloudflareRunnerOptions = {
    * `true` selects the default Wrangler config in the root.
    */
   bundles: Record<string, boolean | CloudflareBundleOptions>;
+  /**
+   * Miniflare `unsafeEvalBinding` global name applied to
+   * every bundle, e.g. `"__JUNDLE_UNSAFE_EVAL_BINDING__"`;
+   * see the per-bundle option. A bundle's own
+   * `unsafeEvalBinding` (including `false`) overrides this.
+   */
+  unsafeEvalBinding?: string;
 };
 
 /** Options for manually dispatching a scheduled handler in dev. */
@@ -273,22 +297,93 @@ const bundleOptionKeys = new Set([
   "observability",
   "logRequests",
   "assetsBundle",
+  "unsafeEvalBinding",
 ]);
 
 function fail(message: string): never {
   throw new Error(`@jundle/cloudflare: ${message}`);
 }
 
+/**
+ * The binding name becomes a global identifier in the Worker
+ * (and the development `eval` define's replacement
+ * expression), so it must be a plain identifier that is not
+ * a reserved word and not `eval` itself.
+ */
+const reservedWords = new Set([
+  "await",
+  "break",
+  "case",
+  "catch",
+  "class",
+  "const",
+  "continue",
+  "debugger",
+  "default",
+  "delete",
+  "do",
+  "else",
+  "eval",
+  "export",
+  "extends",
+  "false",
+  "finally",
+  "for",
+  "function",
+  "if",
+  "import",
+  "in",
+  "instanceof",
+  "new",
+  "null",
+  "return",
+  "super",
+  "switch",
+  "this",
+  "throw",
+  "true",
+  "try",
+  "typeof",
+  "var",
+  "void",
+  "while",
+  "with",
+  "yield",
+]);
+
+function validateUnsafeEvalBinding(value: unknown, where: string): string {
+  if (
+    typeof value !== "string" ||
+    !/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(value) ||
+    reservedWords.has(value)
+  ) {
+    fail(
+      `unsafeEvalBinding ${where} must be a valid identifier name ` +
+        `(e.g. "__JUNDLE_UNSAFE_EVAL_BINDING__"), got ${JSON.stringify(value)}`,
+    );
+  }
+  return value;
+}
+
 function normalizeOptions(options: CloudflareRunnerOptions): Map<string, BundleOptions> {
   if (!options || typeof options !== "object" || !options.bundles) {
     fail("cloudflareRunner requires { bundles: { <bundle>: true | { ... } } }");
   }
+  for (const key of Object.keys(options)) {
+    if (key !== "bundles" && key !== "unsafeEvalBinding") {
+      fail(`unknown cloudflareRunner option "${key}"`);
+    }
+  }
+  const runnerEvalBinding =
+    options.unsafeEvalBinding === undefined
+      ? undefined
+      : validateUnsafeEvalBinding(options.unsafeEvalBinding, "for cloudflareRunner");
   const entries = Object.entries(options.bundles);
   if (entries.length === 0) fail("cloudflareRunner requires at least one bundle");
   const normalized = new Map<string, BundleOptions>();
   for (const [bundle, value] of entries) {
     if (value === true) {
-      normalized.set(bundle, {});
+      normalized.set(bundle, { unsafeEvalBinding: runnerEvalBinding });
     } else if (value && typeof value === "object") {
       for (const key of Object.keys(value)) {
         if (!bundleOptionKeys.has(key)) {
@@ -332,12 +427,24 @@ function normalizeOptions(options: CloudflareRunnerOptions): Map<string, BundleO
           );
         }
       }
-      normalized.set(bundle, value);
+      if (value.unsafeEvalBinding !== undefined && value.unsafeEvalBinding !== false) {
+        validateUnsafeEvalBinding(value.unsafeEvalBinding, `for bundle "${bundle}"`);
+      }
+      normalized.set(bundle, {
+        ...value,
+        unsafeEvalBinding:
+          value.unsafeEvalBinding === undefined ? runnerEvalBinding : value.unsafeEvalBinding,
+      });
     } else {
       fail(`bundle "${bundle}" must be true or an options object`);
     }
   }
   return normalized;
+}
+
+/** Resolved unsafe-eval binding name for a bundle, if enabled. */
+function unsafeEvalBindingName(options: BundleOptions): string | undefined {
+  return typeof options.unsafeEvalBinding === "string" ? options.unsafeEvalBinding : undefined;
 }
 
 /** Wrangler config fields this plugin reads off the normalized config. */
@@ -865,12 +972,23 @@ async function applyConfig(
           ]),
         )
       : undefined;
+    // The unsafe-eval binding exists only inside Miniflare
+    // (dev and preview). Define `eval` as the binding global
+    // in development mode only, so production output keeps
+    // the native `eval` and never references a binding that
+    // deployed workerd does not provide. An explicit bundle
+    // define for `eval` still wins.
+    const evalBinding = unsafeEvalBindingName(options);
     nextBundles[bundle] = {
       ...existing,
       platform,
       entries,
       sourceMaps,
-      define: { ...prepared.define, ...existing.define },
+      define: {
+        ...prepared.define,
+        ...(evalBinding && userConfig.mode === "development" ? { eval: evalBinding } : {}),
+        ...existing.define,
+      },
       graph: {
         ...graph,
         resolution: mergeResolution(graph.resolution, prepared.nodejsCompat, platform),
@@ -1449,12 +1567,21 @@ async function createInstance(
         queueForward,
       });
     }
+    const evalBinding = unsafeEvalBindingName(bundlePrepared.options);
+    if (evalBinding && existingBindingNames(workerOptions).has(evalBinding)) {
+      fail(
+        `unsafeEvalBinding "${evalBinding}" for bundle "${bundle}" collides ` +
+          "with a binding of the same name in its Wrangler config; " +
+          "rename one of them",
+      );
+    }
     workers.push({
       ...workerOptions,
       name: bundlePrepared.workerName,
       modules: true,
       script,
       unsafeUseModuleFallbackService: true,
+      ...(evalBinding ? { unsafeEvalBinding: evalBinding } : {}),
       // Per-worker inspector proxy target; the instance gets
       // an ephemeral inspector port and the host TCP proxy
       // forwards the configured port to the current
@@ -2743,6 +2870,18 @@ export async function previewCloudflare(
         assetsOptions.binding = "ASSETS";
       }
       const main = outputConfig.main ? path.resolve(outputDir, outputConfig.main) : undefined;
+      // Preview is Miniflare, so the unsafe-eval binding is
+      // available here exactly as in dev; a development-mode
+      // build's `eval` define resolves against it, while a
+      // production build never references it.
+      const evalBinding = unsafeEvalBindingName(bundlePrepared.options);
+      if (evalBinding && existingBindingNames(workerOptions).has(evalBinding)) {
+        fail(
+          `unsafeEvalBinding "${evalBinding}" for bundle "${bundle}" collides ` +
+            "with a binding of the same name in its Wrangler config; " +
+            "rename one of them",
+        );
+      }
       workers.push({
         ...workerOptions,
         name: bundlePrepared.workerName,
@@ -2750,6 +2889,7 @@ export async function previewCloudflare(
         modulesRoot: outputDir,
         ...(main ? {} : { script: "export default {};\n" }),
         ...(inspectorEnabled ? { unsafeInspectorProxy: true } : {}),
+        ...(evalBinding ? { unsafeEvalBinding: evalBinding } : {}),
       } as V4WorkerOptions);
     }
     const persist = persistPath(prepared, root);
@@ -2970,9 +3110,55 @@ export function cloudflareRunner(options: CloudflareRunnerOptions): JundlePlugin
   const bundles = normalizeOptions(options);
   const cache: PreparedCache = new Map();
   let runners: CloudflareRunners | undefined;
+  // Miniflare exposes the unsafe-eval binding on `env` (an
+  // UnsafeEval object), not as a global, so the development
+  // `eval` define's target identifier needs a module-scope
+  // binding: modules that reference it get one imported from
+  // `cloudflare:workers`. The define fold runs in core before
+  // plugin transforms, so the identifier is already present
+  // in the content this hook sees. The hook is only installed
+  // when a binding is configured and the mode is development
+  // (see the config hook), so production builds and projects
+  // without the option pay no per-module transform RPC for it.
+  const evalBindings = new Map<string, string>();
+  for (const [bundle, bundleOptions] of bundles) {
+    const name = unsafeEvalBindingName(bundleOptions);
+    if (name) evalBindings.set(bundle, name);
+  }
+  const evalTransform: NonNullable<JundlePlugin["transform"]> = (
+    moduleType,
+    content,
+    _id,
+    _environment,
+    bundleName,
+  ) => {
+    const name = evalBindings.get(bundleName);
+    if (!name || moduleType !== "module" || typeof content !== "string") return null;
+    if (!new RegExp(`\\b${name}\\b`).test(content)) return null;
+    if (content.includes("__jundle_unsafe_eval_env__")) return null;
+    // A module that declares the name itself shadows the
+    // binding; leave it alone.
+    if (new RegExp(`\\b(?:const|let|var|function|class)\\s+${name}\\b`).test(content)) {
+      return null;
+    }
+    const shim =
+      `import { env as __jundle_unsafe_eval_env__ } from "cloudflare:workers"; ` +
+      `const ${name} = __jundle_unsafe_eval_env__.${name} ` +
+      `? (...args) => __jundle_unsafe_eval_env__.${name}.eval(...args) ` +
+      `: globalThis.eval; `;
+    return { content: shim + content, moduleType };
+  };
   const plugin: JundlePlugin = {
     name: "jundle:cloudflare-runner",
-    config: (userConfig) => applyConfig(bundles, userConfig, cache),
+    config: async (userConfig) => {
+      const resolved = await applyConfig(bundles, userConfig, cache);
+      if (evalBindings.size > 0 && userConfig.mode === "development") {
+        plugin.transform = evalTransform;
+      } else {
+        delete plugin.transform;
+      }
+      return resolved;
+    },
     buildEnd: (result, config) => writeOutputConfigs(bundles, cache, result, config),
     configureServer: async (server) => {
       if (!runners) {

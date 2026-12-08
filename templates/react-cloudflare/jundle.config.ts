@@ -31,7 +31,15 @@ export default defineConfig({
       },
     },
   },
-  plugins: [cjsToEsm(), react(), tailwindcss(), cloudflareRunner({ bundles: { worker: true } })],
+  plugins: [
+    cjsToEsm(),
+    react(),
+    tailwindcss(),
+    cloudflareRunner({
+      bundles: { worker: true },
+      unsafeEvalBinding: "__JUNDLE_UNSAFE_EVAL_BINDING__",
+    }),
+  ],
   configureServer(server) {
     return () => {
       server.use(async (request) => {
