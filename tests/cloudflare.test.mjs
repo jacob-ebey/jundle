@@ -1,4 +1,4 @@
-// Behavior tests for @jundle/cloudflare: cloudflareRunner
+// Behavior tests for @jundle/cloudflare: cloudflare
 // dev dispatch through Miniflare/workerd with shallow
 // transform-on-request module fallback, bindings from the
 // Wrangler config, service bindings between bundles, and
@@ -9,11 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 
-import {
-  cloudflareRunner,
-  deployCloudflare,
-  previewCloudflare,
-} from "../packages/jundle-cloudflare/dist/node/mod.js";
+import { cloudflare } from "../packages/jundle-cloudflare/dist/node/mod.js";
 import { build, dev, watch } from "../packages/jundle/dist/node/mod.js";
 
 function makeProject(t, files) {
@@ -153,7 +149,7 @@ function basicConfig(root, extra = {}) {
   return {
     root,
     bundles: { worker: {} },
-    plugins: [cloudflareRunner({ bundles: { worker: true } })],
+    plugins: [cloudflare({ bundles: { worker: true } })],
     publicDir: "static",
     configureServer(server) {
       return () => {
@@ -268,7 +264,7 @@ export default {
     root,
     bundles: { worker: {}, api: {} },
     plugins: [
-      cloudflareRunner({
+      cloudflare({
         bundles: {
           worker: true,
           api: { configPath: "./workers/api/wrangler.jsonc" },
@@ -322,7 +318,7 @@ export default {
   const server = await startDev(t, root, {
     root,
     bundles: { worker: {} },
-    plugins: [cloudflareRunner({ bundles: { worker: true } })],
+    plugins: [cloudflare({ bundles: { worker: true } })],
   });
   const runner = server.runners.worker;
   const get = async (pathname) =>
@@ -374,7 +370,7 @@ export default {
     root,
     bundles: { worker: { define: { __OVERRIDE__: '"user"' } } },
     plugins: [
-      cloudflareRunner({
+      cloudflare({
         bundles: {
           worker: {
             environment: "staging",
@@ -420,7 +416,7 @@ export default {
     root,
     bundles: { worker: {} },
     plugins: [
-      cloudflareRunner({
+      cloudflare({
         bundles: { worker: { persistState: false } },
         unsafeEvalBinding: "__JUNDLE_UNSAFE_EVAL_BINDING__",
       }),
@@ -440,7 +436,7 @@ export default {
     root,
     bundles: { worker: {} },
     plugins: [
-      cloudflareRunner({
+      cloudflare({
         bundles: { worker: { persistState: false, unsafeEvalBinding: false } },
         unsafeEvalBinding: "__JUNDLE_UNSAFE_EVAL_BINDING__",
       }),
@@ -466,29 +462,21 @@ export default {
   assert.match(built, /eval\(/);
   assert.doesNotMatch(built, /__JUNDLE_UNSAFE_EVAL_BINDING__\(/);
 
-  // Preview is Miniflare: a development-mode build's eval
-  // define resolves against the binding there too.
-  await build({ ...config, mode: "development" });
-  const preview = await previewCloudflare(config, { port: 0, inspector: false });
-  t.after(() => preview.close());
-  assert.deepEqual(await (await fetch(`${preview.url}/`)).json(), { sum: 3, binding: "function" });
-  await preview.close();
-
   assert.throws(
     () =>
-      cloudflareRunner({
+      cloudflare({
         bundles: { worker: true },
         unsafeEvalBinding: "not an identifier",
       }),
-    /unsafeEvalBinding for cloudflareRunner must be a valid identifier/,
+    /unsafeEvalBinding for cloudflare must be a valid identifier/,
   );
   assert.throws(
-    () => cloudflareRunner({ bundles: { worker: { unsafeEvalBinding: "eval" } } }),
+    () => cloudflare({ bundles: { worker: { unsafeEvalBinding: "eval" } } }),
     /unsafeEvalBinding for bundle "worker" must be a valid identifier/,
   );
   assert.throws(
-    () => cloudflareRunner({ bundles: { worker: true }, nope: true }),
-    /unknown cloudflareRunner option "nope"/,
+    () => cloudflare({ bundles: { worker: true }, nope: true }),
+    /unknown cloudflare option "nope"/,
   );
 });
 
@@ -503,7 +491,7 @@ test("missing assets directory does not crash dev", async (t) => {
   const server = await startDev(t, root, {
     root,
     bundles: { worker: {} },
-    plugins: [cloudflareRunner({ bundles: { worker: { persistState: false } } })],
+    plugins: [cloudflare({ bundles: { worker: { persistState: false } } })],
   });
   const response = await server.runners.worker.fetch(
     "./src/index.js",
@@ -524,12 +512,12 @@ test("configuration errors are loud", async (t) => {
   await assert.rejects(
     attempt(
       { "wrangler.jsonc": wranglerConfig(), ...index },
-      { plugins: [cloudflareRunner({ bundles: { nope: true } })] },
+      { plugins: [cloudflare({ bundles: { nope: true } })] },
     ),
-    /bundle "nope" is configured for cloudflareRunner but does not exist/,
+    /bundle "nope" is configured for cloudflare but does not exist/,
   );
   await assert.rejects(
-    attempt(index, { plugins: [cloudflareRunner({ bundles: { worker: true } })] }),
+    attempt(index, { plugins: [cloudflare({ bundles: { worker: true } })] }),
     /no Wrangler config for bundle "worker"/,
   );
   await assert.rejects(
@@ -541,14 +529,24 @@ test("configuration errors are loud", async (t) => {
         }),
         ...index,
       },
-      { plugins: [cloudflareRunner({ bundles: { worker: true } })] },
+      { plugins: [cloudflare({ bundles: { worker: true } })] },
     ),
-    /has no "main" and no "assets\.directory"/,
+    /has no "main" and no "assets"/,
+  );
+  await assert.rejects(
+    attempt(
+      {
+        "wrangler.jsonc": wranglerConfig({ assets: { binding: "ASSETS" } }),
+        ...index,
+      },
+      { plugins: [cloudflare({ bundles: { worker: true } })] },
+    ),
+    /declares "assets" without a "directory", and no assets bundle is known/,
   );
   await assert.rejects(
     attempt(
       { "wrangler.jsonc": wranglerConfig({ main: "src/nope.js" }), ...index },
-      { plugins: [cloudflareRunner({ bundles: { worker: true } })] },
+      { plugins: [cloudflare({ bundles: { worker: true } })] },
     ),
     /Wrangler "main" for bundle "worker" does not exist/,
   );
@@ -557,7 +555,7 @@ test("configuration errors are loud", async (t) => {
       { "wrangler.jsonc": wranglerConfig(), ...index },
       {
         bundles: { worker: { platform: "browser" } },
-        plugins: [cloudflareRunner({ bundles: { worker: true } })],
+        plugins: [cloudflare({ bundles: { worker: true } })],
       },
     ),
     /platform "browser"/,
@@ -574,7 +572,7 @@ test("configuration errors are loud", async (t) => {
       },
       {
         bundles: { worker: { platform: "node" } },
-        plugins: [cloudflareRunner({ bundles: { worker: true } })],
+        plugins: [cloudflare({ bundles: { worker: true } })],
       },
     ),
     /does not set the "nodejs_compat" compatibility flag/,
@@ -584,7 +582,7 @@ test("configuration errors are loud", async (t) => {
       { "wrangler.jsonc": wranglerConfig(), ...index },
       {
         plugins: [
-          cloudflareRunner({
+          cloudflare({
             bundles: { worker: { configPath: "./missing/wrangler.jsonc" } },
           }),
         ],
@@ -593,25 +591,23 @@ test("configuration errors are loud", async (t) => {
     /Wrangler config for bundle "worker" does not exist/,
   );
   assert.throws(
-    () => cloudflareRunner({ bundles: { worker: { tunnel: { name: "" } } } }),
+    () => cloudflare({ bundles: { worker: { tunnel: { name: "" } } } }),
     /tunnel for bundle "worker" must be true/,
   );
   assert.throws(
-    () => cloudflareRunner({ bundles: { worker: { inspector: { port: 70000 } } } }),
+    () => cloudflare({ bundles: { worker: { inspector: { port: 70000 } } } }),
     /inspector port for bundle "worker"/,
   );
-  assert.throws(
-    () => cloudflareRunner({ bundles: { worker: { nope: true } } }),
-    /unknown option "nope"/,
-  );
+  assert.throws(() => cloudflare({ bundles: { worker: { nope: true } } }), /unknown option "nope"/);
 });
 
-test("neutral platform, wrangler.toml discovery, TypeScript entry, dynamic imports", async (t) => {
+test("explicit neutral platform wins over nodejs_compat, wrangler.toml discovery, TypeScript entry, dynamic imports", async (t) => {
   const root = makeProject(t, {
     "wrangler.toml": [
       'name = "toml-worker"',
       'main = "src/index.ts"',
       'compatibility_date = "2026-01-01"',
+      'compatibility_flags = ["nodejs_compat"]',
       "[vars]",
       'FOO = "toml-foo"',
       "",
@@ -632,8 +628,8 @@ export default {
   });
   const server = await startDev(t, root, {
     root,
-    bundles: { worker: {} },
-    plugins: [cloudflareRunner({ bundles: { worker: { persistState: false } } })],
+    bundles: { worker: { platform: "neutral" } },
+    plugins: [cloudflare({ bundles: { worker: { persistState: false } } })],
   });
   assert.equal(server.service.graph.bundles.worker.platform, "neutral");
   const response = await server.runners.worker.fetch(
@@ -684,7 +680,7 @@ export default {
   const server = await startDev(t, root, {
     root,
     bundles: { worker: {} },
-    plugins: [cloudflareRunner({ bundles: { worker: { persistState: false } } })],
+    plugins: [cloudflare({ bundles: { worker: { persistState: false } } })],
     publicDir: "static",
     configureServer(server) {
       return () => {
@@ -757,7 +753,7 @@ test("assets html_handling modes, run_worker_first true, and no-binding assets",
       {
         root,
         bundles: { worker: {} },
-        plugins: [cloudflareRunner({ bundles: { worker: { persistState: false } } })],
+        plugins: [cloudflare({ bundles: { worker: { persistState: false } } })],
       },
       { port: 0 },
     );
@@ -824,7 +820,7 @@ export default {
     root,
     bundles: { worker: {}, api: {} },
     plugins: [
-      cloudflareRunner({
+      cloudflare({
         bundles: {
           worker: { persistState: false },
           api: { configPath: "./workers/api/wrangler.jsonc", persistState: false },
@@ -939,7 +935,7 @@ export default {
     root,
     bundles: { worker: {}, tail: {} },
     plugins: [
-      cloudflareRunner({
+      cloudflare({
         bundles: {
           worker: { persistState: false },
           tail: { configPath: "./workers/tail/wrangler.jsonc", persistState: false },
@@ -1034,7 +1030,7 @@ export default {
   const server = await startDev(t, root, {
     root,
     bundles: { worker: {} },
-    plugins: [cloudflareRunner({ bundles: { worker: { persistState: false } } })],
+    plugins: [cloudflare({ bundles: { worker: { persistState: false } } })],
   });
   const get = async (pathname) =>
     server.runners.worker.fetch("./src/index.js", new Request(`http://localhost${pathname}`));
@@ -1086,7 +1082,7 @@ export default {
   const server = await startDev(t, root, {
     root,
     bundles: { worker: {} },
-    plugins: [cloudflareRunner({ bundles: { worker: true } })],
+    plugins: [cloudflare({ bundles: { worker: true } })],
   });
   const runner = server.runners.worker;
   const get = async (pathname, entry = "./src/index.js") =>
@@ -1157,7 +1153,7 @@ test("remote bindings: missing auth and disabled remote are loud, local fallback
     const server = await startDev(t, root, {
       root,
       bundles: { worker: {} },
-      plugins: [cloudflareRunner({ bundles: { worker: { persistState: false } } })],
+      plugins: [cloudflare({ bundles: { worker: { persistState: false } } })],
     });
     await assert.rejects(
       server.runners.worker.fetch("./src/index.js", new Request("http://localhost/")),
@@ -1173,7 +1169,7 @@ test("remote bindings: missing auth and disabled remote are loud, local fallback
       root,
       bundles: { worker: {} },
       plugins: [
-        cloudflareRunner({
+        cloudflare({
           bundles: { worker: { persistState: false, remoteBindings: false } },
         }),
       ],
@@ -1204,7 +1200,7 @@ export default {
       root,
       bundles: { worker: {} },
       plugins: [
-        cloudflareRunner({
+        cloudflare({
           bundles: { worker: { persistState: false, remoteBindings: false } },
         }),
       ],
@@ -1235,7 +1231,7 @@ export default {
   const server = await startDev(t, root, {
     root,
     bundles: { worker: {} },
-    plugins: [cloudflareRunner({ bundles: { worker: { persistState: false } } })],
+    plugins: [cloudflare({ bundles: { worker: { persistState: false } } })],
   });
   const get = async () =>
     (await server.runners.worker.fetch("./src/index.js", new Request("http://localhost/"))).json();
@@ -1290,7 +1286,7 @@ test("cloudflare:* imports outside a Workers bundle fail loudly", async (t) => {
         worker: {},
         browser: { platform: "browser", entries: ["./src/client.js"] },
       },
-      plugins: [cloudflareRunner({ bundles: { worker: true } })],
+      plugins: [cloudflare({ bundles: { worker: true } })],
     }),
     /cloudflare:workers/,
   );
@@ -1323,7 +1319,7 @@ export default class Main extends WorkerEntrypoint {
   const server = await startDev(t, root, {
     root,
     bundles: { worker: {} },
-    plugins: [cloudflareRunner({ bundles: { worker: { persistState: false } } })],
+    plugins: [cloudflare({ bundles: { worker: { persistState: false } } })],
   });
   const runner = server.runners.worker;
   const get = async (pathname) =>
@@ -1345,7 +1341,7 @@ test("missing assets directory recovers when created", async (t) => {
   const server = await startDev(t, root, {
     root,
     bundles: { worker: {} },
-    plugins: [cloudflareRunner({ bundles: { worker: { persistState: false } } })],
+    plugins: [cloudflare({ bundles: { worker: { persistState: false } } })],
   });
   const get = async (pathname) =>
     server.runners.worker.fetch("./src/index.js", new Request(`http://localhost${pathname}`));
@@ -1372,7 +1368,7 @@ test("watch mode rebuilds on wrangler config edits", async (t) => {
     {
       root,
       bundles: { worker: { outDir: "dist" } },
-      plugins: [cloudflareRunner({ bundles: { worker: true } })],
+      plugins: [cloudflare({ bundles: { worker: true } })],
     },
     {
       onBuild(error) {
@@ -1416,7 +1412,7 @@ test("watch mode rebuilds on wrangler config edits", async (t) => {
   );
 });
 
-test("build output config, preview, and deploy dry-run ordering", async (t) => {
+test("build output config supplies assets directory and deploy redirect", async (t) => {
   const root = makeProject(t, {
     "wrangler.jsonc": JSON.stringify({
       name: "api-worker",
@@ -1427,13 +1423,13 @@ test("build output config, preview, and deploy dry-run ordering", async (t) => {
       vars: { FOO: "prod" },
       kv_namespaces: [{ binding: "KV", id: "kv-preview" }],
       services: [{ binding: "OTHER", service: "other-worker" }],
-      assets: { directory: "./public", binding: "ASSETS" },
+      assets: { binding: "ASSETS", run_worker_first: ["/api/*"] },
       env: {
         staging: {
           vars: { FOO: "staging" },
           kv_namespaces: [{ binding: "KV", id: "kv-preview" }],
           services: [{ binding: "OTHER", service: "other-worker" }],
-          assets: { directory: "./public", binding: "ASSETS" },
+          assets: { binding: "ASSETS", run_worker_first: ["/api/*"] },
         },
       },
     }),
@@ -1475,7 +1471,7 @@ export default {
       browser: { platform: "browser", entries: ["./src/client.js"] },
     },
     plugins: [
-      cloudflareRunner({
+      cloudflare({
         bundles: {
           api: { environment: "staging", persistState: false, logRequests: true },
           other: { configPath: "./wrangler-other.jsonc", persistState: false },
@@ -1483,7 +1479,6 @@ export default {
       }),
     ],
   };
-  await assert.rejects(previewCloudflare(config, { port: 0 }), /run build\(\)/);
   const inputBefore = fs.readFileSync(path.join(root, "wrangler.jsonc"), "utf8");
   await build(config);
   assert.equal(fs.readFileSync(path.join(root, "wrangler.jsonc"), "utf8"), inputBefore);
@@ -1495,7 +1490,11 @@ export default {
   assert.equal(outputConfig.vars.FOO, "staging");
   assert.equal(outputConfig.env, undefined);
   assert.equal(outputConfig.upload_source_maps, true);
-  assert.equal(outputConfig.assets.directory, "../browser");
+  assert.deepEqual(outputConfig.assets, {
+    binding: "ASSETS",
+    run_worker_first: ["/api/*"],
+    directory: "../browser",
+  });
   const mainFile = path.join(root, "dist/api", outputConfig.main);
   assert.ok(fs.existsSync(mainFile), `built entry chunk exists: ${mainFile}`);
   assert.ok(fs.existsSync(`${mainFile}.map`), "source map emitted for upload");
@@ -1508,33 +1507,6 @@ export default {
     JSON.parse(fs.readFileSync(path.join(root, ".wrangler/deploy/config.json"), "utf8")),
     { configPath: "../../dist/api/wrangler.json" },
   );
-
-  const preview = await previewCloudflare(config, {
-    bundle: "api",
-    port: 0,
-    inspector: { port: 0 },
-  });
-  t.after(() => preview.close());
-  assert.deepEqual(await (await fetch(`${preview.url}/`)).json(), { foo: "staging" });
-  assert.equal(await (await fetch(`${preview.url}/kv`)).text(), "v");
-  assert.equal(await (await fetch(`${preview.url}/other`)).text(), "other:ok");
-  assert.equal((await fetch(`${preview.url}/client.js`)).status, 200);
-  const inspectorHost = new URL(preview.inspectorUrl).host;
-  const targets = await (await fetch(`http://${inspectorHost}/json/list`)).json();
-  assert.ok(targets.some((target) => target.webSocketDebuggerUrl.includes("api-worker-staging")));
-  await preview.close();
-
-  const deployed = await deployCloudflare(config, { dryRun: true });
-  // Service-binding dependency (other) deploys before api.
-  assert.deepEqual(
-    deployed.map((result) => result.bundle),
-    ["other", "api"],
-  );
-  for (const result of deployed) {
-    assert.ok(result.command.includes("--dry-run"));
-    assert.ok(result.command.includes(result.configPath));
-    assert.match(result.stdout + result.stderr, /dry-run/);
-  }
 });
 
 test("deploy redirect per config directory, including a lone custom config name", async (t) => {
@@ -1558,7 +1530,7 @@ test("deploy redirect per config directory, including a lone custom config name"
     root,
     bundles: { worker: {}, api: {}, custom: {} },
     plugins: [
-      cloudflareRunner({
+      cloudflare({
         bundles: {
           worker: true,
           api: { configPath: "./workers/api/wrangler.jsonc" },
@@ -1592,7 +1564,7 @@ test("two bundles sharing one Wrangler config fail instead of an ambiguous redir
     build({
       root,
       bundles: { one: {}, two: {} },
-      plugins: [cloudflareRunner({ bundles: { one: true, two: true } })],
+      plugins: [cloudflare({ bundles: { one: true, two: true } })],
     }),
     /share the Wrangler config.*cannot name both/,
   );
@@ -1621,7 +1593,7 @@ export default {
     root,
     bundles: { worker: {} },
     plugins: [
-      cloudflareRunner({
+      cloudflare({
         bundles: { worker: { persistState: false, inspector: { port: 0 } } },
       }),
     ],
@@ -1687,7 +1659,7 @@ test("inspector: false disables /__debug", async (t) => {
   const server = await startDev(t, root, {
     root,
     bundles: { worker: {} },
-    plugins: [cloudflareRunner({ bundles: { worker: { persistState: false, inspector: false } } })],
+    plugins: [cloudflare({ bundles: { worker: { persistState: false, inspector: false } } })],
     configureServer(devServer) {
       return () => {
         devServer.use((request) => devServer.runners.worker.fetch("./src/index.js", request));
@@ -1698,7 +1670,7 @@ test("inspector: false disables /__debug", async (t) => {
   assert.equal(await (await fetch(`${server.url}/`)).text(), "ok");
 });
 
-test("assets-only Worker in dev, build output, and preview", async (t) => {
+test("assets-only Worker in dev and build output", async (t) => {
   const root = makeProject(t, {
     "wrangler.jsonc": JSON.stringify({
       name: "assets-only",
@@ -1714,7 +1686,7 @@ test("assets-only Worker in dev, build output, and preview", async (t) => {
   const config = {
     root,
     bundles: { worker: {} },
-    plugins: [cloudflareRunner({ bundles: { worker: { persistState: false } } })],
+    plugins: [cloudflare({ bundles: { worker: { persistState: false } } })],
   };
   const server = await startDev(t, root, config);
   const get = (pathname) =>
@@ -1733,11 +1705,6 @@ test("assets-only Worker in dev, build output, and preview", async (t) => {
     JSON.parse(fs.readFileSync(path.join(root, ".wrangler/deploy/config.json"), "utf8")),
     { configPath: "../../dist/worker/wrangler.json" },
   );
-  const preview = await previewCloudflare(config, { port: 0, inspector: false });
-  t.after(() => preview.close());
-  assert.equal(await (await fetch(`${preview.url}/hello.txt`)).text(), "asset-hello");
-  assert.equal(await (await fetch(`${preview.url}/some/spa/route`)).text(), "<h1>spa</h1>");
-  await preview.close();
 });
 
 test("tunnel: missing cloudflared is loud, quick tunnel URL is parsed", async (t) => {
@@ -1755,7 +1722,7 @@ test("tunnel: missing cloudflared is loud, quick tunnel URL is parsed", async (t
   const config = {
     root,
     bundles: { worker: {} },
-    plugins: [cloudflareRunner({ bundles: { worker: { persistState: false, tunnel: true } } })],
+    plugins: [cloudflare({ bundles: { worker: { persistState: false, tunnel: true } } })],
   };
   process.env.PATH = root;
   delete process.env.CLOUDFLARED_PATH;
@@ -1826,10 +1793,10 @@ test("repeated client asset requests, revalidation, and HEAD all succeed in dev"
   await after.text();
 });
 
-test("assets imports serve the client entry in dev and preview without hard-coded URLs", async (t) => {
+test("assets imports serve the client entry in dev and build without hard-coded URLs", async (t) => {
   const root = makeProject(t, {
     "wrangler.jsonc": wranglerConfig({
-      assets: { directory: "./dist/browser", binding: "ASSETS" },
+      assets: { binding: "ASSETS" },
     }),
     // Stale production output: dev must never serve it for
     // the client entry, and must not need it to exist.
@@ -1873,7 +1840,7 @@ export default {
       browser: { platform: "browser" },
       worker: {},
     },
-    plugins: [cloudflareRunner({ bundles: { worker: true } })],
+    plugins: [cloudflare({ bundles: { worker: true } })],
     configureServer(server) {
       return () => {
         server.use(async (request) => server.runners.worker.fetch("./src/index.js", request));
@@ -1924,19 +1891,33 @@ export default {
   assert.ok(edited, "edited client entry is served fresh in dev");
   await server.close();
 
-  // Production build + preview: fingerprinted Workers
-  // Assets paths, and the DEV-only route folds out.
+  // Production build: fingerprinted Workers Assets paths in
+  // the generated config (assets directory supplied by the
+  // plugin), and the DEV-only route folds out.
   await build(config);
-  const preview = await previewCloudflare(config, { port: 0, inspector: false });
-  t.after(() => preview.close());
-  const previewHome = await (await fetch(`${preview.url}/`)).text();
-  const previewSrc = /<script type="module" src="([^"]+)">/.exec(previewHome)?.[1];
-  const previewStyle = /<link rel="stylesheet" href="([^"]+)">/.exec(previewHome)?.[1];
-  assert.match(previewSrc, /^\/client-[0-9a-f]{8}\.js$/);
-  assert.match(previewStyle, /^\/styles-[0-9a-f]{8}\.css$/);
-  assert.match(await (await fetch(`${preview.url}${previewSrc}`)).text(), /dev-client-v2/);
-  assert.match(await (await fetch(`${preview.url}${previewStyle}`)).text(), /red/);
-  const wellKnown = await fetch(`${preview.url}/.well-known/appspecific/com.chrome.devtools.json`);
-  assert.doesNotMatch(await wellKnown.text(), /"uuid":"dev"/);
-  await preview.close();
+  const outputConfig = JSON.parse(
+    fs.readFileSync(path.join(root, "dist/worker/wrangler.json"), "utf8"),
+  );
+  assert.deepEqual(outputConfig.assets, { binding: "ASSETS", directory: "../browser" });
+  assert.deepEqual(
+    JSON.parse(fs.readFileSync(path.join(root, ".wrangler/deploy/config.json"), "utf8")),
+    { configPath: "../../dist/worker/wrangler.json" },
+  );
+  const browserFiles = fs.readdirSync(path.join(root, "dist/browser"));
+  const clientFile = browserFiles.find((name) => /^client-[0-9a-f]{8}\.js$/.test(name));
+  const styleFile = browserFiles.find((name) => /^styles-[0-9a-f]{8}\.css$/.test(name));
+  assert.ok(clientFile, `fingerprinted client chunk in ${browserFiles}`);
+  assert.ok(styleFile, `fingerprinted stylesheet in ${browserFiles}`);
+  assert.match(
+    fs.readFileSync(path.join(root, "dist/browser", clientFile), "utf8"),
+    /dev-client-v2/,
+  );
+  assert.match(fs.readFileSync(path.join(root, "dist/browser", styleFile), "utf8"), /red/);
+  const workerFiles = fs.readdirSync(path.join(root, "dist/worker"));
+  const workerCode = workerFiles
+    .filter((name) => name.endsWith(".js"))
+    .map((name) => fs.readFileSync(path.join(root, "dist/worker", name), "utf8"))
+    .join("\n");
+  assert.match(workerCode, new RegExp(clientFile.replace(".", "\\.")));
+  assert.doesNotMatch(workerCode, /"uuid":"dev"/);
 });

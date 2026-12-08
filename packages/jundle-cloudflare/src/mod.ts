@@ -1,4 +1,4 @@
-// cloudflareRunner plugin: explicit runners, one Miniflare
+// cloudflare plugin: explicit runners, one Miniflare
 // instance per dev generation containing every configured
 // bundle's Worker (so service bindings between bundles stay
 // local), each Worker in its own workerd isolate. Modules are
@@ -40,17 +40,17 @@
 // at the client bundle's output (see `assetsBundle`), and a
 // named environment is flattened into the output config
 // (Wrangler's normalization merges `env.<name>` and suffixes
-// the Worker name), so preview/deploy use the output config
+// the Worker name), so Wrangler uses the output config
 // as-is with no `--env`. It also writes the deploy redirect
 // Wrangler itself defines for generated configs
 // (`.wrangler/deploy/config.json` beside the input config,
 // `{ "configPath": ... }` relative to the redirect file),
 // so plain `wrangler dev` / `wrangler deploy` after a build
 // run against the compiled output, as with the official
-// Vite plugin. `previewCloudflare(config)` serves
-// that built output in Miniflare; `deployCloudflare(config)`
-// hands it to `wrangler deploy`, service-binding
-// dependencies first.
+// Vite plugin. The user config only declares the assets
+// binding (`"assets": { "binding": "ASSETS" }`); the plugin
+// supplies `assets.directory` (the client bundle's output)
+// to the generated config, and to Miniflare in dev.
 //
 // Inspector: enabled by default on port 9229. Generations
 // coexist as separate Miniflare instances, each with its own
@@ -64,7 +64,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
-import { builtinModules, createRequire } from "node:module";
+import { builtinModules } from "node:module";
 import net from "node:net";
 import path from "node:path";
 
@@ -182,21 +182,24 @@ export type CloudflareBundleOptions = {
    */
   observability?: boolean;
   /**
-   * Log requests reaching the Miniflare entry socket
-   * (preview; dev dispatch bypasses the entry socket, so
-   * this has no effect there). Defaults to false.
+   * Log requests reaching the Miniflare entry socket.
+   * Defaults to false.
    */
   logRequests?: boolean;
   /**
-   * Which bundle's output directory the generated output
-   * config's `assets.directory` points at, when the
-   * Wrangler config declares assets. Defaults to the
-   * config's `clientBundle` (or a bundle named `browser`
-   * when present): the built client is what Workers Assets
-   * serves in production. A string names another bundle;
-   * `false` keeps the configured assets directory (rebased
-   * relative to the output config) for static asset dirs.
-   * Dev always serves the configured directory.
+   * Which bundle's output directory `assets.directory`
+   * points at, when the Wrangler config declares assets.
+   * The user config only needs the binding
+   * (`"assets": { "binding": "ASSETS" }`); the plugin
+   * supplies the directory in the generated output config
+   * and in dev. Defaults to the config's `clientBundle`
+   * (or a bundle named `browser` when present): the built
+   * client is what Workers Assets serves. A string names
+   * another bundle; `false` keeps a configured
+   * `assets.directory` (rebased relative to the output
+   * config) for static asset dirs, in dev and production.
+   * A configured directory otherwise wins in dev, while
+   * the generated config points at the assets bundle.
    */
   assetsBundle?: string | false;
   /**
@@ -206,7 +209,7 @@ export type CloudflareBundleOptions = {
    * development builds rely on (React's dev server renderer
    * probes it); Miniflare can expose an eval-capable
    * UnsafeEval object on `env` instead. When set, the plugin
-   * passes the binding to Miniflare in dev and preview and,
+   * passes the binding to Miniflare in dev and,
    * in development mode only, defines `eval` as that
    * identifier in this bundle, binding the identifier from
    * `env` in modules that reference it (a bundle `define`
@@ -218,7 +221,7 @@ export type CloudflareBundleOptions = {
   unsafeEvalBinding?: string | false;
 };
 
-export type CloudflareRunnerOptions = {
+export type CloudflareOptions = {
   /**
    * Bundles to run as Workers, keyed by bundle name. Each
    * bundle has its own Wrangler config and workerd isolate;
@@ -278,8 +281,8 @@ export type CloudflareModuleRunner = ModuleRunner & {
    * connected Node socket (TCP) or dgram socket (UDP). In
    * dev the triggers listen on ephemeral ports (generations
    * coexist, so the configured port cannot be bound by
-   * every generation); the configured port listens in
-   * preview and production.
+   * every generation); the configured port listens under
+   * `wrangler dev` and in production.
    */
   connect(entry: string | EntryConfig, options?: CloudflareConnectOptions): Promise<net.Socket>;
 };
@@ -365,21 +368,21 @@ function validateUnsafeEvalBinding(value: unknown, where: string): string {
   return value;
 }
 
-function normalizeOptions(options: CloudflareRunnerOptions): Map<string, BundleOptions> {
+function normalizeOptions(options: CloudflareOptions): Map<string, BundleOptions> {
   if (!options || typeof options !== "object" || !options.bundles) {
-    fail("cloudflareRunner requires { bundles: { <bundle>: true | { ... } } }");
+    fail("cloudflare requires { bundles: { <bundle>: true | { ... } } }");
   }
   for (const key of Object.keys(options)) {
     if (key !== "bundles" && key !== "unsafeEvalBinding") {
-      fail(`unknown cloudflareRunner option "${key}"`);
+      fail(`unknown cloudflare option "${key}"`);
     }
   }
   const runnerEvalBinding =
     options.unsafeEvalBinding === undefined
       ? undefined
-      : validateUnsafeEvalBinding(options.unsafeEvalBinding, "for cloudflareRunner");
+      : validateUnsafeEvalBinding(options.unsafeEvalBinding, "for cloudflare");
   const entries = Object.entries(options.bundles);
-  if (entries.length === 0) fail("cloudflareRunner requires at least one bundle");
+  if (entries.length === 0) fail("cloudflare requires at least one bundle");
   const normalized = new Map<string, BundleOptions>();
   for (const [bundle, value] of entries) {
     if (value === true) {
@@ -567,21 +570,53 @@ function preparedStamp(configPath: string, environment: string | undefined): str
     .join("\0");
 }
 
+/**
+ * Output directory of the bundle whose built files Workers
+ * Assets serves for `bundle`: the `assetsBundle` option, else
+ * the config's `clientBundle`, else a bundle named `browser`.
+ * `assetsBundle: false` (static configured directory) and no
+ * candidate bundle both yield undefined.
+ */
+function assetsDirectory(
+  root: string,
+  bundle: string,
+  options: BundleOptions,
+  config: JundleConfig,
+): string | undefined {
+  if (options.assetsBundle === false) return undefined;
+  const assetsBundle =
+    options.assetsBundle ??
+    config.clientBundle ??
+    (config.bundles?.browser ? "browser" : undefined);
+  if (!assetsBundle) return undefined;
+  if (!config.bundles?.[assetsBundle]) {
+    fail(
+      `assetsBundle "${assetsBundle}" for bundle "${bundle}" is not a bundle ` +
+        `in the jundle config (bundles: ${Object.keys(config.bundles ?? {}).join(", ") || "none"})`,
+    );
+  }
+  const outDir =
+    config.bundles[assetsBundle]?.outDir ?? path.join(config.output?.dir ?? "dist", assetsBundle);
+  return path.resolve(root, outDir);
+}
+
 async function prepareBundle(
   root: string,
   bundle: string,
   options: BundleOptions,
   cache: PreparedCache,
+  config: JundleConfig,
 ): Promise<PreparedBundle> {
   const configPath = resolveConfigPath(root, bundle, options);
-  const stamp = preparedStamp(configPath, options.environment);
+  const directory = assetsDirectory(root, bundle, options, config);
+  const stamp = `${preparedStamp(configPath, options.environment)}\0${directory ?? ""}`;
   const cached = cache.get(bundle);
   if (cached && cached.stamp === stamp) {
     const prepared = await cached.prepared;
     if (!prepared.main || fs.existsSync(prepared.main)) return prepared;
     cache.delete(bundle);
   }
-  const prepared = prepareBundleUncached(bundle, options, configPath);
+  const prepared = prepareBundleUncached(bundle, options, configPath, directory);
   cache.set(bundle, { stamp, prepared });
   try {
     return await prepared;
@@ -603,6 +638,7 @@ async function prepareBundleUncached(
   bundle: string,
   options: BundleOptions,
   configPath: string,
+  directory: string | undefined,
 ): Promise<PreparedBundle> {
   const configDir = path.dirname(configPath);
   let config: WranglerConfig;
@@ -621,6 +657,22 @@ async function prepareBundleUncached(
         `${error instanceof Error ? error.message : String(error)}`,
     );
   }
+  // The user config declares only the assets binding; the
+  // plugin supplies the directory (the assets bundle's
+  // output) so Wrangler derives routing/binding options and
+  // the generated output config carries it. A configured
+  // directory is left alone. The input file is never mutated.
+  if (config.assets && !config.assets.directory) {
+    if (!directory) {
+      fail(
+        `Wrangler config for bundle "${bundle}" (${configPath}) declares ` +
+          '"assets" without a "directory", and no assets bundle is known: ' +
+          "set clientBundle (or the bundle's assetsBundle option), or " +
+          'configure "assets.directory"',
+      );
+    }
+    config = { ...config, assets: { ...config.assets, directory } };
+  }
   // Assets-only Workers (assets, no main) are supported:
   // Miniflare serves them from an empty script with the
   // assets routing has_user_worker: false, as Wrangler does.
@@ -628,7 +680,7 @@ async function prepareBundleUncached(
   if (!config.main && !config.assets?.directory) {
     fail(
       `Wrangler config for bundle "${bundle}" (${configPath}) has no "main" ` +
-        'and no "assets.directory"; a Worker needs one or the other',
+        'and no "assets"; a Worker needs one or the other',
     );
   }
   const main = config.main ? path.resolve(configDir, config.main) : undefined;
@@ -927,11 +979,11 @@ async function applyConfig(
     const existing = nextBundles[bundle];
     if (!existing) {
       fail(
-        `bundle "${bundle}" is configured for cloudflareRunner but does not exist ` +
+        `bundle "${bundle}" is configured for cloudflare but does not exist ` +
           `in the jundle config (bundles: ${Object.keys(nextBundles).join(", ") || "none"})`,
       );
     }
-    const prepared = await prepareBundle(root, bundle, options, cache);
+    const prepared = await prepareBundle(root, bundle, options, cache, userConfig);
     let platform = existing.platform;
     if (platform === "browser") {
       fail(
@@ -973,7 +1025,7 @@ async function applyConfig(
         )
       : undefined;
     // The unsafe-eval binding exists only inside Miniflare
-    // (dev and preview). Define `eval` as the binding global
+    // (dev). Define `eval` as the binding global
     // in development mode only, so production output keeps
     // the native `eval` and never references a binding that
     // deployed workerd does not provide. An explicit bundle
@@ -1183,7 +1235,7 @@ function resolveCloudflared(): string | undefined {
  * Structured worker logs re-printed on the host console at
  * their level. Installing the handler replaces workerd's
  * own printing, so this is what surfaces `console.*` from
- * Workers in dev and preview.
+ * Workers in dev.
  */
 function printStructuredLog(log: { level: string; message: string }): void {
   const method =
@@ -1417,7 +1469,7 @@ async function createInstance(
 ): Promise<Instance> {
   const prepared = new Map<string, PreparedBundle>();
   for (const [bundle, options] of bundles) {
-    prepared.set(bundle, await prepareBundle(service.root, bundle, options, cache));
+    prepared.set(bundle, await prepareBundle(service.root, bundle, options, cache, service.config));
   }
   const workerNames = new Map<string, string>();
   const nameOwners = new Map<string, string>();
@@ -1502,7 +1554,7 @@ async function createInstance(
     // generation would fail to start on the first edit.
     // Dev instances therefore use ephemeral connect ports;
     // dispatch goes through runner.connect(). The configured
-    // port is honored in preview/deploy output. Warn once
+    // port is honored by wrangler/production. Warn once
     // so the missing external listener is not silent.
     const connectHandlers = workerOptions.connectHandlers as
       | { protocol: string; port: number }[]
@@ -1514,7 +1566,7 @@ async function createInstance(
         console.warn(
           `@jundle/cloudflare: connect triggers for bundle "${bundle}" use ` +
             "ephemeral ports in dev (generations coexist); dispatch with " +
-            "runner.connect() — the configured port listens in preview/deploy",
+            "runner.connect() — the configured port listens under wrangler dev/production",
         );
       }
       workerOptions.connectHandlers = connectHandlers.map((handler) => ({
@@ -1817,7 +1869,13 @@ class CloudflareRunners {
       selection = (async () => {
         const defaults = new Map<string, string>();
         for (const [bundle, options] of this.bundles) {
-          const prepared = await prepareBundle(this.service.root, bundle, options, this.cache);
+          const prepared = await prepareBundle(
+            this.service.root,
+            bundle,
+            options,
+            this.cache,
+            this.service.config,
+          );
           // Assets-only bundles have no entry; "" is their
           // selection sentinel.
           defaults.set(
@@ -1991,7 +2049,13 @@ class CloudflareRunners {
       const rows: string[] = [];
       for (const name of bundle ? [bundle] : [...inspector.enabled]) {
         const options = this.bundles.get(name) as BundleOptions;
-        const prepared = await prepareBundle(this.service.root, name, options, this.cache);
+        const prepared = await prepareBundle(
+          this.service.root,
+          name,
+          options,
+          this.cache,
+          this.service.config,
+        );
         const ws = `${host}:${port}/${prepared.workerName}`;
         const devtools =
           "https://devtools.devprod.cloudflare.dev/js_app" +
@@ -2108,7 +2172,13 @@ class CloudflareRunners {
     if (tunnel.name) {
       try {
         const options = this.bundles.get(tunnel.bundle) as BundleOptions;
-        const prepared = await prepareBundle(this.service.root, tunnel.bundle, options, this.cache);
+        const prepared = await prepareBundle(
+          this.service.root,
+          tunnel.bundle,
+          options,
+          this.cache,
+          this.service.config,
+        );
         const resolved = await unstable_resolveNamedTunnel(tunnel.name, origin, {
           accountId: prepared.config.account_id,
           complianceRegion: prepared.config.compliance_region as never,
@@ -2188,7 +2258,13 @@ class CloudflareRunners {
       const pin = this.service.pinGeneration();
       try {
         const options = this.bundles.get(bundle) as BundleOptions;
-        const prepared = await prepareBundle(this.service.root, bundle, options, this.cache);
+        const prepared = await prepareBundle(
+          this.service.root,
+          bundle,
+          options,
+          this.cache,
+          this.service.config,
+        );
         // Assets-only bundles have no entry to select; the
         // entry argument is ignored and assets routing (or
         // its 404) answers. Scheduled/email/connect dispatch
@@ -2352,6 +2428,7 @@ class CloudflareRunners {
             bundle,
             bundleOptions,
             this.cache,
+            this.service.config,
           );
           if (!prepared.main) {
             fail(`bundle "${bundle}" is assets-only; it has no connect handler`);
@@ -2424,25 +2501,9 @@ class CloudflareRunners {
   }
 }
 
-/** Plugin state preview/deploy recover from the config's plugin list. */
-const cloudflareState = Symbol("jundle:cloudflare-state");
-
-type CloudflareState = {
-  bundles: Map<string, BundleOptions>;
-  cache: PreparedCache;
-};
-
 function canonicalRoot(config: JundleConfig): string {
   const unresolved = path.resolve(config.root ?? process.cwd());
   return fs.existsSync(unresolved) ? fs.realpathSync(unresolved) : unresolved;
-}
-
-/** Bundle output directory, mirroring the core's default rule. */
-function bundleOutDir(config: JundleConfig, bundle: string): string {
-  const root = canonicalRoot(config);
-  const outDir =
-    config.bundles?.[bundle]?.outDir ?? path.join(config.output?.dir ?? "dist", bundle);
-  return path.resolve(root, outDir);
 }
 
 function relativePosix(fromDir: string, to: string): string {
@@ -2457,7 +2518,7 @@ function relativePosix(fromDir: string, to: string): string {
  * is flattened: Wrangler's normalization already merged
  * `env.<name>` into the top level (and suffixed the Worker
  * name), so the output config has no `env` block and
- * preview/deploy must not pass `--env`.
+ * Wrangler must not pass `--env` against it.
  */
 async function writeOutputConfigs(
   bundles: Map<string, BundleOptions>,
@@ -2472,7 +2533,7 @@ async function writeOutputConfigs(
     if (!manifestBundle) {
       fail(`bundle "${bundle}" is missing from the build manifest`);
     }
-    const prepared = await prepareBundle(root, bundle, options, cache);
+    const prepared = await prepareBundle(root, bundle, options, cache, config);
     const outputDir = path.resolve(root, manifestBundle.outDir);
     const output = JSON.parse(JSON.stringify(prepared.config)) as Record<string, unknown>;
     // Wrangler-internal normalization fields, the custom
@@ -2647,7 +2708,7 @@ function warnRedirectSkipped(key: string, message: string): void {
  * config directory, claimed by the bundle whose config is
  * the discovered file (the entry Worker; auxiliary bundles
  * with custom config names in the same directory deploy via
- * `deployCloudflare` or `wrangler deploy -c <output>`). A
+ * `wrangler deploy -c <output>`). A
  * lone bundle with a custom config name still gets a
  * redirect, enabling plain `wrangler` from its config
  * directory. Runs on every buildEnd, watch rebuilds
@@ -2676,7 +2737,7 @@ function writeDeployRedirects(
           `bundles ${claimants.map((entry) => `"${entry.bundle}"`).join(", ")} share the ` +
             `Wrangler config ${discoveredReal} but build different output configs; ` +
             "a single .wrangler/deploy/config.json redirect cannot name both — " +
-            "give each bundle its own config directory, or deploy with deployCloudflare",
+            "give each bundle its own config directory, or deploy each with `wrangler deploy -c <output wrangler.json>`",
         );
       }
       claimant = claimants[0];
@@ -2692,7 +2753,7 @@ function writeDeployRedirects(
             ? `plain wrangler there uses ${discovered}, which no cloudflare bundle builds`
             : `bundles ${group.map((entry) => `"${entry.bundle}"`).join(", ")} share the ` +
               "directory with custom config names, so plain wrangler cannot tell them apart") +
-          "; deploy with deployCloudflare or `wrangler deploy -c <output wrangler.json>`",
+          "; deploy with `wrangler deploy -c <output wrangler.json>`",
       );
       continue;
     }
@@ -2709,404 +2770,7 @@ function writeDeployRedirects(
   }
 }
 
-/**
- * Recover the cloudflareRunner state from a config and run
- * plugin config hooks (as build does) to resolve bundle
- * output directories. Preview/deploy take the same config
- * object the build took.
- */
-/** Config as `defineConfig` returns it: object, promise, or factory. */
-export type CloudflareConfigInput =
-  | JundleConfig
-  | Promise<JundleConfig>
-  | (() => JundleConfig | Promise<JundleConfig>);
-
-async function resolveCloudflareConfig(input: CloudflareConfigInput): Promise<{
-  state: CloudflareState;
-  resolved: JundleConfig;
-  root: string;
-}> {
-  const config = await (typeof input === "function" ? input() : input);
-  const pluginsOf = (cfg: JundleConfig) =>
-    (cfg.plugins ?? []).filter(
-      (plugin): plugin is JundlePlugin => typeof plugin === "object" && plugin !== null,
-    );
-  const plugin = pluginsOf(config).find(
-    (candidate) => (candidate as Record<symbol, unknown>)[cloudflareState],
-  );
-  if (!plugin) {
-    fail(
-      "no cloudflareRunner plugin in the config; preview/deploy take the " +
-        "same config object build() took, including cloudflareRunner(...)",
-    );
-  }
-  const state = (plugin as Record<symbol, CloudflareState>)[cloudflareState];
-  let resolved = config;
-  const seen = new Set<JundlePlugin>();
-  for (;;) {
-    const next = pluginsOf(resolved).find((candidate) => !seen.has(candidate));
-    if (!next) break;
-    seen.add(next);
-    resolved = (await next.config?.(resolved)) || resolved;
-  }
-  return { state, resolved, root: canonicalRoot(resolved) };
-}
-
-function outputConfigPath(config: JundleConfig, bundle: string): string {
-  const configPath = path.join(bundleOutDir(config, bundle), "wrangler.json");
-  if (!fs.existsSync(configPath)) {
-    fail(
-      `no generated output config for bundle "${bundle}" at ${configPath}; ` +
-        "run build() with this config first",
-    );
-  }
-  return configPath;
-}
-
-export type CloudflarePreviewOptions = {
-  /** Bundle served at the preview URL. Defaults to the first configured. */
-  bundle?: string;
-  port?: number;
-  host?: string;
-  /**
-   * Inspector for the preview instance. Enabled by default
-   * on port 9229; `{ port, host }` overrides, `false`
-   * disables.
-   */
-  inspector?: boolean | { port?: number; host?: string };
-};
-
-export type CloudflarePreview = {
-  url: string;
-  inspectorUrl?: string;
-  close(): Promise<void>;
-};
-
-/**
- * Serve the built output (generated `wrangler.json` per
- * bundle, from a prior `build()` with the same config) in
- * Miniflare/workerd: every bundle is a Worker in one
- * instance so service bindings stay local, the primary
- * bundle answers at `url` with Workers Assets routing, and
- * the inspector is available unless disabled.
- */
-export async function previewCloudflare(
-  config: CloudflareConfigInput,
-  options: CloudflarePreviewOptions = {},
-): Promise<CloudflarePreview> {
-  const { state, resolved, root } = await resolveCloudflareConfig(config);
-  const bundleNames = [...state.bundles.keys()];
-  const primary = options.bundle ?? bundleNames[0];
-  if (!state.bundles.has(primary)) {
-    fail(`preview bundle "${primary}" is not a cloudflareRunner bundle`);
-  }
-  const ordered = [primary, ...bundleNames.filter((name) => name !== primary)];
-  const prepared = new Map<string, PreparedBundle>();
-  for (const bundle of ordered) {
-    prepared.set(
-      bundle,
-      await prepareBundle(root, bundle, state.bundles.get(bundle) as BundleOptions, state.cache),
-    );
-  }
-  const inspectorEnabled = options.inspector !== false;
-  const inspectorPort =
-    typeof options.inspector === "object" ? (options.inspector.port ?? 9229) : 9229;
-  const inspectorHost = typeof options.inspector === "object" ? options.inspector.host : undefined;
-  const remote = new RemoteSessions();
-  const workers: V4WorkerOptions[] = [];
-  try {
-    for (const bundle of ordered) {
-      const bundlePrepared = prepared.get(bundle) as PreparedBundle;
-      const configPath = outputConfigPath(resolved, bundle);
-      const outputDir = path.dirname(configPath);
-      let outputConfig: WranglerConfig;
-      try {
-        outputConfig = unstable_readConfig({ config: configPath }) as WranglerConfig;
-      } catch (error) {
-        fail(
-          `failed to read generated output config for bundle "${bundle}" (${configPath}): ` +
-            `${error instanceof Error ? error.message : String(error)}`,
-        );
-      }
-      const connectionString = await remote.connectionString(bundlePrepared);
-      let derived: ReturnType<typeof unstable_getMiniflareWorkerOptions>;
-      try {
-        derived = unstable_getMiniflareWorkerOptions(
-          outputConfig as Unstable_Config,
-          undefined,
-          connectionString ? { remoteProxyConnectionString: connectionString as never } : undefined,
-        );
-      } catch (error) {
-        fail(
-          `failed to derive Miniflare options for preview bundle "${bundle}" (${configPath}): ` +
-            `${error instanceof Error ? error.message : String(error)}`,
-        );
-      }
-      const workerOptions = { ...derived.workerOptions } as Record<string, unknown>;
-      delete workerOptions.modulesRules;
-      // Vars/secrets from beside the input config, as in dev.
-      try {
-        const vars = unstable_getVarsForDev(
-          bundlePrepared.configPath,
-          undefined,
-          bundlePrepared.config.vars as never,
-          bundlePrepared.options.environment,
-          true,
-          bundlePrepared.config.secrets as never,
-        );
-        const bindings = { ...(workerOptions.bindings as Record<string, unknown>) };
-        for (const [name, binding] of Object.entries(vars)) {
-          bindings[name] = (binding as { value: unknown }).value;
-        }
-        workerOptions.bindings = bindings;
-      } catch (error) {
-        fail(
-          `failed to load vars/secrets for preview bundle "${bundle}": ` +
-            `${error instanceof Error ? error.message : String(error)}`,
-        );
-      }
-      const assetsOptions = workerOptions.assets as Record<string, unknown> | undefined;
-      if (!bundlePrepared.main && assetsOptions && !assetsOptions.binding) {
-        assetsOptions.binding = "ASSETS";
-      }
-      const main = outputConfig.main ? path.resolve(outputDir, outputConfig.main) : undefined;
-      // Preview is Miniflare, so the unsafe-eval binding is
-      // available here exactly as in dev; a development-mode
-      // build's `eval` define resolves against it, while a
-      // production build never references it.
-      const evalBinding = unsafeEvalBindingName(bundlePrepared.options);
-      if (evalBinding && existingBindingNames(workerOptions).has(evalBinding)) {
-        fail(
-          `unsafeEvalBinding "${evalBinding}" for bundle "${bundle}" collides ` +
-            "with a binding of the same name in its Wrangler config; " +
-            "rename one of them",
-        );
-      }
-      workers.push({
-        ...workerOptions,
-        name: bundlePrepared.workerName,
-        modules: main ? builtModules(outputDir, main) : true,
-        modulesRoot: outputDir,
-        ...(main ? {} : { script: "export default {};\n" }),
-        ...(inspectorEnabled ? { unsafeInspectorProxy: true } : {}),
-        ...(evalBinding ? { unsafeEvalBinding: evalBinding } : {}),
-      } as V4WorkerOptions);
-    }
-    const persist = persistPath(prepared, root);
-    const logRequests = [...state.bundles.values()].some(
-      (bundleOptions) => bundleOptions.logRequests,
-    );
-    const miniflare = new Miniflare(
-      convertV4MiniflareOptions({
-        workers,
-        host: options.host ?? "127.0.0.1",
-        port: options.port ?? 4173,
-        ...(inspectorEnabled ? { inspectorPort, inspectorHost } : {}),
-        unsafeObservability: [...prepared.values()].some((p) => p.observability),
-        handleStructuredLogs: printStructuredLog,
-        ...(logRequests ? { logRequests: true, log: new Log(LogLevel.INFO) } : {}),
-        ...(persist === false ? {} : { resourcePersistencePath: path.join(persist, "v3") }),
-      } as V4MiniflareOptions),
-    );
-    const readyAt = Date.now();
-    try {
-      const url = await miniflare.ready;
-      const inspectorUrl = inspectorEnabled ? (await miniflare.getInspectorURL()).href : undefined;
-      let closed = false;
-      return {
-        url: url.href.replace(/\/$/, ""),
-        inspectorUrl,
-        async close() {
-          if (closed) return;
-          closed = true;
-          await disposeMiniflare(miniflare, inspectorEnabled, readyAt).catch(() => {});
-          await remote.close();
-        },
-      };
-    } catch (error) {
-      await disposeMiniflare(miniflare, inspectorEnabled, readyAt).catch(() => {});
-      throw error;
-    }
-  } catch (error) {
-    await remote.close().catch(() => {});
-    if (error instanceof Error && error.message.startsWith("@jundle/cloudflare:")) throw error;
-    fail(`preview failed to start: ${error instanceof Error ? error.message : String(error)}`);
-  }
-}
-
-/** Built JS/WASM modules in an output directory, entry first. */
-function builtModules(
-  outputDir: string,
-  main: string,
-): { type: "ESModule" | "CompiledWasm"; path: string }[] {
-  const modules: { type: "ESModule" | "CompiledWasm"; path: string }[] = [];
-  const walk = (dir: string) => {
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      const file = path.join(dir, entry.name);
-      if (entry.isDirectory()) walk(file);
-      else if (/\.m?js$/.test(entry.name)) modules.push({ type: "ESModule", path: file });
-      else if (entry.name.endsWith(".wasm")) {
-        modules.push({ type: "CompiledWasm", path: file });
-      }
-    }
-  };
-  walk(outputDir);
-  modules.sort((a, b) =>
-    a.path === main ? -1 : b.path === main ? 1 : a.path.localeCompare(b.path),
-  );
-  if (!modules.some((module) => module.path === main)) {
-    fail(`built entry chunk does not exist: ${main}; run build() first`);
-  }
-  return modules;
-}
-
-export type CloudflareDeployOptions = {
-  /** Pass `--dry-run` to wrangler: compile and check, upload nothing. */
-  dryRun?: boolean;
-  /** Extra arguments appended to every `wrangler deploy` invocation. */
-  args?: string[];
-};
-
-export type CloudflareDeployResult = {
-  bundle: string;
-  workerName: string;
-  configPath: string;
-  command: string[];
-  stdout: string;
-  stderr: string;
-};
-
-/**
- * Deploy the built output: `wrangler deploy --config
- * <output wrangler.json>` per bundle, service-binding (and
- * Durable Object script) dependencies first so bindings
- * resolve against already-deployed Workers. The wrangler
- * binary is resolved from the project root (peer
- * dependency); missing wrangler is a loud error. Output is
- * echoed to the host console and returned per bundle.
- */
-export async function deployCloudflare(
-  config: CloudflareConfigInput,
-  options: CloudflareDeployOptions = {},
-): Promise<CloudflareDeployResult[]> {
-  const { state, resolved, root } = await resolveCloudflareConfig(config);
-  const wranglerBin = resolveWranglerBin(root);
-  type Target = {
-    bundle: string;
-    workerName: string;
-    configPath: string;
-    dependencies: Set<string>;
-  };
-  const targets = new Map<string, Target>();
-  const workerToBundle = new Map<string, string>();
-  for (const [bundle, bundleOptions] of state.bundles) {
-    const prepared = await prepareBundle(root, bundle, bundleOptions, state.cache);
-    targets.set(bundle, {
-      bundle,
-      workerName: prepared.workerName,
-      configPath: outputConfigPath(resolved, bundle),
-      dependencies: new Set(),
-    });
-    workerToBundle.set(prepared.workerName, bundle);
-  }
-  for (const [bundle, bundleOptions] of state.bundles) {
-    const prepared = await prepareBundle(root, bundle, bundleOptions, state.cache);
-    const target = targets.get(bundle) as Target;
-    const services = prepared.config.services ?? [];
-    const scriptNames = (prepared.config.durable_objects?.bindings ?? [])
-      .map((binding) => binding.script_name)
-      .filter((name): name is string => Boolean(name));
-    for (const dependencyName of [
-      ...services.map((service) => service.service).filter(Boolean),
-      ...scriptNames,
-    ] as string[]) {
-      const dependency = workerToBundle.get(dependencyName);
-      if (dependency && dependency !== bundle) target.dependencies.add(dependency);
-    }
-  }
-  // Dependencies first; a cycle is a loud error, not an
-  // arbitrary order.
-  const ordered: Target[] = [];
-  const visiting = new Set<string>();
-  const visited = new Set<string>();
-  const visit = (bundle: string, trail: string[]) => {
-    if (visited.has(bundle)) return;
-    if (visiting.has(bundle)) {
-      fail(`service-binding dependency cycle: ${[...trail, bundle].join(" -> ")}`);
-    }
-    visiting.add(bundle);
-    const target = targets.get(bundle) as Target;
-    for (const dependency of target.dependencies) visit(dependency, [...trail, bundle]);
-    visiting.delete(bundle);
-    visited.add(bundle);
-    ordered.push(target);
-  };
-  for (const bundle of targets.keys()) visit(bundle, []);
-
-  const results: CloudflareDeployResult[] = [];
-  for (const target of ordered) {
-    const command = [
-      process.execPath,
-      wranglerBin,
-      "deploy",
-      "--config",
-      target.configPath,
-      ...(options.dryRun ? ["--dry-run"] : []),
-      ...(options.args ?? []),
-    ];
-    const { stdout, stderr, code } = await runCommand(command, root);
-    if (stdout) process.stdout.write(stdout);
-    if (stderr) process.stderr.write(stderr);
-    if (code !== 0) {
-      fail(
-        `wrangler deploy for bundle "${target.bundle}" (${target.workerName}) ` +
-          `exited with code ${code}: ${command.join(" ")}`,
-      );
-    }
-    results.push({ ...target, command, stdout, stderr });
-  }
-  return results;
-}
-
-/** Wrangler bin resolved from the project root (peer dependency). */
-function resolveWranglerBin(root: string): string {
-  try {
-    const require = createRequire(path.join(root, "package.json"));
-    const packageJson = require.resolve("wrangler/package.json");
-    const bin = path.join(path.dirname(packageJson), "bin", "wrangler.js");
-    if (fs.existsSync(bin)) return bin;
-  } catch {
-    // fall through to the direct path check
-  }
-  const direct = path.join(root, "node_modules", "wrangler", "bin", "wrangler.js");
-  if (fs.existsSync(direct)) return direct;
-  fail(
-    `wrangler is not installed in the project root (${root}); ` +
-      "@jundle/cloudflare declares wrangler as a peer dependency — " +
-      "install it (e.g. `pnpm add -D wrangler`) to deploy",
-  );
-}
-
-function runCommand(
-  command: string[],
-  cwd: string,
-): Promise<{ stdout: string; stderr: string; code: number | null }> {
-  return new Promise((resolve, reject) => {
-    const child = spawn(command[0], command.slice(1), {
-      cwd,
-      env: process.env,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    let stdout = "";
-    let stderr = "";
-    child.stdout?.on("data", (chunk: Buffer) => (stdout += chunk.toString()));
-    child.stderr?.on("data", (chunk: Buffer) => (stderr += chunk.toString()));
-    child.on("error", reject);
-    child.on("exit", (code) => resolve({ stdout, stderr, code }));
-  });
-}
-
-export function cloudflareRunner(options: CloudflareRunnerOptions): JundlePlugin {
+export function cloudflare(options: CloudflareOptions): JundlePlugin {
   const bundles = normalizeOptions(options);
   const cache: PreparedCache = new Map();
   let runners: CloudflareRunners | undefined;
@@ -3149,7 +2813,7 @@ export function cloudflareRunner(options: CloudflareRunnerOptions): JundlePlugin
     return { content: shim + content, moduleType };
   };
   const plugin: JundlePlugin = {
-    name: "jundle:cloudflare-runner",
+    name: "jundle:cloudflare",
     config: async (userConfig) => {
       const resolved = await applyConfig(bundles, userConfig, cache);
       if (evalBindings.size > 0 && userConfig.mode === "development") {
@@ -3196,7 +2860,7 @@ export function cloudflareRunner(options: CloudflareRunnerOptions): JundlePlugin
           files.push(path.join(configDir, name));
         }
         try {
-          const prepared = await prepareBundle(root, bundle, bundleOptions, cache);
+          const prepared = await prepareBundle(root, bundle, bundleOptions, cache, config);
           const routing = prepared.assetsRouting;
           if (routing) {
             // Directory creation/deletion, plus the routing
@@ -3222,7 +2886,7 @@ export function cloudflareRunner(options: CloudflareRunnerOptions): JundlePlugin
       for (const bundle of bundles.keys()) {
         if (!service.config.bundles?.[bundle]) {
           fail(
-            `bundle "${bundle}" is configured for cloudflareRunner but does not ` +
+            `bundle "${bundle}" is configured for cloudflare but does not ` +
               "exist in the jundle config",
           );
         }
@@ -3234,8 +2898,7 @@ export function cloudflareRunner(options: CloudflareRunnerOptions): JundlePlugin
       );
     },
   };
-  (plugin as Record<symbol, CloudflareState>)[cloudflareState] = { bundles, cache };
   return plugin;
 }
 
-export default cloudflareRunner;
+export default cloudflare;
