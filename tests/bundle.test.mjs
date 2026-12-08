@@ -1307,6 +1307,92 @@ test("assets imports reject unknown bundles and named imports", async (t) => {
   );
 });
 
+test("fingerprintEntries defaults on for browser, off elsewhere", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js": "export const out = 1;\n",
+  });
+
+  // Act
+  const result = await build({
+    root,
+    bundles: {
+      browser: { entries: ["./src/index.js"], platform: "browser" },
+      node: { entries: ["./src/index.js"], platform: "node" },
+      neutral: { entries: ["./src/index.js"], platform: "neutral" },
+    },
+  });
+
+  // Assert
+  assert.match(entryChunk(result, "browser").file, /^index-[0-9a-f]{8}\.js$/);
+  assert.equal(entryChunk(result, "node").file, "index.js");
+  assert.equal(entryChunk(result, "neutral").file, "index.js");
+});
+
+test("fingerprintEntries explicit config overrides the platform default", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js": "export const out = 1;\n",
+  });
+
+  // Act
+  const result = await build({
+    root,
+    bundles: {
+      browser: { entries: ["./src/index.js"], platform: "browser", fingerprintEntries: false },
+      node: { entries: ["./src/index.js"], platform: "node", fingerprintEntries: true },
+    },
+  });
+
+  // Assert
+  assert.equal(entryChunk(result, "browser").file, "index.js");
+  assert.match(entryChunk(result, "node").file, /^index-[0-9a-f]{8}\.js$/);
+  await assert.rejects(
+    build({
+      root,
+      bundles: {
+        browser: { entries: ["./src/index.js"], platform: "browser", fingerprintEntries: "yes" },
+      },
+    }),
+    /bundle "browser": fingerprintEntries must be a boolean/,
+  );
+});
+
+test("assets import URLs match emitted entry files with and without fingerprinting", async (t) => {
+  // Arrange: the assets target is also a configured browser
+  // entry, so fingerprintEntries governs its chunk name.
+  const files = {
+    "src/index.js":
+      'import client from "./client.js" with { type: "assets" };\n' +
+      "export const out = client;\n",
+    "src/client.js": 'console.log("client");\n',
+  };
+  const buildWith = async (fingerprintEntries) => {
+    const root = makeProject(t, files);
+    const result = await build({
+      root,
+      clientBundle: "browser",
+      bundles: {
+        main: { entries: ["./src/index.js"], platform: "node" },
+        browser: { entries: ["./src/client.js"], platform: "browser", fingerprintEntries },
+      },
+    });
+    const entry = await importEntry(root, result);
+    const browser = result.manifest.bundles.browser;
+    return { root, browser, src: entry.out.scripts[0].src };
+  };
+
+  // Act + Assert: fingerprinted and stable names both point
+  // at the emitted entry file.
+  const hashed = await buildWith(true);
+  assert.match(hashed.src, /^\/client-[0-9a-f]{8}\.js$/);
+  assert.equal(hashed.src, "/" + hashed.browser.chunks.find((c) => c.isEntry).file);
+  assert.ok(fs.existsSync(path.join(hashed.root, hashed.browser.outDir, hashed.src.slice(1))));
+  const stable = await buildWith(false);
+  assert.equal(stable.src, "/client.js");
+  assert.ok(fs.existsSync(path.join(stable.root, stable.browser.outDir, "client.js")));
+});
+
 test("import.meta.env reflects the build mode", async (t) => {
   // Arrange
   const root = makeProject(t, {

@@ -88,6 +88,17 @@ export type BundleConfig = {
    * global, and property names are never renamed either way.
    */
   minify?: boolean;
+  /**
+   * Fingerprint entry chunk file names with a content hash
+   * (`index-<hash>.js`), so a changed entry is a new URL.
+   * Defaults to `true` for the browser platform and `false`
+   * otherwise, where entries are referenced by stable path
+   * (e.g. `node dist/node/server.js`, a wrangler `main`).
+   * Split/shared chunks, CSS, and url assets are always
+   * fingerprinted; this governs entry chunks only. Dev
+   * module URLs are unaffected.
+   */
+  fingerprintEntries?: boolean;
 };
 
 export type TreeshakeConfig = {
@@ -650,6 +661,7 @@ export type ResolvedBundle = {
   define: Record<string, string>;
   sourceMaps: boolean | "inline";
   minify: boolean;
+  fingerprintEntries: boolean;
   /** Resolved output directory for this bundle, when `outDir` is set. */
   outDir?: string;
 };

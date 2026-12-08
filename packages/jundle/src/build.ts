@@ -389,6 +389,13 @@ export async function serializeConfig(
       `Invalid mode ${JSON.stringify(resolved.mode)}: expected "development" or "production".`,
     );
   }
+  for (const [name, bundle] of Object.entries(resolved.bundles ?? {})) {
+    if (bundle.fingerprintEntries !== undefined && typeof bundle.fingerprintEntries !== "boolean") {
+      throw new Error(
+        `bundle "${name}": fingerprintEntries must be a boolean, got ${JSON.stringify(bundle.fingerprintEntries)}.`,
+      );
+    }
+  }
   const root = canonicalPath(resolved.root ?? process.cwd());
   const tsconfig = readTsConfig(root);
   const threads = envNonNegativeInt("JUNDLE_THREADS");
@@ -447,6 +454,7 @@ export async function serializeConfig(
       outDir: bundle.outDir,
       sourceMaps: bundle.sourceMaps,
       minify: bundle.minify,
+      fingerprintEntries: bundle.fingerprintEntries,
     })),
     pluginHooks: {
       resolve: plugins.some(

@@ -288,6 +288,12 @@ const Bundle = struct {
     /// Defaults on in production mode, off in development;
     /// bundle config `minify` overrides the mode default.
     minify: bool = true,
+    /// Entry chunk names carry a content hash. Defaults on
+    /// for the browser platform, off otherwise (stable path
+    /// for node/wrangler entry references); bundle config
+    /// `fingerprintEntries` overrides. Split/shared chunks,
+    /// CSS, and url assets are always fingerprinted.
+    fingerprint_entries: bool = false,
     // Graph state (insertion-ordered, deduped by node index).
     entry_nodes: std.ArrayList(usize) = .empty,
     server_entries: std.ArrayList(usize) = .empty,
@@ -648,6 +654,16 @@ fn parseConfig(root: Json) BuildError!Config {
                 try std.fmt.allocPrint(alloc(), "{s}/{s}", .{ output_dir, name }),
             .source_maps = source_maps,
             .minify = jsonBool(jsonGet(raw, "minify"), mode == .production),
+            .fingerprint_entries = if (jsonGet(raw, "fingerprintEntries")) |v|
+                if (v == .bool)
+                    v.bool
+                else
+                    return fail(
+                        "bundle \"{s}\": fingerprintEntries must be a boolean.",
+                        .{name},
+                    )
+            else
+                platform == .browser,
         });
     }
 
@@ -9393,18 +9409,12 @@ fn replaceExt(file: []const u8, ext: []const u8) BuildError![]const u8 {
 
 fn chunkAll() BuildError!void {
     const client_entry_points = try computeClientEntryPoints();
-    // Real modules behind "use client-entry" references: their
-    // entry chunk is a browser asset, fingerprinted.
-    var client_entries = std.AutoHashMap(usize, void).init(alloc());
     // A dynamic import in any graph (e.g. a server entry
     // dynamically importing a client component) is a lazy
     // boundary for every same-file copy, not just the graph
     // containing the import. Computed once here, not per bundle.
     var dynamic_files = std.StringHashMap(void).init(alloc());
     for (nodes.items) |node| {
-        if (node.kind == .client_entry) {
-            try client_entries.put(node.kind.client_entry, {});
-        }
         if (node.kind != .module) continue;
         for (node.kind.module.imports) |ref| {
             if (ref.kind != .dynamic) continue;
@@ -9421,7 +9431,6 @@ fn chunkAll() BuildError!void {
         try chunkBundle(
             bundle_index,
             client_entry_points,
-            client_entries,
             dynamic_files,
         );
     }
@@ -9451,7 +9460,6 @@ fn chunkAll() BuildError!void {
 fn chunkBundle(
     bundle_index: usize,
     client_entry_points: std.AutoHashMap(usize, []const usize),
-    client_entries: std.AutoHashMap(usize, void),
     dynamic_files: std.StringHashMap(void),
 ) BuildError!void {
     var modules: std.ArrayList(usize) = .empty;
@@ -9718,9 +9726,9 @@ fn chunkBundle(
             }
             const file = nodes.items[entry_index].file;
             base_name = try replaceExt(file, "");
-            // Only client-entry chunks are browser assets;
-            // other entries keep a stable name.
-            hashed = client_entries.contains(entry_index);
+            // Entry naming is per-bundle config: fingerprinted
+            // by default on browser, stable elsewhere.
+            hashed = config.bundles[bundle_index].fingerprint_entries;
         } else if (std.mem.startsWith(u8, builder.id, "shared:")) {
             base_name = "shared";
         } else if (std.mem.startsWith(u8, builder.id, "client-group:")) {
