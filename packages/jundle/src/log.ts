@@ -100,9 +100,12 @@ export function logBuildResult(result: BuildResult, config: JundleConfig = {}): 
         // a server entry; components with the same server-entry usage
         // merge into one chunk), sized by what it adds beyond the
         // entries' static closure — shared deps are counted above.
+        // Entry chunks already have their own row above, even when
+        // they are also split points serving a server entry (an
+        // assets-import root, a client-entry).
         const entryChunkIds = new Set(closure(bundle, entries).map((c) => c.id));
         const clientModules = bundle.chunks.filter(
-          (c) => c.isSplitPoint && c.clientEntryPoints.length > 0,
+          (c) => !c.isEntry && c.isSplitPoint && c.clientEntryPoints.length > 0,
         );
         for (const chunk of clientModules) {
           const chunks = closure(bundle, [chunk]).filter((c) => !entryChunkIds.has(c.id));

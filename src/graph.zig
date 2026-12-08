@@ -3853,13 +3853,17 @@ fn loadAndTransform(
                         "the bundle attribute must name a configured bundle.",
                     .{ target_name, file },
                 );
-            // The target becomes a root (split point) in the
-            // target bundle, like a client-entry / JS url
-            // import: its chunk is fingerprinted, its static
-            // deps are the preloads, and CSS it reaches is
-            // the styles. A CSS target is styles-only. In dev
-            // the target is a placeholder; the host expands
-            // the placeholder arrays by crawling it.
+            // The target becomes an entry in the target
+            // bundle, like a client-entry target: entry
+            // classification drives chunk naming
+            // (fingerprintEntries), the build log, and Sonda.
+            // It stays a split point too, so server-entry
+            // client-entry-point association still sees it.
+            // Its static deps are the preloads, and CSS it
+            // reaches is the styles. A CSS target is
+            // styles-only, never a JS entry. In dev the
+            // target is a placeholder; the host expands the
+            // placeholder arrays by crawling it.
             const target_index = if (dev_shallow) blk: {
                 const placeholder = try getOrCreateNodeVariant(target_bundle, null, file, null);
                 if (modulePtr(placeholder)) |m| {
@@ -3879,7 +3883,15 @@ fn loadAndTransform(
                     modulePtr(followReference(target_index)).?.css != null);
             if (!is_css) {
                 const root = followReference(target_index);
-                if (modulePtr(root) != null) try markSplitPoint(root);
+                if (modulePtr(root) != null) {
+                    try markSplitPoint(root);
+                    // Reference routing may land the root in a
+                    // different bundle than the attribute named
+                    // (e.g. a client-entry file); the entry
+                    // belongs to the root's own bundle.
+                    const root_bundle = nodes.items[root].bundle orelse target_bundle;
+                    try addToBundleList(&config.bundles[root_bundle].entry_nodes, root);
+                }
             }
             if (!dev_shallow) try registerReachableCssTargets(target_index);
             const target_key = nodes.items[target_index].key;
@@ -9290,10 +9302,11 @@ const ReferenceTarget = struct {
 // joins that chunk, several go to a shared chunk keyed by the
 // sorted owner set, none is an unreachable chunk. Client-entry-
 // point associations are tagged owners, never real owners.
-// Chunk ids are identity keys. Entry chunks are unhashed;
-// client-entry, split-point, and shared chunks carry a content
-// hash in their filename, computed after emission (see
-// finalizeChunkNames) so any content change invalidates the
+// Chunk ids are identity keys. Entry chunks hash per the
+// bundle's fingerprintEntries; split-point and shared chunks
+// always carry a content hash in their filename, computed
+// after emission (see finalizeChunkNames) so any content
+// change invalidates the
 // name. Until then their name is a placeholder token.
 // ---------------------------------------------------------------------
 

@@ -95,8 +95,9 @@ export type BundleConfig = {
    * otherwise, where entries are referenced by stable path
    * (e.g. `node dist/node/server.js`, a wrangler `main`).
    * Split/shared chunks, CSS, and url assets are always
-   * fingerprinted; this governs entry chunks only. Dev
-   * module URLs are unaffected.
+   * fingerprinted; this governs entry chunks only, which
+   * includes `type: "assets"` import roots. Dev module
+   * URLs are unaffected.
    */
   fingerprintEntries?: boolean;
 };
@@ -327,12 +328,13 @@ export type CreateRunnersHook = (
  * Cross-bundle entry assets, the default export of
  * `import client from "./client.ts" with { type: "assets" }`
  * (optional `bundle` attribute, defaulting to the client
- * bundle). The target becomes a root in that bundle; data
- * only — rendering tags is the importer's job. Production:
- * fingerprinted script chunk, its static-dep preload
- * closure, and extracted styles. Dev: the dev module URL,
- * no preloads, style URLs. A CSS target is styles-only
- * (scripts/preloads empty).
+ * bundle). The target becomes an entry in that bundle;
+ * data only — rendering tags is the importer's job.
+ * Production: the entry script chunk (fingerprinted per
+ * the bundle's `fingerprintEntries`), its static-dep
+ * preload closure, and extracted styles. Dev: the dev
+ * module URL, no preloads, style URLs. A CSS target is
+ * styles-only (scripts/preloads empty).
  */
 export type EntryAssets = {
   scripts: { src: string }[];

@@ -11,7 +11,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 
-import { build, createSondaReport } from "../packages/jundle/dist/node/mod.js";
+import { build, createSondaReport, logBuildResult } from "../packages/jundle/dist/node/mod.js";
 import { cjsToEsm } from "../packages/jundle/dist/node/plugins/cjs-to-esm.js";
 import { react } from "../packages/jundle/dist/node/plugins/react.js";
 import { solid } from "../packages/jundle-solid/dist/node/mod.js";
@@ -1267,12 +1267,22 @@ test("assets imports describe a cross-bundle entry as data", async (t) => {
   assert.match(entry.out.client.styles[0].href, /^\/client-[0-9a-f]{8}\.css$/);
   assert.ok(emitted(entry.out.client.styles[0].href));
 
+  // Assets roots are entries in the target bundle, even with
+  // no configured browser entries.
+  const entryFiles = browser.chunks.filter((c) => c.isEntry).map((c) => c.file);
+  assert.deepEqual(entryFiles.sort(), [
+    entry.out.admin.scripts[0].src.slice(1),
+    entry.out.client.scripts[0].src.slice(1),
+  ]);
+
   // CSS-only entry: styles populated, no scripts/preloads.
   assert.deepEqual(entry.out.styles.scripts, []);
   assert.deepEqual(entry.out.styles.preloads, []);
   assert.equal(entry.out.styles.styles.length, 1);
   assert.match(entry.out.styles.styles[0].href, /^\/styles-[0-9a-f]{8}\.css$/);
   assert.ok(emitted(entry.out.styles.styles[0].href));
+  // A CSS-only assets root emits no phantom JS entry chunk.
+  assert.ok(!browser.chunks.some((c) => c.modules.includes("browser::src/styles.css")));
 
   // Dynamic assets import resolves to the same data.
   const loaded = await entry.load();
@@ -1358,39 +1368,78 @@ test("fingerprintEntries explicit config overrides the platform default", async 
   );
 });
 
-test("assets import URLs match emitted entry files with and without fingerprinting", async (t) => {
-  // Arrange: the assets target is also a configured browser
-  // entry, so fingerprintEntries governs its chunk name.
+test("assets-only roots are entries for fingerprinting, the build log, and Sonda", async (t) => {
+  // Arrange: the Cloudflare-template shape — the browser
+  // bundle has no configured entries; its only root is the
+  // assets import from the worker bundle.
   const files = {
     "src/index.js":
       'import client from "./client.js" with { type: "assets" };\n' +
       "export const out = client;\n",
     "src/client.js": 'console.log("client");\n',
   };
-  const buildWith = async (fingerprintEntries) => {
+  const buildWith = async (fingerprintEntries, browserEntries = []) => {
     const root = makeProject(t, files);
-    const result = await build({
+    const config = {
       root,
       clientBundle: "browser",
       bundles: {
         main: { entries: ["./src/index.js"], platform: "node" },
-        browser: { entries: ["./src/client.js"], platform: "browser", fingerprintEntries },
+        browser: { entries: browserEntries, platform: "browser", fingerprintEntries },
       },
-    });
+    };
+    const result = await build(config);
     const entry = await importEntry(root, result);
     const browser = result.manifest.bundles.browser;
-    return { root, browser, src: entry.out.scripts[0].src };
+    return { root, config, result, browser, src: entry.out.scripts[0].src };
   };
 
-  // Act + Assert: fingerprinted and stable names both point
-  // at the emitted entry file.
-  const hashed = await buildWith(true);
+  // Act + Assert: default (browser) fingerprints the entry;
+  // fingerprintEntries: false keeps the stable name. Both
+  // point at the single emitted entry chunk.
+  const hashed = await buildWith(undefined);
   assert.match(hashed.src, /^\/client-[0-9a-f]{8}\.js$/);
+  assert.equal(hashed.browser.chunks.filter((c) => c.isEntry).length, 1);
   assert.equal(hashed.src, "/" + hashed.browser.chunks.find((c) => c.isEntry).file);
   assert.ok(fs.existsSync(path.join(hashed.root, hashed.browser.outDir, hashed.src.slice(1))));
   const stable = await buildWith(false);
   assert.equal(stable.src, "/client.js");
+  assert.equal(stable.browser.chunks.filter((c) => c.isEntry).length, 1);
   assert.ok(fs.existsSync(path.join(stable.root, stable.browser.outDir, "client.js")));
+
+  // Also a configured entry: still one entry chunk, no dupes.
+  const configured = await buildWith(false, ["./src/client.js"]);
+  assert.equal(configured.src, "/client.js");
+  assert.equal(configured.browser.chunks.filter((c) => c.isEntry).length, 1);
+  assert.equal(configured.browser.chunks.length, 1);
+
+  // The build log includes the browser bundle row.
+  const lines = [];
+  const originalLog = console.log;
+  console.log = (...args) => lines.push(args.join(" "));
+  try {
+    const manifest = structuredClone(stable.result.manifest);
+    for (const bundle of Object.values(manifest.bundles)) {
+      bundle.outDir = path.join(stable.root, bundle.outDir);
+    }
+    logBuildResult({ ...stable.result, manifest }, stable.config);
+  } finally {
+    console.log = originalLog;
+  }
+  assert.ok(lines.includes("browser:"), lines.join("\n"));
+  assert.equal(lines.filter((line) => line.includes("src/client.js")).length, 1, lines.join("\n"));
+
+  // Sonda connects the chunk as an entrypoint.
+  const report = createSondaReport(stable.result, stable.config);
+  assert.ok(
+    report.connections.some(
+      (c) =>
+        c.kind === "entrypoint" &&
+        c.source === "browser/root/client.js" &&
+        c.target === "src/client.js",
+    ),
+    JSON.stringify(report.connections),
+  );
 });
 
 test("import.meta.env reflects the build mode", async (t) => {
