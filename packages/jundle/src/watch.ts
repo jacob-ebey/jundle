@@ -44,6 +44,43 @@ export async function watch(
   let closed = false;
   let debounce: NodeJS.Timeout | null = null;
   const changed = new Set<string>();
+  let snapshotChecks: NodeJS.Timeout[] = [];
+
+  const statKey = (file: string): string => {
+    try {
+      const stat = fs.statSync(file);
+      return `${stat.mtimeMs}:${stat.size}`;
+    } catch {
+      return "";
+    }
+  };
+
+  // Backstop for missed fs events: an edit made right after
+  // onBuild can land before a newly installed watcher is
+  // actually delivering (macOS FSEvents establishment is
+  // asynchronous) or be coalesced away, and then no event
+  // ever arrives. Snapshot watched files before onBuild and
+  // diff shortly after; a normal event cancels the checks.
+  const armSnapshotCheck = () => {
+    for (const timer of snapshotChecks) clearTimeout(timer);
+    snapshotChecks = [];
+    const snapshot = new Map([...watchedFiles].map((file) => [file, statKey(file)]));
+    for (const delay of [50, 250, 1000]) {
+      snapshotChecks.push(
+        setTimeout(() => {
+          if (closed) return;
+          let missed = false;
+          for (const [file, key] of snapshot) {
+            if (statKey(file) !== key) {
+              changed.add(file);
+              missed = true;
+            }
+          }
+          if (missed) schedule();
+        }, delay),
+      );
+    }
+  };
 
   const entryFiles = () => {
     const files: string[] = [];
@@ -150,12 +187,14 @@ export async function watch(
             ...pluginWatch.dirs,
           ];
           installWatchers();
+          armSnapshotCheck();
           options.onBuild?.(null, result);
         } catch (error) {
           // Keep last good output and watch set; make sure the
           // changed files stay watched so fixing them rebuilds.
           for (const file of changedFiles) watchedFiles.add(file);
           installWatchers();
+          armSnapshotCheck();
           options.onBuild?.(error instanceof Error ? error : new Error(String(error)), null);
         }
       } while (dirty && !closed);
@@ -165,6 +204,8 @@ export async function watch(
   };
 
   const schedule = () => {
+    for (const timer of snapshotChecks) clearTimeout(timer);
+    snapshotChecks = [];
     if (debounce) clearTimeout(debounce);
     debounce = setTimeout(() => {
       debounce = null;
@@ -175,6 +216,8 @@ export async function watch(
   const close = async () => {
     if (closed) return;
     closed = true;
+    for (const timer of snapshotChecks) clearTimeout(timer);
+    snapshotChecks = [];
     if (debounce) clearTimeout(debounce);
     for (const watcher of watchers.values()) watcher.close();
     watchers.clear();

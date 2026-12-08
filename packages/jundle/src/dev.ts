@@ -2734,6 +2734,32 @@ export async function dev(
         watchers.delete(key);
       }
     }
+    // Backstop for missed fs events (see watch.ts): diff a
+    // snapshot of watched files shortly after installing, so
+    // an edit landing before a new watcher delivers (macOS
+    // FSEvents establishment) still invalidates.
+    const statKey = (file: string): string => {
+      try {
+        const stat = fs.statSync(file);
+        return `${stat.mtimeMs}:${stat.size}`;
+      } catch {
+        return "";
+      }
+    };
+    const snapshot = new Map([...watchedFiles].map((file) => [file, statKey(file)]));
+    for (const delay of [50, 250, 1000]) {
+      setTimeout(() => {
+        if (service.closed || serverClosed) return;
+        let missed = false;
+        for (const [file, key] of snapshot) {
+          if (statKey(file) !== key) {
+            watchChanged.add(file);
+            missed = true;
+          }
+        }
+        if (missed) scheduleInvalidate();
+      }, delay).unref?.();
+    }
   };
   service.onDiscover(() => {
     if (reinstallTimer) return;

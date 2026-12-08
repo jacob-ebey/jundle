@@ -118,6 +118,29 @@ test("watch keeps last good output on a broken edit, then recovers", async (t) =
   assert.equal((await importEntry(root, fixed.result)).out, "fixed");
 });
 
+test("watch recovers from a broken edit under a symlinked root", async (t) => {
+  // macOS tmpdir is a symlink (/var -> /private/var): the
+  // configured root and fs event paths must canonicalize to
+  // the same watched-file paths or edits are filtered out.
+  const real = makeProject(t, {
+    "src/index.js": 'export const out = "ok";\n',
+  });
+  const root = `${real}-link`;
+  fs.symlinkSync(real, root, "dir");
+  t.after(() => fs.rmSync(root, { force: true }));
+  const ev = events();
+  const handle = await watch(config(root), { onBuild: ev.onBuild });
+  t.after(() => handle.close());
+  const first = await ev.waitFor((e) => e.result);
+
+  fs.writeFileSync(path.join(root, "src/index.js"), "export const out = ;\n");
+  await ev.waitFor((e) => e.error);
+
+  fs.writeFileSync(path.join(root, "src/index.js"), 'export const out = "fixed";\n');
+  const fixed = await ev.waitFor((e) => e.result && e.result !== first.result);
+  assert.equal((await importEntry(root, fixed.result)).out, "fixed");
+});
+
 test("watch deletes stale manifest-owned outputs", async (t) => {
   const root = makeProject(t, {
     "src/index.js": 'export const load = () => import("./lazy.js");\n',
