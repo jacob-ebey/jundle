@@ -135,8 +135,41 @@ var byte_totals: [metric_count]std.atomic.Value(u64) =
     @splat(std.atomic.Value(u64).init(0));
 var counter_totals: [counter_count]std.atomic.Value(u64) =
     @splat(std.atomic.Value(u64).init(0));
+var tls_generation: std.atomic.Value(u64) = .init(1);
+threadlocal var tls_gen: u64 = 0;
+threadlocal var tls_ns: [metric_count]u64 = @splat(0);
+threadlocal var tls_counts: [metric_count]u64 = @splat(0);
+threadlocal var tls_bytes: [metric_count]u64 = @splat(0);
+threadlocal var tls_counters: [counter_count]u64 = @splat(0);
+fn tlsCheck() void {
+    const gen = tls_generation.load(.acquire);
+    if (tls_gen != gen) {
+        tls_gen = gen;
+        tls_ns = @splat(0);
+        tls_counts = @splat(0);
+        tls_bytes = @splat(0);
+        tls_counters = @splat(0);
+    }
+}
+pub fn flushTls() void {
+    if (!enabled_state) return;
+    tlsCheck();
+    for (0..metric_count) |i| {
+        if (tls_ns[i] != 0) _ = ns_totals[i].fetchAdd(tls_ns[i], .monotonic);
+        if (tls_counts[i] != 0) _ = counts[i].fetchAdd(tls_counts[i], .monotonic);
+        if (tls_bytes[i] != 0) _ = byte_totals[i].fetchAdd(tls_bytes[i], .monotonic);
+        tls_ns[i] = 0;
+        tls_counts[i] = 0;
+        tls_bytes[i] = 0;
+    }
+    for (0..counter_count) |i| {
+        if (tls_counters[i] != 0) _ = counter_totals[i].fetchAdd(tls_counters[i], .monotonic);
+        tls_counters[i] = 0;
+    }
+}
 
 pub fn reset(on: bool) void {
+    _ = tls_generation.fetchAdd(1, .release);
     enabled_state = on;
     open_concurrency = null;
     for (&ns_totals) |*value| value.store(0, .monotonic);
@@ -197,21 +230,24 @@ pub fn end(metric: Metric, start: i96) void {
 
 pub fn record(metric: Metric, elapsed_ns: i96) void {
     if (!enabled_state or elapsed_ns <= 0) return;
+    tlsCheck();
     const index = @backingInt(metric);
-    _ = ns_totals[index].fetchAdd(@intCast(elapsed_ns), .monotonic);
-    _ = counts[index].fetchAdd(1, .monotonic);
+    tls_ns[index] += @intCast(elapsed_ns);
+    tls_counts[index] += 1;
 }
 
 pub fn addBytes(metric: Metric, bytes: usize) void {
     if (!enabled_state) return;
-    _ = byte_totals[@backingInt(metric)].fetchAdd(bytes, .monotonic);
+    tlsCheck();
+    tls_bytes[@backingInt(metric)] += bytes;
 }
 
 /// Count one attempted operation. One predictable branch when
 /// profiling is off; one atomic add when on.
 pub fn count(counter: Counter) void {
     if (!enabled_state) return;
-    _ = counter_totals[@backingInt(counter)].fetchAdd(1, .monotonic);
+    tlsCheck();
+    tls_counters[@backingInt(counter)] += 1;
 }
 
 const ResourceUsage = struct {
@@ -260,6 +296,7 @@ fn resourceUsage() ?ResourceUsage {
 
 pub fn print(modules: usize, chunks: usize, threads: usize) void {
     if (!enabled_state) return;
+    flushTls();
     var buffer: [16384]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
     writer.print(

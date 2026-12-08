@@ -382,6 +382,16 @@ fn ShardedCache(
         };
         shards: [32]Shard = @splat(.{}),
 
+        const Adapted = struct { hash: u64, key: K };
+        const AdaptedContext = struct {
+            pub fn hash(_: AdaptedContext, adapted: Adapted) u64 {
+                return adapted.hash;
+            }
+            pub fn eql(_: AdaptedContext, adapted: Adapted, key: K) bool {
+                return eqlFn(adapted.key, key);
+            }
+        };
+
         fn init(allocator: Allocator) Self {
             var self: Self = .{};
             // Presize: rehashing under the exclusive shard
@@ -392,27 +402,28 @@ fn ShardedCache(
             }
             return self;
         }
-        fn shardFor(self: *Self, key: K) *Shard {
-            return &self.shards[@intCast(hashFn(key) & 31)];
-        }
         fn get(self: *Self, key: K) ?V {
-            const shard = self.shardFor(key);
+            const hash = hashFn(key);
+            const shard = &self.shards[@intCast(hash & 31)];
             shard.mutex.lockRead();
             defer shard.mutex.unlockRead();
-            return shard.map.get(key);
+            return shard.map.getAdapted(Adapted{ .hash = hash, .key = key }, AdaptedContext{});
         }
         fn contains(self: *Self, key: K) bool {
-            const shard = self.shardFor(key);
+            const hash = hashFn(key);
+            const shard = &self.shards[@intCast(hash & 31)];
             shard.mutex.lockRead();
             defer shard.mutex.unlockRead();
-            return shard.map.contains(key);
+            return shard.map.containsAdapted(Adapted{ .hash = hash, .key = key }, AdaptedContext{});
         }
         /// First insert wins; returns the stored value.
         fn putFirst(self: *Self, key: K, value: V) V {
-            const shard = self.shardFor(key);
+            const hash = hashFn(key);
+            const shard = &self.shards[@intCast(hash & 31)];
             shard.mutex.lock();
             defer shard.mutex.unlock();
-            const entry = shard.map.getOrPut(key) catch return value;
+            const entry = shard.map.getOrPutAdapted(Adapted{ .hash = hash, .key = key }, AdaptedContext{}) catch return value;
+            if (!entry.found_existing) entry.key_ptr.* = key;
             if (!entry.found_existing) entry.value_ptr.* = value;
             return entry.value_ptr.*;
         }

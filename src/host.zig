@@ -927,7 +927,7 @@ fn writeOnce(abs: []const u8, contents: []const u8, op: *[]const u8) !void {
 }
 
 // Per-directory handles: a thread-local cache in front of a
-// shared global cache. The TLS cache alone (512 hash-indexed
+// shared global cache. The TLS cache alone (4096 hash-indexed
 // entries per thread) still thrashed at 19k modules: 8
 // workers each re-opened the same ~1k directories, and
 // collisions evicted handles that were about to be reused --
@@ -945,10 +945,10 @@ const DirCacheEntry = struct {
     handle: ?std.Io.Dir = null,
     shared: bool = false,
     generation: u64 = 0,
-    dir_len: usize = 0,
-    dir_buf: [1024]u8 = undefined,
+    hash: u64 = 0,
+    key: []const u8 = "",
 };
-threadlocal var dir_cache: [512]DirCacheEntry = @splat(.{});
+threadlocal var dir_cache: [4096]DirCacheEntry = @splat(.{});
 
 const shared_dir_cap = 8192;
 var shared_dir_generation: std.atomic.Value(u64) = .init(1);
@@ -965,9 +965,18 @@ const SharedDirShard = struct {
 };
 var shared_dir_shards: [32]SharedDirShard = @splat(.{});
 
-fn sharedDirShard(abs_dir: []const u8) *SharedDirShard {
-    return &shared_dir_shards[@intCast(std.hash.Wyhash.hash(0, abs_dir) & 31)];
+fn sharedDirShard(hash: u64) *SharedDirShard {
+    return &shared_dir_shards[@intCast(hash & 31)];
 }
+const SharedDirAdapted = struct { hash: u64, key: []const u8 };
+const SharedDirAdaptedContext = struct {
+    pub fn hash(_: SharedDirAdaptedContext, adapted: SharedDirAdapted) u64 {
+        return adapted.hash;
+    }
+    pub fn eql(_: SharedDirAdaptedContext, adapted: SharedDirAdapted, key: []const u8) bool {
+        return std.mem.eql(u8, adapted.key, key);
+    }
+};
 
 const SharedDirContext = struct {
     pub fn hash(_: SharedDirContext, key: []const u8) u64 {
@@ -978,12 +987,14 @@ const SharedDirContext = struct {
     }
 };
 
-fn sharedDirGet(abs_dir: []const u8) ?std.Io.Dir {
-    const shard = sharedDirShard(abs_dir);
+fn sharedDirGet(abs_dir: []const u8, hash: u64) ?DirHandle {
+    const shard = sharedDirShard(hash);
     shard.mutex.lockRead();
     defer shard.mutex.unlockRead();
     const map = &(shard.map orelse return null);
-    return map.get(abs_dir) orelse null;
+    const entry = map.getEntryAdapted(SharedDirAdapted{ .hash = hash, .key = abs_dir }, SharedDirAdaptedContext{}) orelse return null;
+    const handle = entry.value_ptr.* orelse return null;
+    return .{ .handle = handle, .shared = true, .key = entry.key_ptr.* };
 }
 
 /// Shared handle for an absolute directory, opening and
@@ -997,7 +1008,7 @@ pub fn sharedDirHandle(allocator: std.mem.Allocator, abs_dir: []const u8) ?std.I
         profile.count(.dir_cache_shared_bypass);
         return null;
     }
-    const resolved = sharedDirOpen(allocator, abs_dir, .shared) orelse return null;
+    const resolved = sharedDirOpen(allocator, abs_dir, std.hash.Wyhash.hash(0, abs_dir), .shared) orelse return null;
     return if (resolved.shared) resolved.handle else blk: {
         profile.count(.dir_close);
         closeDir(resolved.handle);
@@ -1009,7 +1020,7 @@ pub fn sharedDirHandle(allocator: std.mem.Allocator, abs_dir: []const u8) ?std.I
 /// handle to use and whether the shared cache owns it; on a
 /// race the existing handle wins and the caller closes its
 /// duplicate. Past the cap the caller owns the handle.
-const DirHandle = struct { handle: std.Io.Dir, shared: bool };
+const DirHandle = struct { handle: std.Io.Dir, shared: bool, key: []const u8 = "" };
 const DirOpenOrigin = enum { shared, load };
 
 fn countDirOpenDuplicate(origin: DirOpenOrigin) void {
@@ -1028,23 +1039,24 @@ fn countDirOpenUncached(origin: DirOpenOrigin) void {
 
 fn sharedDirPut(
     abs_dir: []const u8,
+    hash: u64,
     handle: std.Io.Dir,
     origin: DirOpenOrigin,
 ) DirHandle {
     var duplicate: ?std.Io.Dir = null;
-    const shard = sharedDirShard(abs_dir);
+    const shard = sharedDirShard(hash);
     const result: DirHandle = blk: {
         shard.mutex.lock();
         defer shard.mutex.unlock();
         const map = &shard.map.?;
-        if (map.getPtr(abs_dir)) |slot| {
-            if (slot.*) |existing| {
+        if (map.getEntryAdapted(SharedDirAdapted{ .hash = hash, .key = abs_dir }, SharedDirAdaptedContext{})) |entry| {
+            if (entry.value_ptr.*) |existing| {
                 countDirOpenDuplicate(origin);
                 duplicate = handle;
-                break :blk .{ .handle = existing, .shared = true };
+                break :blk .{ .handle = existing, .shared = true, .key = entry.key_ptr.* };
             }
-            slot.* = handle;
-            break :blk .{ .handle = handle, .shared = true };
+            entry.value_ptr.* = handle;
+            break :blk .{ .handle = handle, .shared = true, .key = entry.key_ptr.* };
         }
         countDirOpenUncached(origin);
         break :blk .{ .handle = handle, .shared = false };
@@ -1063,11 +1075,11 @@ fn sharedDirPut(
 fn sharedDirClaim(
     allocator: std.mem.Allocator,
     abs_dir: []const u8,
+    hash: u64,
     claimed: *bool,
-) ?std.Io.Dir {
+) ?DirHandle {
     claimed.* = false;
-    const key = allocator.dupe(u8, abs_dir) catch return null;
-    const shard = sharedDirShard(abs_dir);
+    const shard = sharedDirShard(hash);
     shard.mutex.lock();
     defer shard.mutex.unlock();
     if (shard.map == null) {
@@ -1080,21 +1092,27 @@ fn sharedDirClaim(
         shard.map.?.ensureTotalCapacity(64) catch {};
     }
     const map = &shard.map.?;
-    if (map.get(abs_dir)) |existing| return existing;
-    if (map.contains(abs_dir)) return null;
+    if (map.getEntryAdapted(SharedDirAdapted{ .hash = hash, .key = abs_dir }, SharedDirAdaptedContext{})) |entry| {
+        const existing = entry.value_ptr.* orelse return null;
+        return .{ .handle = existing, .shared = true, .key = entry.key_ptr.* };
+    }
     if (map.count() >= shared_dir_cap / 32) return null;
-    map.put(key, null) catch return null;
+    const key = allocator.dupe(u8, abs_dir) catch return null;
+    const entry = map.getOrPutAdapted(SharedDirAdapted{ .hash = hash, .key = key }, SharedDirAdaptedContext{}) catch return null;
+    if (entry.found_existing) return null;
+    entry.key_ptr.* = key;
+    entry.value_ptr.* = null;
     claimed.* = true;
     return null;
 }
 
-fn sharedDirAbandon(abs_dir: []const u8) void {
-    const shard = sharedDirShard(abs_dir);
+fn sharedDirAbandon(abs_dir: []const u8, hash: u64) void {
+    const shard = sharedDirShard(hash);
     shard.mutex.lock();
     defer shard.mutex.unlock();
     if (shard.map) |*map| {
-        if (map.getPtr(abs_dir)) |slot| {
-            if (slot.* == null) _ = map.remove(abs_dir);
+        if (map.getEntryAdapted(SharedDirAdapted{ .hash = hash, .key = abs_dir }, SharedDirAdaptedContext{})) |entry| {
+            if (entry.value_ptr.* == null) _ = map.removeAdapted(SharedDirAdapted{ .hash = hash, .key = abs_dir }, SharedDirAdaptedContext{});
         }
     }
 }
@@ -1113,22 +1131,23 @@ fn sharedDirAbandon(abs_dir: []const u8) void {
 fn sharedDirOpen(
     allocator: std.mem.Allocator,
     abs_dir: []const u8,
+    hash: u64,
     origin: DirOpenOrigin,
 ) ?DirHandle {
-    if (sharedDirGet(abs_dir)) |handle| {
+    if (sharedDirGet(abs_dir, hash)) |found| {
         profile.count(switch (origin) {
             .shared => .dir_cache_shared_hit,
             .load => .dir_cache_load_shared_hit,
         });
-        return .{ .handle = handle, .shared = true };
+        return found;
     }
     profile.count(switch (origin) {
         .shared => .dir_cache_shared_miss,
         .load => .dir_cache_load_shared_miss,
     });
     var claimed = false;
-    if (sharedDirClaim(allocator, abs_dir, &claimed)) |handle| {
-        return .{ .handle = handle, .shared = true };
+    if (sharedDirClaim(allocator, abs_dir, hash, &claimed)) |found| {
+        return found;
     }
     if (!claimed) {
         // Another thread is opening this directory (or the
@@ -1139,11 +1158,11 @@ fn sharedDirOpen(
         var spins: usize = 0;
         while (spins < 100_000) : (spins += 1) {
             std.Thread.yield() catch {};
-            if (sharedDirGet(abs_dir)) |handle| {
-                return .{ .handle = handle, .shared = true };
+            if (sharedDirGet(abs_dir, hash)) |found| {
+                return found;
             }
-            if (sharedDirClaim(allocator, abs_dir, &claimed)) |handle| {
-                return .{ .handle = handle, .shared = true };
+            if (sharedDirClaim(allocator, abs_dir, hash, &claimed)) |found| {
+                return found;
             }
             if (claimed) break;
         }
@@ -1154,14 +1173,15 @@ fn sharedDirOpen(
         .load => .dir_open_load,
     });
     const opened = openDirAbsolute(abs_dir) catch {
-        if (claimed) sharedDirAbandon(abs_dir);
+        if (claimed) sharedDirAbandon(abs_dir, hash);
         return null;
     };
     if (!claimed) {
         countDirOpenUncached(origin);
-        return .{ .handle = opened, .shared = false };
+        const key = allocator.dupe(u8, abs_dir) catch abs_dir;
+        return .{ .handle = opened, .shared = false, .key = key };
     }
-    return sharedDirPut(abs_dir, opened, origin);
+    return sharedDirPut(abs_dir, hash, opened, origin);
 }
 
 /// Lexically clean an absolute path in place into `buf`:
@@ -1286,22 +1306,19 @@ fn resolveDirForLoad(
         profile.count(.dir_cache_load_bypass);
         return fallback;
     };
-    if (abs_dir.len > 1024) {
-        profile.count(.dir_cache_load_bypass);
-        return fallback;
-    }
-    const home = @as(usize, @intCast(std.hash.Wyhash.hash(0, abs_dir) & (dir_cache.len - 1)));
+    const hash = std.hash.Wyhash.hash(0, abs_dir);
+    const home = @as(usize, @intCast(hash & (dir_cache.len - 1)));
     const generation = shared_dir_generation.load(.acquire);
     var probe: usize = 0;
     while (probe < 8) : (probe += 1) {
         const entry = &dir_cache[(home + probe) & (dir_cache.len - 1)];
         if (entry.handle == null or entry.generation != generation) break;
-        if (std.mem.eql(u8, entry.dir_buf[0..entry.dir_len], abs_dir)) {
+        if (entry.hash == hash and std.mem.eql(u8, entry.key, abs_dir)) {
             profile.count(.dir_cache_load_tls_hit);
             return .{ .handle = entry.handle.?, .use_basename = true };
         }
     }
-    const resolved = sharedDirOpen(allocator, abs_dir, .load) orelse
+    const resolved = sharedDirOpen(allocator, abs_dir, hash, .load) orelse
         return fallback;
     var slot = &dir_cache[home];
     probe = 0;
@@ -1318,8 +1335,8 @@ fn resolveDirForLoad(
             closeDir(old);
         }
     }
-    @memcpy(slot.dir_buf[0..abs_dir.len], abs_dir);
-    slot.dir_len = abs_dir.len;
+    slot.hash = hash;
+    slot.key = resolved.key;
     slot.handle = resolved.handle;
     slot.shared = resolved.shared;
     slot.generation = generation;

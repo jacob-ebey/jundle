@@ -83,6 +83,35 @@ var stat_chunks: std.atomic.Value(u64) = .init(0);
 /// (large buckets) from hash-map/list growth (small).
 var stat_bucket_bytes: [7]std.atomic.Value(u64) = @splat(.init(0));
 var stat_bucket_calls: [7]std.atomic.Value(u64) = @splat(.init(0));
+threadlocal var tls_gen: u64 = 0;
+threadlocal var tls_requested: u64 = 0;
+threadlocal var tls_calls: u64 = 0;
+threadlocal var tls_bucket_bytes: [7]u64 = @splat(0);
+threadlocal var tls_bucket_calls: [7]u64 = @splat(0);
+fn tlsCheck() void {
+    const gen = generation.load(.acquire);
+    if (tls_gen != gen) {
+        tls_gen = gen;
+        tls_requested = 0;
+        tls_calls = 0;
+        tls_bucket_bytes = @splat(0);
+        tls_bucket_calls = @splat(0);
+    }
+}
+pub fn flushTls() void {
+    if (!profile.enabled()) return;
+    tlsCheck();
+    if (tls_requested != 0) _ = stat_requested_bytes.fetchAdd(tls_requested, .monotonic);
+    if (tls_calls != 0) _ = stat_alloc_calls.fetchAdd(tls_calls, .monotonic);
+    for (0..7) |i| {
+        if (tls_bucket_bytes[i] != 0) _ = stat_bucket_bytes[i].fetchAdd(tls_bucket_bytes[i], .monotonic);
+        if (tls_bucket_calls[i] != 0) _ = stat_bucket_calls[i].fetchAdd(tls_bucket_calls[i], .monotonic);
+        tls_bucket_bytes[i] = 0;
+        tls_bucket_calls[i] = 0;
+    }
+    tls_requested = 0;
+    tls_calls = 0;
+}
 
 pub const Stats = struct {
     requested_bytes: u64,
@@ -94,6 +123,7 @@ pub const Stats = struct {
 };
 
 pub fn stats() Stats {
+    flushTls();
     var bucket_bytes: [7]u64 = undefined;
     var bucket_calls: [7]u64 = undefined;
     for (0..7) |i| {
@@ -337,8 +367,9 @@ const TreeChild = struct {
 
 fn account(len: usize) void {
     if (!profile.enabled()) return;
-    _ = stat_requested_bytes.fetchAdd(len, .monotonic);
-    _ = stat_alloc_calls.fetchAdd(1, .monotonic);
+    tlsCheck();
+    tls_requested += len;
+    tls_calls += 1;
     const bucket: usize = if (len <= 64)
         0
     else if (len <= 256)
@@ -353,8 +384,8 @@ fn account(len: usize) void {
         5
     else
         6;
-    _ = stat_bucket_bytes[bucket].fetchAdd(len, .monotonic);
-    _ = stat_bucket_calls[bucket].fetchAdd(1, .monotonic);
+    tls_bucket_bytes[bucket] += len;
+    tls_bucket_calls[bucket] += 1;
 }
 
 /// Allocator to pass as a yuku tree's child allocator. The

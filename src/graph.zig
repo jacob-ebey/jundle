@@ -87,6 +87,8 @@ fn parallelFor(
         messages: [][]const u8,
 
         fn run(shared: *@This()) void {
+            defer profile.flushTls();
+            defer bump.flushTls();
             // Grab work in batches: one atomic per item put all
             // workers on one cache line at 19k modules. Batch
             // size caps grabs at count/64 for load balance.
@@ -998,6 +1000,15 @@ fn ShardedCache(comptime V: type) type {
         };
         shards: [128]Shard = @splat(.{}),
         generation: std.atomic.Value(u64) = .init(1),
+        const Adapted = struct { hash: u64, key: []const u8 };
+        const AdaptedContext = struct {
+            pub fn hash(_: AdaptedContext, adapted: Adapted) u64 {
+                return adapted.hash;
+            }
+            pub fn eql(_: AdaptedContext, adapted: Adapted, key: []const u8) bool {
+                return std.mem.eql(u8, adapted.key, key);
+            }
+        };
         threadlocal var tls: [1024]TlsEntry = @splat(.{});
 
         fn shardFor(self: *Self, hash: u64) *Shard {
@@ -1056,9 +1067,11 @@ fn ShardedCache(comptime V: type) type {
             if (self.tlsGet(key, hash)) |value| return value;
             const shard = self.shardFor(hash);
             shard.mutex.lockRead();
-            const value = shard.map.get(key);
+            const entry = shard.map.getEntryAdapted(Adapted{ .hash = hash, .key = key }, AdaptedContext{});
+            const value = if (entry) |e| e.value_ptr.* else null;
+            const stored_key = if (entry) |e| e.key_ptr.* else key;
             shard.mutex.unlockRead();
-            if (value) |found| self.tlsPut(key, hash, found);
+            if (value) |found| self.tlsPut(stored_key, hash, found);
             return value;
         }
         /// Insert if absent; returns the stored value (an
@@ -1068,14 +1081,18 @@ fn ShardedCache(comptime V: type) type {
             if (self.tlsGet(key, hash)) |existing| return existing;
             const shard = self.shardFor(hash);
             shard.mutex.lock();
-            const stored = if (shard.map.get(key)) |existing|
-                existing
-            else blk: {
-                shard.map.put(key, value) catch {};
-                break :blk value;
+            const entry = shard.map.getOrPutAdapted(Adapted{ .hash = hash, .key = key }, AdaptedContext{}) catch {
+                shard.mutex.unlock();
+                return value;
             };
+            if (!entry.found_existing) {
+                entry.key_ptr.* = key;
+                entry.value_ptr.* = value;
+            }
+            const stored = entry.value_ptr.*;
+            const stored_key = entry.key_ptr.*;
             shard.mutex.unlock();
-            self.tlsPut(key, hash, stored);
+            self.tlsPut(stored_key, hash, stored);
             return stored;
         }
         /// Insert if absent; false only on allocation failure.
@@ -1084,9 +1101,12 @@ fn ShardedCache(comptime V: type) type {
             const shard = self.shardFor(hash);
             shard.mutex.lock();
             defer shard.mutex.unlock();
-            if (shard.map.contains(key)) return true;
-            shard.map.put(key, value) catch return false;
-            self.tlsPut(key, hash, value);
+            const entry = shard.map.getOrPutAdapted(Adapted{ .hash = hash, .key = key }, AdaptedContext{}) catch return false;
+            if (!entry.found_existing) {
+                entry.key_ptr.* = key;
+                entry.value_ptr.* = value;
+            }
+            self.tlsPut(entry.key_ptr.*, hash, entry.value_ptr.*);
             return true;
         }
         fn remove(self: *Self, key: []const u8) ?V {
@@ -1105,7 +1125,7 @@ fn ShardedCache(comptime V: type) type {
             const shard = self.shardFor(hash);
             shard.mutex.lock();
             defer shard.mutex.unlock();
-            const entry = shard.map.fetchRemove(key) orelse return null;
+            const entry = shard.map.fetchRemoveAdapted(Adapted{ .hash = hash, .key = key }, AdaptedContext{}) orelse return null;
             return entry.value;
         }
     };
@@ -1368,19 +1388,26 @@ fn buildExportIndexes() BuildError!void {
 }
 
 fn resolveExport(index: usize, name: []const u8) BuildError!?ResolvedExport {
-    var seen = std.StringHashMap(void).init(alloc());
+    // Seen set is the current resolution path (branch clones
+    // in the old hashmap version): a backtracked stack list,
+    // no per-call hashmap or key formatting. Paths are short;
+    // linear scan beats hashing long module keys.
+    var seen: std.ArrayList(ResolvedExport.Hop) = .empty;
     return resolveExportInner(index, name, &seen, &.{});
 }
 
 fn resolveExportInner(
     index: usize,
     name: []const u8,
-    seen: *std.StringHashMap(void),
+    seen: *std.ArrayList(ResolvedExport.Hop),
     chain: []const ResolvedExport.Hop,
 ) BuildError!?ResolvedExport {
-    const seen_key = try std.fmt.allocPrint(alloc(), "{s}#{s}", .{ nodes.items[index].key, name });
-    if (seen.contains(seen_key)) return null;
-    try seen.put(seen_key, {});
+    for (seen.items) |hop| {
+        if (hop.node == index and std.mem.eql(u8, hop.name, name)) return null;
+    }
+    const seen_len = seen.items.len;
+    defer seen.shrinkRetainingCapacity(seen_len);
+    try seen.append(alloc(), .{ .node = index, .name = name });
     var hops: std.ArrayList(ResolvedExport.Hop) = .empty;
     for (chain) |hop| try hops.append(alloc(), hop);
     try hops.append(alloc(), .{ .node = index, .name = name });
@@ -1408,8 +1435,7 @@ fn resolveExportInner(
             if (nodes.items[target].kind == .external) {
                 return .{ .node = target, .ref = ref, .chain = hops.items };
             }
-            var branch_seen = try seen.clone();
-            return resolveExportInner(target, ref.from_name.?, &branch_seen, hops.items);
+            return resolveExportInner(target, ref.from_name.?, seen, hops.items);
         }
         // Local binding that is a static import: recurse into the
         // defining module. A namespace import is the exception: the
@@ -1431,8 +1457,7 @@ fn resolveExportInner(
                         synthesized.specifier = import_ref.specifier;
                         return .{ .node = target, .ref = synthesized, .chain = hops.items };
                     }
-                    var branch_seen = try seen.clone();
-                    return resolveExportInner(target, binding.imported, &branch_seen, hops.items);
+                    return resolveExportInner(target, binding.imported, seen, hops.items);
                 }
             }
         }
@@ -1456,8 +1481,7 @@ fn resolveExportInner(
                 }
                 continue;
             }
-            var branch_seen = try seen.clone();
-            if (try resolveExportInner(target, name, &branch_seen, hops.items)) |found| {
+            if (try resolveExportInner(target, name, seen, hops.items)) |found| {
                 return found;
             }
         }
@@ -1494,18 +1518,35 @@ fn resolveExportInner(
 /// production.
 fn validateDefaultInterop() BuildError!void {
     if (config.es_module_interop) return;
-    for (nodes.items, 0..) |_, index| {
-        const module = modulePtr(index) orelse continue;
-        if (module.tree == null) continue;
+    const Ctx = struct {
+        fn run(_: @This(), index: usize) BuildError!void {
+            try validateDefaultInteropFor(index);
+        }
+    };
+    try parallelFor(nodes.items.len, Ctx{}, Ctx.run);
+}
+
+fn validateDefaultInteropFor(index: usize) BuildError!void {
+    {
+        const module = modulePtr(index) orelse return;
+        if (module.tree == null) return;
         for (module.imports) |ref| {
             if (ref.kind != .static) continue;
-            const target = followReference(ref.target);
-            if (!isCommonjsWithoutDefault(target)) continue;
+            // Only a default binding can fail: check before the
+            // CJS probe (a resolveExport) so hub imports pay it
+            // once per default importer, not per import ref.
+            var default_local: ?[]const u8 = null;
             for (ref.bindings) |binding| {
                 if (binding.type_only) continue;
-                if (!std.mem.eql(u8, binding.imported, "default")) continue;
-                return missingDefaultError(index, target, binding.local);
+                if (std.mem.eql(u8, binding.imported, "default")) {
+                    default_local = binding.local;
+                    break;
+                }
             }
+            const local = default_local orelse continue;
+            const target = followReference(ref.target);
+            if (!isCommonjsWithoutDefault(target)) continue;
+            return missingDefaultError(index, target, local);
         }
         for (module.exports) |ref| {
             if (ref.type_only or ref.kind != .re_export) continue;
@@ -1523,9 +1564,12 @@ fn validateDefaultInterop() BuildError!void {
 /// proposals). Named imports/re-exports from them are errors,
 /// checked before shaking so the diagnostic names the import.
 fn validateSyntheticExports() BuildError!void {
-    for (nodes.items, 0..) |_, index| {
-        try validateSyntheticExportsFor(index);
-    }
+    const Ctx = struct {
+        fn run(_: @This(), index: usize) BuildError!void {
+            try validateSyntheticExportsFor(index);
+        }
+    };
+    try parallelFor(nodes.items.len, Ctx{}, Ctx.run);
 }
 
 fn validateSyntheticExportsFor(index: usize) BuildError!void {
@@ -1637,9 +1681,12 @@ fn validateSyntheticExportsFor(index: usize) BuildError!void {
 /// default keeps the esModuleInterop diagnostic (checked
 /// first in production).
 fn validateNamedExports() BuildError!void {
-    for (nodes.items, 0..) |_, index| {
-        try validateNamedExportsFor(index);
-    }
+    const Ctx = struct {
+        fn run(_: @This(), index: usize) BuildError!void {
+            try validateNamedExportsFor(index);
+        }
+    };
+    try parallelFor(nodes.items.len, Ctx{}, Ctx.run);
 }
 
 fn validateNamedExportsFor(index: usize) BuildError!void {
@@ -2087,6 +2134,8 @@ fn resolveSpecifier(
         std.mem.indexOf(u8, importer, "://") == null;
     // Exact-size key concat: allocPrint format parsing per
     // resolve was measurable at 20k+ unique specifiers.
+    // Stack buffer on hits; duped only before insert.
+    var stack_buf: [1024]u8 = undefined;
     const key = blk: {
         var bundle_buf: [20]u8 = undefined;
         const bundle_text = std.fmt.bufPrint(&bundle_buf, "{d}", .{bundle}) catch unreachable;
@@ -2111,7 +2160,7 @@ fn resolveSpecifier(
         };
         var total: usize = 0;
         for (parts) |part| total += part.len;
-        const out = try alloc().alloc(u8, total);
+        const out = if (total <= stack_buf.len) stack_buf[0..total] else try alloc().alloc(u8, total);
         var at: usize = 0;
         for (parts) |part| {
             @memcpy(out[at .. at + part.len], part);
@@ -2125,7 +2174,8 @@ fn resolveSpecifier(
     }
     profile.count(.resolve_cache_miss);
     const resolved = try resolveSpecifierUncached(bundle, env, spec, importer, attrs);
-    return resolve_cache.putIfAbsent(key, resolved);
+    const owned_key = if (key.ptr == stack_buf[0..].ptr) try alloc().dupe(u8, key) else key;
+    return resolve_cache.putIfAbsent(owned_key, resolved);
 }
 
 fn resolveSpecifierUncached(
@@ -6489,6 +6539,8 @@ fn enqueueDiscoverySpecifier(
 }
 
 fn discoveryWorker() void {
+    defer profile.flushTls();
+    defer bump.flushTls();
     while (true) {
         discovery_mutex.lock();
         while (!discovery_stopped and discovery_queue_count == 0) {
@@ -6627,12 +6679,18 @@ fn planTargetKey(
 /// tree.string slices dangle when later addString grows the
 /// tree's string storage (generated helpers, target-key
 /// interning), which produced garbage export names.
-fn dupePlanString(text: []const u8) BuildError![]const u8 {
+fn dupePlanString(tree: *ast.Tree, text: []const u8) BuildError![]const u8 {
+    // Source slices are stable (see stableTreeName); only
+    // extra-buffer strings dangle when addString grows it.
+    if (text.len == 0) return text;
+    const base = @intFromPtr(tree.source.ptr);
+    const at = @intFromPtr(text.ptr);
+    if (at >= base and at + text.len <= base + tree.source.len) return text;
     return alloc().dupe(u8, text);
 }
 
 fn dupePlanOpt(text: ?[]const u8) BuildError!?[]const u8 {
-    return if (text) |value| try dupePlanString(value) else null;
+    return if (text) |value| try alloc().dupe(u8, value) else null;
 }
 
 fn dupePlanAttrs(attrs: ImportAttrs) BuildError!ImportAttrs {
@@ -6661,9 +6719,12 @@ fn computeLinkPlan(
     var specifier_stmt = std.AutoHashMap(NodeIndex, NodeIndex).init(alloc());
     try specifier_stmt.ensureTotalCapacity(@intCast(@min(bodyOf(tree).len * 2, 1 << 20)));
     var body_set = std.AutoHashMap(NodeIndex, void).init(alloc());
-    try body_set.ensureTotalCapacity(@intCast(@min(bodyOf(tree).len, 1 << 20)));
+    const has_dynamic = for (records.imports) |record| {
+        if (record.kind == .dynamic or record.kind == .require) break true;
+    } else false;
+    if (has_dynamic) try body_set.ensureTotalCapacity(@intCast(@min(bodyOf(tree).len, 1 << 20)));
     for (bodyOf(tree)) |stmt| {
-        try body_set.put(stmt, {});
+        if (has_dynamic) try body_set.put(stmt, {});
         const specifiers = switch (tree.data(stmt)) {
             .import_declaration => |decl| decl.specifiers,
             .export_named_declaration => |decl| decl.specifiers,
@@ -6702,13 +6763,13 @@ fn computeLinkPlan(
                     .imported = if (record.kind == .namespace)
                         "*"
                     else
-                        try dupePlanString(tree.string(record.name)),
-                    .local = try dupePlanString(tree.string(semantic.symbols[@backingInt(record.symbol)].name)),
+                        try dupePlanString(tree, tree.string(record.name)),
+                    .local = try dupePlanString(tree, tree.string(semantic.symbols[@backingInt(record.symbol)].name)),
                     .type_only = record.type_only,
                 });
             }
         }
-        const spec = try dupePlanString(nodeName(tree, decl.source));
+        const spec = try dupePlanString(tree, nodeName(tree, decl.source));
         const attrs = try dupePlanAttrs(importAttributes(tree, stmt));
         const resolved = if (all_type_only) null else planResolve(
             bundle,
@@ -6745,7 +6806,7 @@ fn computeLinkPlan(
         // an unreferenced chunk (react/scheduler development
         // files in production builds).
         if (topLevelStatementOf(tree, semantic, &body_set, record.node) == null) continue;
-        const spec = try dupePlanString(tree.string(record.specifier));
+        const spec = try dupePlanString(tree, tree.string(record.specifier));
         var attrs_valid = true;
         const attrs: ImportAttrs = try dupePlanAttrs(if (record.kind == .dynamic)
             switch (tree.data(record.node)) {
@@ -6776,9 +6837,9 @@ fn computeLinkPlan(
     var exports: std.ArrayList(LinkExport) = .empty;
     try exports.ensureTotalCapacity(alloc(), records.exports.len);
     for (records.exports) |record| {
-        const name = try dupePlanString(tree.string(record.name));
-        const from_name = try dupePlanString(tree.string(record.from_name));
-        const specifier = try dupePlanString(tree.string(record.specifier));
+        const name = try dupePlanString(tree, tree.string(record.name));
+        const from_name = try dupePlanString(tree, tree.string(record.from_name));
+        const specifier = try dupePlanString(tree, tree.string(record.specifier));
         const ref: ExportRef = .{
             .kind = switch (record.kind) {
                 .named => .named,
@@ -6790,7 +6851,7 @@ fn computeLinkPlan(
             },
             .name = if (name.len > 0) name else null,
             .local = if (record.symbol != .none)
-                try dupePlanString(tree.string(semantic.symbols[@backingInt(record.symbol)].name))
+                try dupePlanString(tree, tree.string(semantic.symbols[@backingInt(record.symbol)].name))
             else
                 null,
             .from_name = if (from_name.len > 0) from_name else null,
@@ -8489,6 +8550,8 @@ const Shake = struct {
     }
 
     fn runWork(self: *Shake) void {
+        defer profile.flushTls();
+        defer bump.flushTls();
         if (shake_overflow_owner != self.generation) {
             shake_overflow.clearRetainingCapacity();
             shake_overflow_owner = self.generation;
@@ -9908,7 +9971,8 @@ fn clientChunkForFile(file: []const u8) ?usize {
 fn exportNamesOf(index: usize) BuildError![]const []const u8 {
     var names: std.ArrayList([]const u8) = .empty;
     var seen = std.AutoHashMap(usize, void).init(alloc());
-    try collectExportNamesOf(index, &seen, &names);
+    var present = std.StringHashMap(void).init(alloc());
+    try collectExportNamesOf(index, &seen, &names, &present);
     return names.items;
 }
 
@@ -9916,6 +9980,7 @@ fn collectExportNamesOf(
     index: usize,
     seen: *std.AutoHashMap(usize, void),
     names: *std.ArrayList([]const u8),
+    present: *std.StringHashMap(void),
 ) BuildError!void {
     if (seen.contains(index)) return;
     try seen.put(index, {});
@@ -9923,23 +9988,29 @@ fn collectExportNamesOf(
     for (module.exports) |ref| {
         if (ref.type_only) continue;
         if (ref.name) |name| {
-            var exists = false;
-            for (names.items) |existing| {
-                if (std.mem.eql(u8, existing, name)) exists = true;
+            // Hash dedupe, order preserved: linear scan was
+            // O(names^2) on barrel modules.
+            if (!present.contains(name)) {
+                try present.put(name, {});
+                try names.append(alloc(), name);
             }
-            if (!exists) try names.append(alloc(), name);
         }
         if (ref.kind == .star) {
             if (ref.from) |from| {
                 var sub_names: std.ArrayList([]const u8) = .empty;
-                try collectExportNamesOf(followReference(from), seen, &sub_names);
+                var sub_present = std.StringHashMap(void).init(alloc());
+                try collectExportNamesOf(
+                    followReference(from),
+                    seen,
+                    &sub_names,
+                    &sub_present,
+                );
                 for (sub_names.items) |name| {
                     if (std.mem.eql(u8, name, "default")) continue;
-                    var exists = false;
-                    for (names.items) |existing| {
-                        if (std.mem.eql(u8, existing, name)) exists = true;
+                    if (!present.contains(name)) {
+                        try present.put(name, {});
+                        try names.append(alloc(), name);
                     }
-                    if (!exists) try names.append(alloc(), name);
                 }
             }
         }
@@ -10418,10 +10489,34 @@ fn assignChunkNames(chunk_index: usize) BuildError!void {
                         });
                     }
                 }
+                // Hub: union avoid sets when cheaper than
+                // scanning every importer's set per claim.
+                var avoid_sets: ChunkNames.AvoidSets = avoid.items;
+                const claims = requests.items.len + defaults.items.len;
+                if (avoid.items.len > 64 and claims > 0) {
+                    var total: usize = 0;
+                    for (avoid.items) |set| {
+                        if (set) |map| total += map.count();
+                    }
+                    if (total < avoid.items.len * claims) {
+                        const united = try alloc().create(std.StringHashMap(void));
+                        united.* = std.StringHashMap(void).init(alloc());
+                        try united.ensureTotalCapacity(@intCast(@min(total, 1 << 20)));
+                        for (avoid.items) |set| {
+                            if (set) |map| {
+                                var it = map.keyIterator();
+                                while (it.next()) |key| try united.put(key.*, {});
+                            }
+                        }
+                        const single = try alloc().alloc(?*const std.StringHashMap(void), 1);
+                        single[0] = united;
+                        avoid_sets = single;
+                    }
+                }
                 ctx.slots[slot] = .{
                     .requests = requests.items,
                     .defaults = defaults.items,
-                    .avoid_sets = avoid.items,
+                    .avoid_sets = avoid_sets,
                 };
             }
         };
@@ -10589,12 +10684,14 @@ fn assignChunkNames(chunk_index: usize) BuildError!void {
         const Ctx = struct {
             modules: []const usize,
             slots: [][]const ClaimReq,
+            names: *ChunkNames,
             fn run(ctx: @This(), slot: usize) BuildError!void {
                 const index = ctx.modules[slot];
                 const semantic = moduleSemantic(index).?;
                 const tree = modulePtr(index).?.tree.?;
                 var requests: std.ArrayList(ClaimReq) = .empty;
                 for (try rootSymbols(index, semantic)) |symbol| {
+                    if (ctx.names.by_binding.contains(.{ .module = index, .symbol = symbol })) continue;
                     const flags = semantic.symbols[@backingInt(symbol)].flags;
                     if (!flags.visibleIn(.value)) continue;
                     const original = tree.string(semantic.symbols[@backingInt(symbol)].name);
@@ -10603,7 +10700,7 @@ fn assignChunkNames(chunk_index: usize) BuildError!void {
                 ctx.slots[slot] = requests.items;
             }
         };
-        const ctx = Ctx{ .modules = chunk.modules, .slots = slots };
+        const ctx = Ctx{ .modules = chunk.modules, .slots = slots, .names = names };
         if (parallel_prep) {
             try parallelFor(chunk.modules.len, ctx, Ctx.run);
         } else {
@@ -11065,21 +11162,54 @@ fn mangleChunkNames(chunk_index: usize) BuildError!void {
         }
     }.get;
 
-    var binding_it = names.by_binding.iterator();
-    while (binding_it.next()) |kv| {
-        const module_index = kv.key_ptr.module;
-        const symbol = kv.key_ptr.symbol;
-        const slot = slot_of[module_index];
-        const entry = try entryFor(&entries, &by_wide, kv.value_ptr.*);
-        const semantic = moduleSemantic(module_index).?;
-        entry.freq += semantic.uses(symbol).len + semantic.decls(symbol).len;
-        try entry.appendAvoid(slot);
-        if (prep[slot].bail) entry.keep = true;
-        if (symbolInSorted(prep[slot].observed, symbol)) entry.keep = true;
-        if (symbolInSorted(prep[slot].exported_observable, symbol)) {
-            entry.keep = true;
+    // Parallel per-binding record prep; sequential merge.
+    const BindingRecord = struct {
+        wide: []const u8,
+        slot: usize,
+        freq: usize = 0,
+        keep: bool = false,
+        jsx: bool = false,
+    };
+    const records = try alloc().alloc(BindingRecord, names.by_binding.count());
+    const record_keys = try alloc().alloc(BindingKey, records.len);
+    {
+        var i: usize = 0;
+        var binding_it = names.by_binding.iterator();
+        while (binding_it.next()) |kv| : (i += 1) {
+            records[i] = .{
+                .wide = kv.value_ptr.*,
+                .slot = slot_of[kv.key_ptr.module],
+            };
+            record_keys[i] = kv.key_ptr.*;
         }
-        if (symbolHasJsxUse(module_index, symbol)) entry.jsx = true;
+    }
+    const RecordCtx = struct {
+        records: []BindingRecord,
+        keys: []const BindingKey,
+        prep: []const ManglePrep,
+        fn run(ctx: @This(), i: usize) BuildError!void {
+            const key = ctx.keys[i];
+            const slot = ctx.records[i].slot;
+            const semantic = moduleSemantic(key.module).?;
+            ctx.records[i].freq = semantic.uses(key.symbol).len + semantic.decls(key.symbol).len;
+            ctx.records[i].keep = ctx.prep[slot].bail or
+                symbolInSorted(ctx.prep[slot].observed, key.symbol) or
+                symbolInSorted(ctx.prep[slot].exported_observable, key.symbol);
+            ctx.records[i].jsx = symbolHasJsxUse(key.module, key.symbol);
+        }
+    };
+    const record_ctx = RecordCtx{ .records = records, .keys = record_keys, .prep = prep };
+    if (chunks.items.len == 1 and records.len > 64) {
+        try parallelFor(records.len, record_ctx, RecordCtx.run);
+    } else {
+        for (0..records.len) |i| try RecordCtx.run(record_ctx, i);
+    }
+    for (records) |record| {
+        const entry = try entryFor(&entries, &by_wide, record.wide);
+        entry.freq += record.freq;
+        try entry.appendAvoid(record.slot);
+        if (record.keep) entry.keep = true;
+        if (record.jsx) entry.jsx = true;
     }
     var default_it = names.default_names.iterator();
     while (default_it.next()) |kv| {
@@ -11221,9 +11351,10 @@ fn mangleChunkNames(chunk_index: usize) BuildError!void {
             write += 1;
         }
         entry.truncateAvoid(write);
-        if (write > 16) {
+        if (write > 4) {
             const set = try alloc().create(std.AutoHashMap(usize, void));
             set.* = std.AutoHashMap(usize, void).init(alloc());
+            try set.ensureTotalCapacity(@intCast(@min(write * 8, 1 << 20)));
             for (0..entry.avoid_len) |at| {
                 const slot = entry.avoidSlot(at);
                 for (prep[slot].forbidden_indices) |candidate| {
@@ -11836,23 +11967,21 @@ fn scopeContains(semantic: Semantic, ancestor: ScopeId, scope: ScopeId) bool {
 
 const FacadeEntry = struct { name: []const u8, binding: ?[]const u8 };
 var facades: std.ArrayList(std.ArrayList(FacadeEntry)) = .empty;
+var facade_index: std.ArrayList(std.StringHashMap(usize)) = .empty;
 
 fn facadeSet(chunk_index: usize, name: []const u8, binding: ?[]const u8) BuildError!void {
     const list = &facades.items[chunk_index];
-    for (list.items) |*entry| {
-        if (std.mem.eql(u8, entry.name, name)) {
-            entry.binding = binding;
-            return;
-        }
+    const entry = try facade_index.items[chunk_index].getOrPut(name);
+    if (entry.found_existing) {
+        list.items[entry.value_ptr.*].binding = binding;
+        return;
     }
+    entry.value_ptr.* = list.items.len;
     try list.append(alloc(), .{ .name = name, .binding = binding });
 }
 
 fn facadeHas(chunk_index: usize, name: []const u8) bool {
-    for (facades.items[chunk_index].items) |entry| {
-        if (std.mem.eql(u8, entry.name, name)) return true;
-    }
-    return false;
+    return facade_index.items[chunk_index].contains(name);
 }
 
 /// A facade entry with no binding is provided by a kept
@@ -11860,10 +11989,8 @@ fn facadeHas(chunk_index: usize, name: []const u8) bool {
 /// provided by the facade export itself; keeping a re-export
 /// of the same name would duplicate the export.
 fn facadeNeedsProvided(chunk_index: usize, name: []const u8) bool {
-    for (facades.items[chunk_index].items) |entry| {
-        if (std.mem.eql(u8, entry.name, name)) return entry.binding == null;
-    }
-    return false;
+    const at = facade_index.items[chunk_index].get(name) orelse return false;
+    return facades.items[chunk_index].items[at].binding == null;
 }
 
 /// Provide a module export from a chunk. Internal cross-chunk
@@ -11889,6 +12016,7 @@ fn facadeAddExport(
 fn computeFacades() BuildError!void {
     for (chunks.items) |_| {
         try facades.append(alloc(), .empty);
+        try facade_index.append(alloc(), std.StringHashMap(usize).init(alloc()));
     }
     for (chunks.items, 0..) |chunk, chunk_index| {
         for (chunk.modules) |index| {
@@ -14287,9 +14415,12 @@ fn finalizeChunkNames(results: []EmitResult) BuildError!void {
         }.lessThan);
 
         // SCC hash: every member's contents plus external names.
+        // Singleton hashed SCC: hash contents once, clone the
+        // hasher for the SCC digest, reuse for member digest.
         var scc_hash = std.crypto.hash.sha2.Sha256.init(.{});
         const members = try alloc().dupe(usize, scc);
         std.mem.sort(usize, members, {}, std.sort.asc(usize));
+        const singleton = members.len == 1 and chunks.items[members[0]].hashed;
         for (members) |member| {
             if (!chunks.items[member].hashed) continue;
             for (results[member].files) |file| {
@@ -14297,6 +14428,7 @@ fn finalizeChunkNames(results: []EmitResult) BuildError!void {
                 scc_hash.update(&.{0});
             }
         }
+        const member_hash = scc_hash;
         for (external.items) |name| {
             scc_hash.update(name);
             scc_hash.update(&.{0});
@@ -14307,10 +14439,12 @@ fn finalizeChunkNames(results: []EmitResult) BuildError!void {
         for (members) |member| {
             const chunk = &chunks.items[member];
             if (!chunk.hashed) continue;
-            var hash = std.crypto.hash.sha2.Sha256.init(.{});
-            for (results[member].files) |file| {
-                hash.update(file.contents);
-                hash.update(&.{0});
+            var hash = if (singleton) member_hash else std.crypto.hash.sha2.Sha256.init(.{});
+            if (!singleton) {
+                for (results[member].files) |file| {
+                    hash.update(file.contents);
+                    hash.update(&.{0});
+                }
             }
             hash.update(&scc_digest);
             var digest: [32]u8 = undefined;
@@ -14893,6 +15027,7 @@ fn resetGraphState() BuildError!void {
     chunk_names = &.{};
     export_indexes = &.{};
     facades = .empty;
+    facade_index = .empty;
     emit_semantics = &.{};
     emit_root_scopes = &.{};
     emit_root_symbols = &.{};
