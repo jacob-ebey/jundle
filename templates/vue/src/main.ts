@@ -1,11 +1,11 @@
-import { createSSRApp, type Component } from "vue";
+import { createSSRApp } from "vue";
 import type { RouterHistory } from "vue-router";
 
 import App from "./App.vue";
 import { createRouterInstance } from "./router.ts";
 
-export function createApp(history: RouterHistory, root: Component = App) {
-  const app = createSSRApp(root);
+export function createApp(history: RouterHistory) {
+  const app = createSSRApp(App);
   const router = createRouterInstance(history);
   app.use(router);
   return { app, router };

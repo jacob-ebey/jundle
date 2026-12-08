@@ -8,12 +8,6 @@ export type SvelteOptions = {
    * checks); set explicitly to override.
    */
   dev?: boolean;
-  /**
-   * Inject required assets (client entry scripts, preloads,
-   * styles) into "use server-entry" modules. Defaults to
-   * true; set false to handle assets yourself.
-   */
-  injectAssets?: boolean;
 };
 
 const STYLE_QUERY = "?svelte&type=style&lang.css";
@@ -88,14 +82,6 @@ export function svelte(options: SvelteOptions = {}): JundlePlugin {
     transform(moduleType, content, id, environment, bundleName) {
       const cleanId = id.split("?")[0];
       if (typeof content !== "string") return null;
-      // Declare asset injection on Svelte server entries
-      // (per transform result, so frameworks can mix).
-      const assets =
-        (options.injectAssets ?? true) &&
-        /^\s*(["'])use server-entry\1/m.test(content) &&
-        /from\s*["'](?:svelte(?:\/|["'])|@jundle\/svelte\/server["'])/.test(content)
-          ? { register: "@jundle/svelte/server" }
-          : undefined;
       const context = bundleContexts.get(environment ? `${bundleName}:${environment}` : bundleName);
       const ssr = contextSsr.get(context ?? "");
       if (/\.svelte\.(js|ts)$/.test(cleanId)) {
@@ -114,7 +100,7 @@ export function svelte(options: SvelteOptions = {}): JundlePlugin {
         }
       }
       if (!cleanId.endsWith(".svelte")) {
-        return assets ? { content, moduleType: "module", assets } : null;
+        return null;
       }
       if ((moduleType as string) !== "unknown" && moduleType !== "module") {
         return null;
@@ -160,7 +146,6 @@ export function svelte(options: SvelteOptions = {}): JundlePlugin {
         return {
           content: code,
           moduleType: "module",
-          assets,
           ...(hmr ? { hot: { boundary: true } } : {}),
         };
       } catch (error) {

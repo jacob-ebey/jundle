@@ -31,6 +31,7 @@
     "@tsconfig/node-ts": "catalog:",
     "@tsconfig/node26": "catalog:",
     "@types/node": "catalog:",
+    "@unhead/vue": "catalog:",
     "@vue/content-mapper": "catalog:",
     "jundle": "workspace:*",
     "typescript": "catalog:",

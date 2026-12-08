@@ -17,12 +17,6 @@ export type VueOptions = {
    */
   isProd?: boolean;
   /**
-   * Inject required assets (client entry scripts, preloads,
-   * styles) into "use server-entry" modules. Defaults to
-   * true; set false to handle assets yourself.
-   */
-  injectAssets?: boolean;
-  /**
    * Vue compile-time feature flags, injected as defines on
    * every bundle (a bundle `define` for the flag wins):
    * `__VUE_OPTIONS_API__` (default true),
@@ -310,16 +304,8 @@ export function vue(options: VueOptions = {}): JundlePlugin {
     transform(moduleType, content, id, environment, bundleName) {
       const cleanId = id.split("?")[0];
       if (typeof content !== "string") return null;
-      // Declare asset injection on Vue server entries
-      // (per transform result, so frameworks can mix).
-      const assets =
-        (options.injectAssets ?? true) &&
-        /^\s*(["'])use server-entry\1/m.test(content) &&
-        /from\s*["'](?:vue(?:\/|["'])|vue-router["']|@jundle\/vue\/server["'])/.test(content)
-          ? { register: "@jundle/vue/server" }
-          : undefined;
       if (!cleanId.endsWith(".vue")) {
-        return assets ? { content, moduleType: "module", assets } : null;
+        return null;
       }
       if ((moduleType as string) !== "unknown" && moduleType !== "module") {
         return null;
@@ -333,7 +319,6 @@ export function vue(options: VueOptions = {}): JundlePlugin {
       return {
         content: compileSfc(cleanId, content, isProd, styles, ssr, hmr),
         moduleType: "module",
-        assets,
         ...(hmr ? { hot: { boundary: true } } : {}),
       };
     },
