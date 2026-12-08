@@ -98,7 +98,7 @@ type GraphModule = DevGraph["modules"][number];
 // select those representations explicitly when the plain
 // path was already minted as a module. ?v= is the content
 // version, ?type= the import-attribute variant
-// (json/text/empty/url:<bundle>), ?g= pins a generation.
+// (json/text/empty/url:<bundle>/assets:<bundle>), ?g= pins a generation.
 //
 // Internal infrastructure stays under /__jundle/ (ping,
 // client.js HMR runtime, empty.js, hmr websocket): it is
@@ -234,7 +234,7 @@ function parseCanonicalId(id: string): CanonicalParts | null {
   if (!match) return null;
   let file = match[3];
   let variant: string | null = null;
-  const variantMatch = /\?type=(json|text|empty|url:[^?#]+)$/.exec(file);
+  const variantMatch = /\?type=(json|text|empty|url:[^?#]+|assets:[^?#]+)$/.exec(file);
   if (variantMatch) {
     variant = variantMatch[1];
     file = file.slice(0, variantMatch.index);
@@ -1290,6 +1290,20 @@ export class ModuleService implements DevModuleService {
         assets.map((id) => JSON.stringify(`__JUNDLE_DEV_CSS__:${id}`)).join(", "),
       );
     }
+    // type: "assets" imports: the script is the target
+    // entry's dev module URL (no preloads in dev); styles
+    // are the CSS closure the entry reaches.
+    for (const match of out.matchAll(/"__JUNDLE_DEV_ASSETS_SCRIPTS__:([^"]+)"/g)) {
+      const target = await this.assetsScriptTarget(generation, match[1]);
+      out = out.replace(match[0], target ? JSON.stringify(`__JUNDLE_DEV_MODULE__:${target}`) : "");
+    }
+    for (const match of out.matchAll(/"__JUNDLE_DEV_ASSETS_STYLES__:([^"]+)"/g)) {
+      const assets = await this.assetsStyles(generation, match[1]);
+      out = out.replace(
+        match[0],
+        assets.map((id) => JSON.stringify(`__JUNDLE_DEV_CSS__:${id}`)).join(", "),
+      );
+    }
     return out;
   }
 
@@ -1373,6 +1387,67 @@ export class ModuleService implements DevModuleService {
         if (generation.modules.get(imp.target)?.css) await visit(imp.target);
       }
     }
+    await visit(root);
+    return result;
+  }
+
+  /** Dev script target for a type: "assets" entry: the
+   * entry module itself (following a client-entry
+   * reference), or null for a CSS-only entry. */
+  private async assetsScriptTarget(generation: Generation, root: string): Promise<string | null> {
+    let mod = generation.modules.get(root);
+    if (!mod || mod.kind === "external") return null;
+    if (mod.kind !== "client_entry" && mod.kind !== "server_entry" && !mod.loaded) {
+      mod = await this.ensureModule(root, generation.id);
+    }
+    if (mod.kind === "client_entry" || mod.kind === "server_entry") {
+      return mod.referenceTarget ?? root;
+    }
+    const loaded = await this.ensureModule(root, generation.id);
+    return loaded.css ? null : root;
+  }
+
+  /** Styles for a type: "assets" entry: CSS closure in DFS
+   * import order, copies in the entry's bundle or the
+   * client bundle, deduped by file preferring the entry
+   * bundle's copy. Mirrors production collectCssAssetsFor. */
+  private async assetsStyles(generation: Generation, root: string): Promise<string[]> {
+    const rootBundle = generation.modules.get(root)?.bundle ?? null;
+    const clientBundle = this.config.clientBundle ?? "browser";
+    const result: string[] = [];
+    const seen = new Set<string>();
+    const visit = async (id: string): Promise<void> => {
+      if (seen.has(id)) return;
+      seen.add(id);
+      const mod = generation.modules.get(id);
+      if (!mod || mod.kind === "external") return;
+      if (mod.kind === "client_entry" || mod.kind === "server_entry") {
+        if (mod.referenceTarget) await visit(mod.referenceTarget);
+        return;
+      }
+      const loaded = await this.ensureModule(id, generation.id);
+      if (loaded.css) {
+        if (
+          loaded.bundle === rootBundle ||
+          loaded.bundle === clientBundle ||
+          loaded.bundle === null
+        ) {
+          const existing = result.findIndex(
+            (other) => generation.modules.get(other)?.file === loaded.file,
+          );
+          if (existing === -1) result.push(id);
+          else if (loaded.bundle === rootBundle) result[existing] = id;
+        }
+        return;
+      }
+      if (loaded.assetsTarget) await visit(loaded.assetsTarget);
+      if (loaded.referenceTarget) await visit(loaded.referenceTarget);
+      for (const css of loaded.cssImports) await visit(css.target);
+      for (const imp of loaded.imports) {
+        if (!imp.external && imp.kind === "static") await visit(imp.target);
+      }
+      for (const entry of loaded.clientEntryImports) await visit(entry);
+    };
     await visit(root);
     return result;
   }

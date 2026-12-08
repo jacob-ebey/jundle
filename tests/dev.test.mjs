@@ -456,6 +456,64 @@ test("old-generation asset and CSS requests serve after invalidation; a pin hold
   assert.throws(() => server.service.pinGeneration(1), /dev generation 1 is no longer available/);
 });
 
+test("assets imports give dev entry data and invalidate on edit", async (t) => {
+  // Arrange: the server renders tags from assets data; the
+  // client entry imports its own stylesheet.
+  const root = makeProject(t, {
+    "src/server.js":
+      'import client from "./client.js" with { type: "assets" };\n' +
+      'import styles from "./styles.css" with { type: "assets" };\n' +
+      "export default { fetch() { return Response.json({ client, styles }); } };\n",
+    "src/client.js": 'import "./client.css";\nconsole.log("client-v1");\n',
+    "src/client.css": ".client { color: blue; }\n",
+    "src/styles.css": ".box { color: red; }\n",
+    "src/msg.js": 'export const msg = "hello";\n',
+  });
+  const server = await dev(config(root), { port: 0 });
+  t.after(() => server.close());
+
+  // Act / Assert: dev module/style URLs, no preloads,
+  // CSS-only entry is styles-only.
+  const data = await (await fetch(`${server.url}/`)).json();
+  assert.deepEqual(data.client.preloads, []);
+  assert.equal(data.client.scripts.length, 1);
+  assert.match(data.client.scripts[0].src, /^\/@browser\/src\/client\.js\?v=\d+$/);
+  assert.equal(data.client.styles.length, 1);
+  assert.match(data.client.styles[0].href, /^\/@browser\/src\/client\.css(\?v=\d+)?$/);
+  assert.deepEqual(data.styles.scripts, []);
+  assert.deepEqual(data.styles.preloads, []);
+  assert.match(data.styles.styles[0].href, /^\/@browser\/src\/styles\.css(\?v=\d+)?$/);
+  assert.match(
+    await (await fetch(`${server.url}${data.client.scripts[0].src}`)).text(),
+    /client-v1/,
+  );
+  assert.match(await (await fetch(`${server.url}${data.client.styles[0].href}`)).text(), /blue/);
+  assert.match(await (await fetch(`${server.url}${data.styles.styles[0].href}`)).text(), /red/);
+
+  // Act: edit the client entry and its stylesheet.
+  fs.writeFileSync(
+    path.join(root, "src/client.js"),
+    'import "./client.css";\nconsole.log("client-v2");\n',
+  );
+  fs.writeFileSync(path.join(root, "src/client.css"), ".client { color: green; }\n");
+  await server.service.invalidate([
+    path.join(root, "src/client.js"),
+    path.join(root, "src/client.css"),
+  ]);
+
+  // Assert: the importer generation serves fresh URLs/content.
+  const updated = await (await fetch(`${server.url}/`)).json();
+  assert.notEqual(updated.client.scripts[0].src, data.client.scripts[0].src);
+  assert.match(
+    await (await fetch(`${server.url}${updated.client.scripts[0].src}`)).text(),
+    /client-v2/,
+  );
+  assert.match(
+    await (await fetch(`${server.url}${updated.client.styles[0].href}`)).text(),
+    /green/,
+  );
+});
+
 test("plugin source maps compose into the dev module map", async (t) => {
   // Arrange: msg sits on original line 6 (0-based 5); the
   // plugin emits it on generated line 0 with a map saying so

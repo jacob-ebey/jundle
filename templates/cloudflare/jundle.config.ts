@@ -7,7 +7,6 @@ export default defineConfig({
   bundles: {
     browser: {
       platform: "browser",
-      entries: ["./src/client.ts"],
     },
     worker: {},
   },

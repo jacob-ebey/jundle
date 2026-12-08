@@ -8,6 +8,18 @@ declare module "*" with { type: "url" } {
   export default url;
 }
 
+// Cross-bundle entry assets: the target becomes a root in
+// the named bundle (bundle attribute, default clientBundle).
+// Data only; render the tags yourself.
+declare module "*" with { type: "assets" } {
+  const assets: {
+    scripts: { src: string }[];
+    preloads: { href: string }[];
+    styles: { href: string }[];
+  };
+  export default assets;
+}
+
 declare module "*.css" {}
 
 interface ImportGlobOptions {

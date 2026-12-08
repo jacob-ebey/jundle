@@ -312,6 +312,23 @@ export type CreateRunnersHook = (
   service: DevModuleService,
 ) => Record<string, ModuleRunner> | Promise<Record<string, ModuleRunner>>;
 
+/**
+ * Cross-bundle entry assets, the default export of
+ * `import client from "./client.ts" with { type: "assets" }`
+ * (optional `bundle` attribute, defaulting to the client
+ * bundle). The target becomes a root in that bundle; data
+ * only — rendering tags is the importer's job. Production:
+ * fingerprinted script chunk, its static-dep preload
+ * closure, and extracted styles. Dev: the dev module URL,
+ * no preloads, style URLs. A CSS target is styles-only
+ * (scripts/preloads empty).
+ */
+export type EntryAssets = {
+  scripts: { src: string }[];
+  preloads: { href: string }[];
+  styles: { href: string }[];
+};
+
 /** Dev graph metadata returned by the core dev load. */
 export type DevGraph = {
   bundles: Record<string, { platform: string; entries: string[]; serverEntries: string[] }>;
@@ -330,6 +347,8 @@ export type DevGraph = {
     css: boolean;
     hotBoundary: boolean;
     referenceTarget: string | null;
+    /** type: "assets" synthetic module: its target entry id. */
+    assetsTarget: string | null;
     imports: {
       specifier: string;
       target: string;

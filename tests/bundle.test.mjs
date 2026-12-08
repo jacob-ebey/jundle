@@ -1215,6 +1215,98 @@ test("url imports default to the client bundle", async (t) => {
   await assert.rejects(buildMain(unknown), /unknown bundle "nope" in url import/);
 });
 
+test("assets imports describe a cross-bundle entry as data", async (t) => {
+  // Arrange: a server bundle importing two browser entries
+  // (sharing a chunk) and a stylesheet, all as assets. No
+  // bundle attribute: the client bundle is the default.
+  const root = makeProject(t, {
+    "src/index.js":
+      'import client from "./client.js" with { type: "assets" };\n' +
+      'import admin from "./admin.js" with { type: "assets" };\n' +
+      'import styles from "./styles.css" with { type: "assets" };\n' +
+      "export const out = { client, admin, styles };\n" +
+      'export const load = () => import("./client.js", { with: { type: "assets" } });\n',
+    "src/client.js":
+      'import { shared } from "./shared.js";\nimport "./client.css";\nconsole.log("client", shared);\n',
+    "src/admin.js": 'import { shared } from "./shared.js";\nconsole.log("admin", shared);\n',
+    "src/shared.js": 'export const shared = "shared";\n',
+    "src/client.css": ".client { color: blue; }\n",
+    "src/styles.css": ".box { color: red; }\n",
+  });
+
+  // Act
+  const result = await build({
+    root,
+    clientBundle: "browser",
+    bundles: {
+      main: { entries: ["./src/index.js"], platform: "node" },
+      browser: { platform: "browser" },
+    },
+  });
+  const entry = await importEntry(root, result);
+  const browser = result.manifest.bundles.browser;
+  const emitted = (url) => fs.existsSync(path.join(root, browser.outDir, url.slice(1)));
+
+  // Assert: object entries, fingerprinted script + preload
+  // closure + styles, all emitted into the browser bundle.
+  assert.equal(entry.out.client.scripts.length, 1);
+  assert.match(entry.out.client.scripts[0].src, /^\/client-[0-9a-f]{8}\.js$/);
+  assert.ok(emitted(entry.out.client.scripts[0].src));
+  assert.equal(entry.out.admin.scripts.length, 1);
+  assert.match(entry.out.admin.scripts[0].src, /^\/admin-[0-9a-f]{8}\.js$/);
+  const sharedPreload = entry.out.client.preloads.find(({ href }) =>
+    /^\/shared-[0-9a-f]{8}\.js$/.test(href),
+  );
+  assert.ok(sharedPreload, "shared chunk is in the preload closure");
+  assert.ok(emitted(sharedPreload.href));
+  assert.deepEqual(
+    entry.out.admin.preloads.map(({ href }) => href),
+    entry.out.client.preloads.map(({ href }) => href),
+  );
+  assert.equal(entry.out.client.styles.length, 1);
+  assert.match(entry.out.client.styles[0].href, /^\/client-[0-9a-f]{8}\.css$/);
+  assert.ok(emitted(entry.out.client.styles[0].href));
+
+  // CSS-only entry: styles populated, no scripts/preloads.
+  assert.deepEqual(entry.out.styles.scripts, []);
+  assert.deepEqual(entry.out.styles.preloads, []);
+  assert.equal(entry.out.styles.styles.length, 1);
+  assert.match(entry.out.styles.styles[0].href, /^\/styles-[0-9a-f]{8}\.css$/);
+  assert.ok(emitted(entry.out.styles.styles[0].href));
+
+  // Dynamic assets import resolves to the same data.
+  const loaded = await entry.load();
+  assert.deepEqual(loaded.default, entry.out.client);
+});
+
+test("assets imports reject unknown bundles and named imports", async (t) => {
+  const unknown = makeProject(t, {
+    "src/index.js":
+      'import client from "./client.js" with { type: "assets", bundle: "nope" };\n' +
+      "export const out = client;\n",
+    "src/client.js": "console.log(1);\n",
+  });
+  const named = makeProject(t, {
+    "src/index.js":
+      'import { scripts } from "./client.js" with { type: "assets" };\n' +
+      "export const out = scripts;\n",
+    "src/client.js": "console.log(1);\n",
+  });
+
+  await assert.rejects(buildMain(unknown), /unknown bundle "nope" in assets import/);
+  await assert.rejects(
+    build({
+      root: named,
+      clientBundle: "browser",
+      bundles: {
+        main: { entries: ["./src/index.js"], platform: "node" },
+        browser: { platform: "browser" },
+      },
+    }),
+    /assets modules have only a default export \(the entry assets object\)/,
+  );
+});
+
 test("import.meta.env reflects the build mode", async (t) => {
   // Arrange
   const root = makeProject(t, {
@@ -2026,7 +2118,8 @@ test("unknown import attribute type fails with a located error", async (t) => {
   await assert.rejects(buildMain(root), {
     message:
       'src/index.js:1:45: unsupported import attribute type "yaml": supported types ' +
-      'are "json" (JSON modules), "text" (import text), and "url" (asset URL). ' +
+      'are "json" (JSON modules), "text" (import text), "url" (asset URL), ' +
+      'and "assets" (entry assets). ' +
       "Remove the type " +
       "attribute to import the module as JavaScript.",
   });

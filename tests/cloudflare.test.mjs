@@ -1613,3 +1613,151 @@ test("tunnel: missing cloudflared is loud, quick tunnel URL is parsed", async (t
   assert.match(fs.readFileSync(argsFile, "utf8"), /tunnel --no-autoupdate --url http:\/\//);
   await server.close();
 });
+
+test("repeated client asset requests, revalidation, and HEAD all succeed in dev", async (t) => {
+  const root = makeProject(t, {
+    ...basicFiles,
+    "public/client.js": 'console.log("client");\n',
+  });
+  const server = await startDev(t, root, basicConfig(root));
+
+  let etag;
+  for (let i = 0; i < 10; i++) {
+    const response = await fetch(`${server.url}/client.js`);
+    assert.equal(response.status, 200);
+    assert.match(await response.text(), /console\.log\("client"\)/);
+    etag ??= response.headers.get("etag");
+  }
+  assert.ok(etag, "asset response carries an etag");
+
+  // Browser revalidation: 304s (and HEAD) have no body, and
+  // Miniflare's cross-realm Response must still reach the
+  // dev handler chain as a host Response, not a 500.
+  for (let i = 0; i < 3; i++) {
+    const revalidated = await fetch(`${server.url}/client.js`, {
+      headers: { "if-none-match": etag },
+    });
+    assert.equal(revalidated.status, 304);
+    await revalidated.text();
+  }
+  const head = await fetch(`${server.url}/client.js`, { method: "HEAD" });
+  assert.equal(head.status, 200);
+  const after = await fetch(`${server.url}/client.js`);
+  assert.equal(after.status, 200);
+  await after.text();
+});
+
+test("assets imports serve the client entry in dev and preview without hard-coded URLs", async (t) => {
+  const root = makeProject(t, {
+    "wrangler.jsonc": wranglerConfig({
+      assets: { directory: "./dist/browser", binding: "ASSETS" },
+    }),
+    // Stale production output: dev must never serve it for
+    // the client entry, and must not need it to exist.
+    "dist/browser/client.js": 'console.log("stale-production");\n',
+    "src/msg.js": 'export const msg = "dev-client-v1";\n',
+    "src/client.js": 'import { msg } from "./msg.js";\nconsole.log(msg);\n',
+    "src/styles.css": ".box { color: red; }\n",
+    "src/index.js": `
+import client from "./client.js" with { type: "assets" };
+import styles from "./styles.css" with { type: "assets" };
+
+export default {
+  fetch(request) {
+    const url = new URL(request.url);
+    if (import.meta.env.DEV) {
+      if (url.pathname === "/.well-known/appspecific/com.chrome.devtools.json") {
+        return Response.json({ root: "/", uuid: "dev" });
+      }
+    }
+    const tags = [
+      ...styles.styles.map(({ href }) => '<link rel="stylesheet" href="' + href + '">'),
+      ...client.preloads.map(({ href }) => '<link rel="modulepreload" href="' + href + '">'),
+      ...client.scripts.map(({ src }) => '<script type="module" src="' + src + '"></script>'),
+    ].join("");
+    return new Response("<!doctype html><head>" + tags + "</head>", {
+      headers: { "content-type": "text/html" },
+    });
+  },
+};
+`,
+  });
+  fs.mkdirSync(path.join(root, "node_modules"), { recursive: true });
+  fs.symlinkSync(
+    new URL("../packages/jundle-cloudflare/node_modules/wrangler", import.meta.url).pathname,
+    path.join(root, "node_modules/wrangler"),
+  );
+  const config = {
+    root,
+    clientBundle: "browser",
+    bundles: {
+      browser: { platform: "browser" },
+      worker: {},
+    },
+    plugins: [cloudflareRunner({ bundles: { worker: true } })],
+    configureServer(server) {
+      return () => {
+        server.use(async (request) => server.runners.worker.fetch("./src/index.js", request));
+      };
+    },
+  };
+  const server = await startDev(t, root, config);
+
+  // Dev: tags carry dev module/style URLs, never /client.js.
+  const home = await (await fetch(`${server.url}/`)).text();
+  assert.doesNotMatch(home, /\/client\.js"/);
+  const scriptSrc = /<script type="module" src="([^"]+)">/.exec(home)?.[1];
+  const styleHref = /<link rel="stylesheet" href="([^"]+)">/.exec(home)?.[1];
+  assert.match(scriptSrc, /^\/@browser\/src\/client\.js\?v=\d+$/);
+  assert.match(styleHref, /^\/@browser\/src\/styles\.css(\?v=\d+)?$/);
+  assert.doesNotMatch(home, /modulepreload/);
+
+  let etag;
+  for (let i = 0; i < 3; i++) {
+    const response = await fetch(`${server.url}${scriptSrc}`);
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get("content-type"), /javascript/);
+    const body = await response.text();
+    assert.doesNotMatch(body, /stale-production|<!doctype html>/);
+    etag ??= response.headers.get("etag");
+  }
+  assert.ok(etag, "dev entry response carries an etag");
+  const revalidated = await fetch(`${server.url}${scriptSrc}`, {
+    headers: { "if-none-match": etag },
+  });
+  assert.equal(revalidated.status, 304);
+  await revalidated.text();
+  assert.match(await (await fetch(`${server.url}${styleHref}`)).text(), /red/);
+  assert.equal(
+    (await fetch(`${server.url}/.well-known/appspecific/com.chrome.devtools.json`)).status,
+    200,
+  );
+
+  // Editing the client graph serves fresh code.
+  fs.writeFileSync(path.join(root, "src/client.js"), 'console.log("dev-client-v2");\n');
+  const edited = await poll(async () => {
+    const page = await (await fetch(`${server.url}/`)).text();
+    const src = /<script type="module" src="([^"]+)">/.exec(page)?.[1];
+    if (!src) return null;
+    const body = await (await fetch(`${server.url}${src}`)).text();
+    return body.includes("dev-client-v2") ? body : null;
+  }, 10000);
+  assert.ok(edited, "edited client entry is served fresh in dev");
+  await server.close();
+
+  // Production build + preview: fingerprinted Workers
+  // Assets paths, and the DEV-only route folds out.
+  await build(config);
+  const preview = await previewCloudflare(config, { port: 0, inspector: false });
+  t.after(() => preview.close());
+  const previewHome = await (await fetch(`${preview.url}/`)).text();
+  const previewSrc = /<script type="module" src="([^"]+)">/.exec(previewHome)?.[1];
+  const previewStyle = /<link rel="stylesheet" href="([^"]+)">/.exec(previewHome)?.[1];
+  assert.match(previewSrc, /^\/client-[0-9a-f]{8}\.js$/);
+  assert.match(previewStyle, /^\/styles-[0-9a-f]{8}\.css$/);
+  assert.match(await (await fetch(`${preview.url}${previewSrc}`)).text(), /dev-client-v2/);
+  assert.match(await (await fetch(`${preview.url}${previewStyle}`)).text(), /red/);
+  const wellKnown = await fetch(`${preview.url}/.well-known/appspecific/com.chrome.devtools.json`);
+  assert.doesNotMatch(await wellKnown.text(), /"uuid":"dev"/);
+  await preview.close();
+});

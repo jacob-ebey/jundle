@@ -2069,9 +2069,22 @@ class CloudflareRunners {
         const workerName = instance.workerNames.get(bundle);
         if (!workerName) fail(`internal error: no Worker for bundle "${bundle}"`);
         const response = await run(instance, workerName);
-        if (!response.body) {
+        // Miniflare responses are cross-realm (its bundled
+        // undici), so they fail `instanceof Response` in the
+        // host. Always normalize to a host Response: body
+        // responses stream through below; no-body responses
+        // (HEAD, 204, 304 revalidation) must not be returned
+        // raw or dev handlers see a non-Response. Null-body
+        // statuses also cannot take a stream body in the
+        // Response constructor.
+        if (!response.body || [204, 205, 304].includes(response.status)) {
+          await response.body?.cancel().catch(() => {});
           pin.release();
-          return response;
+          return new Response(null, {
+            status: response.status,
+            statusText: response.statusText,
+            headers: response.headers,
+          });
         }
         // Hold the generation pin until the body drains so
         // the old instance is not disposed mid-stream.
