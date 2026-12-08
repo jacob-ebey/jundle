@@ -17,7 +17,6 @@ export default defineConfig({
     },
     worker: {
       entries: ["./src/router.tsx"],
-      platform: "node",
       graph: {
         resolution: {
           conditions: ["react-server", "..."],
