@@ -5,7 +5,6 @@ import { cjsToEsm } from "jundle/plugins/cjs-to-esm";
 import { nodeRunner } from "jundle/plugins/node-runner";
 
 export default defineConfig({
-  mode: "development",
   clientBundle: "browser",
   serverBundle: "node",
   bundles: {

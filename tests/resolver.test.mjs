@@ -302,8 +302,7 @@ test("externals match the aliased specifier", async (t) => {
   // external, so the import stays external under its
   // aliased name instead of bundling pkg.
   const root = makeProject(t, {
-    "src/index.js":
-      'import { jsx } from "react/jsx-runtime";\nexport const out = jsx;\n',
+    "src/index.js": 'import { jsx } from "react/jsx-runtime";\nexport const out = jsx;\n',
     "node_modules/pkg/package.json":
       '{"name":"pkg","type":"module","exports":{"./jsx-runtime":"./jsx-runtime.js"}}',
     "node_modules/pkg/jsx-runtime.js": 'export const jsx = "external";\n',

@@ -71,6 +71,17 @@ type GraphModule = DevGraph["modules"][number];
 // @virtual marker is escaped by percent-encoding its first
 // character(s), so parsing is never ambiguous.
 //
+// A query-derived file (a component <style> block:
+// App.svelte?svelte&type=style&lang.css, App.vue?vue&type=
+// style&index=0&lang.css) maps to the base path plus a
+// derived extension — the lang.* parameter's extension,
+// else the type parameter — with an index parameter kept
+// as a numeric segment suffix: /@browser/src/App.svelte.css,
+// /@browser/src/App.vue.0.css. No %3F query encoding in
+// the path; the minted-path registry round-trips it to the
+// exact derived module, and a collision with a real file
+// of that name falls back to a +<query> suffix.
+//
 // Virtual ids: jundle:<name> is /@virtual/<name>
 // (jundle:react-refresh-runtime ->
 // /@browser/@virtual/react-refresh-runtime), another scheme
@@ -177,6 +188,25 @@ function normalizeUrlPath(pathname: string): string {
       return `${raw.startsWith("%") ? "E" : "R"}${decoded}`;
     })
     .join("\0");
+}
+
+/** Display path for a query-derived file (see grammar):
+ * App.svelte?svelte&type=style&lang.css -> App.svelte.css,
+ * App.vue?vue&type=style&index=0&lang.css -> App.vue.0.css.
+ * Files without a query pass through unchanged. */
+function displayFile(file: string): string {
+  const queryAt = file.indexOf("?");
+  if (queryAt === -1) return file;
+  const base = file.slice(0, queryAt);
+  const params = new URLSearchParams(file.slice(queryAt + 1));
+  // The lang marker is a bare key (lang.css), not lang=css.
+  let ext: string | null = null;
+  for (const key of params.keys()) {
+    if (key.startsWith("lang.")) ext = key.slice("lang.".length);
+  }
+  ext ??= params.get("lang") ?? params.get("type");
+  const index = params.get("index");
+  return `${base}${index !== null ? `.${index}` : ""}.${ext ?? "query"}`;
 }
 
 function isVirtualFile(file: string): boolean {
@@ -306,6 +336,17 @@ export class ModuleService implements DevModuleService {
   private discoverListeners: (() => void)[] = [];
   private disposeListeners: ((generation: number, ids: string[]) => void)[] = [];
   private invalidating: Promise<HmrUpdate> | null = null;
+  /** Content hash of each file as last processed by an
+   * invalidation. The watcher and an API caller can both
+   * report the same edit (the watcher's debounce fires
+   * while a manual invalidate is still running, or just
+   * after it): without this, the second report creates a
+   * redundant generation, bumps no version, and broadcasts
+   * a spurious full-reload — and the extra generation
+   * churns retention, disposing generations pages still
+   * reference. A report whose files all match their last
+   * processed content is a no-op. */
+  private processedFileHashes = new Map<string, string | null>();
   /** Minted dev URL paths, memoized per canonical id so a
    * module's URL is stable for the whole session even as
    * other copies of its file are discovered. */
@@ -548,8 +589,9 @@ export class ModuleService implements DevModuleService {
     if (isVirtualFile(parts.file)) {
       segments.push("@virtual", ...this.virtualSegments(parts.file));
     } else {
+      const display = displayFile(parts.file);
       const absolute = canonicalPath(
-        path.isAbsolute(parts.file) ? parts.file : path.resolve(this.root, parts.file),
+        path.isAbsolute(display) ? display : path.resolve(this.root, display),
       );
       const relative = path.relative(this.workspaceRoot, absolute);
       if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
@@ -621,7 +663,23 @@ export class ModuleService implements DevModuleService {
       ownerKey = `${normalizeUrlPath(urlPath)}\0${parts.variant ?? ""}`;
       const forcedOwner = this.urlOwnerByPath.get(ownerKey);
       if (forcedOwner !== undefined && forcedOwner !== id) {
-        throw new Error(`dev URL ${urlPath} is ambiguous between "${forcedOwner}" and "${id}"`);
+        // A query-derived display path can collide with a
+        // real file of the derived name (App.svelte.css);
+        // suffix the sanitized query so both stay exact.
+        const queryAt = parts.file.indexOf("?");
+        if (queryAt === -1) {
+          throw new Error(`dev URL ${urlPath} is ambiguous between "${forcedOwner}" and "${id}"`);
+        }
+        const suffix = parts.file
+          .slice(queryAt + 1)
+          .replace(/[^A-Za-z0-9]+/g, "-")
+          .replace(/^-|-$/g, "");
+        urlPath = `${urlPath}+${suffix}`;
+        ownerKey = `${normalizeUrlPath(urlPath)}\0${parts.variant ?? ""}`;
+        const suffixedOwner = this.urlOwnerByPath.get(ownerKey);
+        if (suffixedOwner !== undefined && suffixedOwner !== id) {
+          throw new Error(`dev URL ${urlPath} is ambiguous between "${suffixedOwner}" and "${id}"`);
+        }
       }
     }
     this.urlOwnerByPath.set(ownerKey, id);
@@ -779,6 +837,19 @@ export class ModuleService implements DevModuleService {
           variant,
           id: canonicalId({ bundle, environment, file, variant }),
         };
+      }
+      // A query-derived module's display path (App.svelte.css)
+      // is not its file; resolve an unminted one by display
+      // name against the graph.
+      if (!index.copies.has(`${bundle}\0${file}\0${variant ?? ""}`)) {
+        const derived = [...generation.modules.values()].filter(
+          (mod) =>
+            mod.bundle === bundle &&
+            (mod.variant ?? null) === variant &&
+            mod.file.includes("?") &&
+            displayFile(mod.file) === file,
+        );
+        if (derived.length > 0) file = derived[0].file;
       }
       // No context segment: the sole copy, else the
       // root-environment copy (the one minted plain).
@@ -1394,20 +1465,73 @@ export class ModuleService implements DevModuleService {
    * and keep the last good generation serving on error.
    * In-flight work stays pinned to its generation.
    */
-  async invalidate(files: string[]): Promise<HmrUpdate> {
+  invalidate(files: string[]): Promise<HmrUpdate> {
+    // A watcher debounce can fire after close (its timer
+    // was already queued); invalidating a closed service is
+    // a no-op, never an unhandled rejection.
+    if (this.closed) return Promise.resolve({ type: "update", updates: [] });
     if (this.invalidating) {
-      await this.invalidating;
-      return this.invalidate(files);
+      return this.invalidating.then(() => this.invalidate(files));
+    }
+    // Claim the in-flight slot synchronously: the dedupe
+    // hash reads below are async, and two callers arriving
+    // together must not both start a generation.
+    const run = this.invalidateNow(files);
+    const tracked: Promise<HmrUpdate> = run.finally(() => {
+      if (this.invalidating === tracked) this.invalidating = null;
+    });
+    this.invalidating = tracked;
+    return run;
+  }
+
+  private async invalidateNow(files: string[]): Promise<HmrUpdate> {
+    // Dedupe reports of an edit already processed (see
+    // processedFileHashes): hash the reported files and
+    // drop the ones whose content is unchanged since the
+    // last invalidation that processed them. Files never
+    // processed, or changed again since, still invalidate.
+    const hashes = new Map<string, string | null>();
+    for (const file of files) {
+      const key = canonicalPath(file);
+      if (hashes.has(key)) continue;
+      try {
+        const bytes = await fs.promises.readFile(key);
+        hashes.set(key, createHash("sha256").update(bytes).digest("hex"));
+      } catch {
+        hashes.set(key, null);
+      }
+    }
+    const fresh = files.filter((file) => {
+      const key = canonicalPath(file);
+      return (
+        !this.processedFileHashes.has(key) || this.processedFileHashes.get(key) !== hashes.get(key)
+      );
+    });
+    if (fresh.length === 0 || this.closed) return { type: "update", updates: [] };
+    files = fresh;
+    for (const file of files) {
+      const key = canonicalPath(file);
+      this.processedFileHashes.set(key, hashes.get(key) ?? null);
     }
     const run = async (): Promise<HmrUpdate> => {
       const previous = this.current();
-      await previous.session.invalidate(files);
+      try {
+        await previous.session.invalidate(files);
+      } catch (error) {
+        if (this.closed) return { type: "update", updates: [] };
+        throw error;
+      }
       for (const listener of this.listeners) listener(files);
       let generation: Generation;
       try {
         generation = await this.createGeneration(previous.id + 1);
+        if (this.closed) {
+          generation.session.close();
+          return { type: "update", updates: [] };
+        }
         this.generations.set(generation.id, generation);
       } catch (error) {
+        if (this.closed) return { type: "update", updates: [] };
         const update: HmrUpdate = {
           type: "error",
           error: error instanceof Error ? error.message : String(error),
@@ -1568,6 +1692,7 @@ export class ModuleService implements DevModuleService {
         generation.disposed = true;
         generation.session.close();
         this.generations.delete(generation.id);
+        if (this.closed) return { type: "update", updates: [] };
         const update: HmrUpdate = {
           type: "error",
           error: error instanceof Error ? error.message : String(error),
@@ -1590,10 +1715,7 @@ export class ModuleService implements DevModuleService {
       for (const listener of this.updateListeners) listener(update);
       return update;
     };
-    this.invalidating = run().finally(() => {
-      this.invalidating = null;
-    });
-    return this.invalidating;
+    return run();
   }
 
   private structuralSignature(mod: GraphModule): string {
@@ -2217,11 +2339,24 @@ export async function dev(
             `import.meta.hot = __jundle_createHotContext(${JSON.stringify(id)});\n`;
           body = preamble + body;
           if (loaded?.css) {
+            // Adopt the SSR-injected link for this stylesheet
+            // instead of appending a duplicate: SSR links
+            // carry no data attribute, only the href, whose
+            // pathname is this CSS module's dev URL (the
+            // same match HMR updates use). Collapse any
+            // duplicates already present to the first link.
+            const cssUrl = service.cssUrl(id, undefined, pin.generation);
             body +=
-              `\nconst __jundle_link = document.querySelector('link[data-jundle-css=${JSON.stringify(id)}]') ?? ` +
+              `\nconst __jundle_css_url = ${JSON.stringify(cssUrl)};\n` +
+              `const __jundle_links = [...document.querySelectorAll('link[rel="stylesheet"]')].filter((link) => ` +
+              `link.getAttribute("data-jundle-css") === ${JSON.stringify(id)} || ` +
+              `new URL(link.href, location.href).pathname === ` +
+              `new URL(__jundle_css_url, location.href).pathname);\n` +
+              `const __jundle_link = __jundle_links[0] ?? ` +
               `Object.assign(document.createElement("link"), { rel: "stylesheet" });\n` +
+              `for (const __jundle_extra of __jundle_links.slice(1)) __jundle_extra.remove();\n` +
               `__jundle_link.setAttribute("data-jundle-css", ${JSON.stringify(id)});\n` +
-              `__jundle_link.href = ${JSON.stringify(service.cssUrl(id, undefined, pin.generation))};\n` +
+              `__jundle_link.href = __jundle_css_url;\n` +
               `if (!__jundle_link.isConnected) document.head.appendChild(__jundle_link);\n`;
           }
           body = inlineSourceMap(body, code.map, 2);
@@ -2475,8 +2610,17 @@ export async function dev(
             if (service.closed) return;
             const batch = [...changed];
             changed.clear();
-            await service.invalidate(batch);
-            await refreshPluginWatch();
+            try {
+              await service.invalidate(batch);
+              await refreshPluginWatch();
+            } catch (error) {
+              // Invalidation failures are broadcast as error
+              // updates; an unexpected throw here (e.g. close
+              // racing the batch) must not become an
+              // unhandled rejection.
+              if (!service.closed) console.error(error);
+              return;
+            }
             installWatchers();
           }, 30);
         });
@@ -2499,9 +2643,11 @@ export async function dev(
   // reinstall only when the set actually changed, so watcher
   // churn cannot race in-flight invalidations.
   service.onUpdate(() => {
-    void refreshPluginWatch().then((changed) => {
-      if (changed) installWatchers();
-    });
+    void refreshPluginWatch()
+      .then((changed) => {
+        if (changed) installWatchers();
+      })
+      .catch(() => {});
   });
   await refreshPluginWatch();
   installWatchers();

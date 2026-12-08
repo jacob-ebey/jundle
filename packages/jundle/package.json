@@ -30,6 +30,10 @@
   "scripts": {
     "build": "tsc && node scripts/bundle-analyze.mjs"
   },
+  "dependencies": {
+    "@babel/core": "catalog:",
+    "react-refresh": "catalog:"
+  },
   "devDependencies": {
     "@tsconfig/node-ts": "catalog:",
     "@tsconfig/node26": "catalog:",
@@ -43,9 +47,5 @@
     "@jundle/linux-arm64": "workspace:*",
     "@jundle/linux-x64": "workspace:*",
     "@jundle/win32-x64": "workspace:*"
-  },
-  "dependencies": {
-    "@babel/core": "catalog:",
-    "react-refresh": "catalog:"
   }
 }

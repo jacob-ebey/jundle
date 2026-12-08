@@ -165,12 +165,7 @@ class NodeRunner implements ModuleRunner {
   async fetch(entry: string | EntryConfig, request: Request): Promise<Response> {
     const pin = this.service.pinGeneration();
     try {
-      const canonical = await this.service.entryId(
-        this.bundle,
-        undefined,
-        entry,
-        pin.generation,
-      );
+      const canonical = await this.service.entryId(this.bundle, undefined, entry, pin.generation);
       const response = await this.fetchExport(canonical, pin.generation, request);
       if (!response.body) {
         pin.release();
@@ -208,11 +203,7 @@ class NodeRunner implements ModuleRunner {
     }
   }
 
-  private async fetchExport(
-    id: string,
-    generation: number,
-    request: Request,
-  ): Promise<Response> {
+  private async fetchExport(id: string, generation: number, request: Request): Promise<Response> {
     const requestId = this.nextRequestId++;
     let streamController: ReadableStreamDefaultController | null = null;
     const body = new ReadableStream({

@@ -938,7 +938,7 @@ test("solid lazy module $$moduleUrl names its client chunk", async (t) => {
       '"use server-entry";\n' +
       'import "./browser.ts";\n' +
       'import * as serverOnlyModule from "./server-only.ts";\n' +
-      'export async function render() {\n' +
+      "export async function render() {\n" +
       '  const page = await import("./page.ts");\n' +
       "  return [page.$$moduleUrl, serverOnlyModule.$$moduleUrl];\n" +
       "}\n",
@@ -1675,7 +1675,8 @@ test("default import of a CJS package that conditionally re-exports another CJS 
   // from a require of its production/development implementation.
   const root = makeProject(t, {
     "tsconfig.json": '{ "compilerOptions": { "esModuleInterop": true } }',
-    "src/index.js": 'import Scheduler from "scheduler";\nexport const out = Scheduler.unstable_now();\n',
+    "src/index.js":
+      'import Scheduler from "scheduler";\nexport const out = Scheduler.unstable_now();\n',
     "node_modules/scheduler/package.json": '{"name":"scheduler","main":"index.js"}',
     "node_modules/scheduler/index.js":
       "'use strict';\n" +
@@ -1705,7 +1706,8 @@ test("production build emits no chunk for the dead development branch of a CJS p
   // keeps it out of the output.
   const root = makeProject(t, {
     "tsconfig.json": '{ "compilerOptions": { "esModuleInterop": true } }',
-    "src/index.js": 'import Scheduler from "scheduler";\nexport const out = Scheduler.unstable_now();\n',
+    "src/index.js":
+      'import Scheduler from "scheduler";\nexport const out = Scheduler.unstable_now();\n',
     "node_modules/scheduler/package.json": '{"name":"scheduler","main":"index.js"}',
     "node_modules/scheduler/index.js":
       "'use strict';\n" +
@@ -1732,9 +1734,7 @@ test("production build emits no chunk for the dead development branch of a CJS p
     false,
   );
   assert.equal(
-    chunks.some((chunk) =>
-      chunk.modules.some((module) => module.includes("development")),
-    ),
+    chunks.some((chunk) => chunk.modules.some((module) => module.includes("development"))),
     false,
   );
 });
@@ -1781,7 +1781,8 @@ test("missing named export re-export fails loudly", async (t) => {
 
   // Act / Assert
   await assert.rejects(buildMain(root), {
-    message: /Cannot resolve export "nope" of main::src\/lib\.js re-exported by main::src\/index\.js/,
+    message:
+      /Cannot resolve export "nope" of main::src\/lib\.js re-exported by main::src\/index\.js/,
   });
 });
 
@@ -2149,8 +2150,7 @@ test("shared chunk facade exports keep their names for a CJS library", async (t)
     "useOptimistic",
     "createFromReadableStream",
   ];
-  const lib =
-    names.map((name, i) => `exports.${name} = () => ${i};`).join("\n") + "\n";
+  const lib = names.map((name, i) => `exports.${name} = () => ${i};`).join("\n") + "\n";
   const imports = names.join(", ");
   const root = makeProject(t, {
     "src/index.js":

@@ -9,3 +9,5 @@ packages/jundle-*/jundle.exe
 packages/jundle-*/.zig-out/
 
 benches/*/dist/
+
+.wrangler/

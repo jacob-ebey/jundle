@@ -887,6 +887,9 @@ test("style-only edit of a component updates only its derived CSS module", async
   assert.equal(update.type, "update");
   assert.deepEqual(update.updates, [{ id: css.id, acceptedId: css.id, version: cssVersion + 1 }]);
   assert.equal(server.service.version(widget.id), widgetVersion);
+  // The derived CSS URL is the readable display path, with
+  // no encoded query (%3F) in it.
+  assert.equal(server.service.cssUrl(css.id), "/@browser/src/widget.widget.css");
   assert.match(await (await fetch(`${server.url}${server.service.cssUrl(css.id)}`)).text(), /blue/);
 });
 
@@ -957,6 +960,46 @@ test("server edit after client HMR edit/restore cycles still reloads with new co
   // generation's content.
   assert.equal(serverEdit.type, "full-reload");
   assert.equal(await (await fetch(`${server.url}/`)).text(), "server-v2");
+});
+
+test("duplicate invalidation reports of one edit are a no-op, not a full reload", async (t) => {
+  // Arrange: a self-accepting client module, loaded. The
+  // file watcher and an API caller can both report the same
+  // edit; the second report must not create a generation or
+  // broadcast a spurious full-reload.
+  const root = makeProject(t, {
+    ...basicFiles,
+    "src/client.js":
+      'import { msg } from "./msg.js";\nconsole.log(msg);\nif (import.meta.hot) import.meta.hot.accept();\n',
+  });
+  const server = await dev(config(root), { port: 0 });
+  t.after(() => server.close());
+  const client = server.service.graph.modules.find((m) => m.file === "src/client.js");
+  await server.service.moduleCode(client.id);
+  const broadcasts = [];
+  server.service.onUpdate((update) => broadcasts.push(update));
+
+  // Act: one edit, reported concurrently and again after.
+  fs.writeFileSync(
+    path.join(root, "src/client.js"),
+    'import { msg } from "./msg.js";\nconsole.log(msg + "!");\nif (import.meta.hot) import.meta.hot.accept();\n',
+  );
+  const file = path.join(root, "src/client.js");
+  const [first, concurrent] = await Promise.all([
+    server.service.invalidate([file]),
+    server.service.invalidate([file]),
+  ]);
+  const generation = server.service.generation;
+  const repeat = await server.service.invalidate([file]);
+
+  // Assert: exactly one real update; duplicates are empty
+  // no-ops with no broadcast and no new generation.
+  assert.equal(first.type, "update");
+  assert.deepEqual(concurrent, { type: "update", updates: [] });
+  assert.deepEqual(repeat, { type: "update", updates: [] });
+  assert.equal(server.service.generation, generation);
+  assert.equal(broadcasts.length, 1);
+  assert.equal(broadcasts[0].type, "update");
 });
 
 test("angular HMR boundary fingerprint ignores template edits, catches logic edits", async (t) => {
