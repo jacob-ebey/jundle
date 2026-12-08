@@ -75,3 +75,5 @@ permissions:
     skills: false
   solid-js:
     skills: false
+  workerd:
+    build: false

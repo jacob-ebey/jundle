@@ -17,6 +17,7 @@
   "scripts": {
     "analyze": "jundle analyze dist/report.json",
     "build": "jundle --report dist/report.json && tsc",
+    "dev": "jundle dev",
     "start:hono": "node --enable-source-maps server-hono.ts",
     "start:remix": "node --enable-source-maps server-remix.ts"
   },
