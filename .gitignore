@@ -11,3 +11,4 @@ packages/jundle-*/.zig-out/
 benches/*/dist/
 
 .wrangler/
+/zig-out/

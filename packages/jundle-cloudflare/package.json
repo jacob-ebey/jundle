@@ -5,6 +5,11 @@
   "keywords": [],
   "license": "MIT",
   "author": "Jacob Ebey",
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
   "type": "module",
   "exports": {
     ".": {
@@ -14,7 +19,8 @@
     "./package.json": "./package.json"
   },
   "scripts": {
-    "build": "tsc"
+    "build": "tsc",
+    "prepack": "node ../../scripts/check-pack.mjs"
   },
   "dependencies": {
     "miniflare": "catalog:"

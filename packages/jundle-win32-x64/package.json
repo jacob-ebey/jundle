@@ -1,8 +1,11 @@
 {
   "name": "@jundle/win32-x64",
   "version": "0.0.0",
+  "license": "MIT",
+  "author": "Jacob Ebey",
   "files": [
-    "jundle.exe"
+    "jundle.exe",
+    "LICENSE"
   ],
   "os": [
     "win32"
@@ -13,5 +16,8 @@
   "exports": {
     "./jundle.exe": "./jundle.exe",
     "./package.json": "./package.json"
+  },
+  "scripts": {
+    "prepack": "node ../../scripts/check-pack.mjs"
   }
 }

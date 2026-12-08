@@ -1,8 +1,11 @@
 {
   "name": "@jundle/linux-arm64",
   "version": "0.0.0",
+  "license": "MIT",
+  "author": "Jacob Ebey",
   "files": [
-    "jundle"
+    "jundle",
+    "LICENSE"
   ],
   "os": [
     "linux"
@@ -13,5 +16,8 @@
   "exports": {
     "./jundle": "./jundle",
     "./package.json": "./package.json"
+  },
+  "scripts": {
+    "prepack": "node ../../scripts/check-pack.mjs"
   }
 }
