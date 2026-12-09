@@ -1509,6 +1509,78 @@ export default {
   );
 });
 
+test("build without assets config synthesizes an assets binding for the clientBundle output", async (t) => {
+  const root = makeProject(t, {
+    "wrangler.jsonc": JSON.stringify({
+      name: "no-assets-worker",
+      main: "src/index.js",
+      compatibility_date: "2026-01-01",
+      compatibility_flags: ["nodejs_compat"],
+    }),
+    "src/index.js": "export default { fetch() { return new Response('ok'); } };\n",
+    "src/client.js": 'console.log("client");\n',
+  });
+  await build({
+    root,
+    clientBundle: "browser",
+    bundles: {
+      worker: {},
+      browser: { platform: "browser", entries: ["./src/client.js"] },
+    },
+    plugins: [cloudflare({ bundles: { worker: { persistState: false } } })],
+  });
+  const outputConfig = JSON.parse(
+    fs.readFileSync(path.join(root, "dist/worker/wrangler.json"), "utf8"),
+  );
+  assert.deepEqual(outputConfig.assets, { binding: "ASSETS", directory: "../browser" });
+  assert.deepEqual(
+    JSON.parse(fs.readFileSync(path.join(root, ".wrangler/deploy/config.json"), "utf8")),
+    { configPath: "../../dist/worker/wrangler.json" },
+  );
+});
+
+test("build with a configured assets directory copies it into the clientBundle output", async (t) => {
+  const root = makeProject(t, {
+    "wrangler.jsonc": JSON.stringify({
+      name: "dir-worker",
+      main: "src/index.js",
+      compatibility_date: "2026-01-01",
+      compatibility_flags: ["nodejs_compat"],
+      assets: { directory: "./public", binding: "ASSETS", run_worker_first: ["/api/*"] },
+    }),
+    "public/hello.txt": "static-hello",
+    "public/sub/nested.txt": "nested",
+    "src/index.js": "export default { fetch() { return new Response('ok'); } };\n",
+    "src/client.js": 'console.log("client");\n',
+  });
+  await build({
+    root,
+    clientBundle: "browser",
+    bundles: {
+      worker: {},
+      browser: { platform: "browser", entries: ["./src/client.js"] },
+    },
+    plugins: [cloudflare({ bundles: { worker: { persistState: false } } })],
+  });
+  const outputConfig = JSON.parse(
+    fs.readFileSync(path.join(root, "dist/worker/wrangler.json"), "utf8"),
+  );
+  assert.deepEqual(outputConfig.assets, {
+    binding: "ASSETS",
+    run_worker_first: ["/api/*"],
+    directory: "../browser",
+  });
+  assert.equal(fs.readFileSync(path.join(root, "dist/browser/hello.txt"), "utf8"), "static-hello");
+  assert.equal(fs.readFileSync(path.join(root, "dist/browser/sub/nested.txt"), "utf8"), "nested");
+  // The built client entry is fingerprinted, so it never
+  // collides with a copied public file of the same source
+  // name; the copy is additive.
+  assert.ok(
+    fs.readdirSync(path.join(root, "dist/browser")).some((file) => file.startsWith("client-")),
+    "built client entry present alongside copied files",
+  );
+});
+
 test("deploy redirect per config directory, including a lone custom config name", async (t) => {
   const worker = (name) =>
     JSON.stringify({
@@ -1947,12 +2019,10 @@ export const msg = "hello";
   // Miniflare cannot start while the entry fails to transform;
   // the fetch rejects with the stored creation failure.
   const outcome = await Promise.race([
-    server.runners.worker
-      .fetch("./src/index.js", new Request("http://localhost/"))
-      .then(
-        () => "resolved",
-        (error) => `rejected: ${error instanceof Error ? error.message : String(error)}`,
-      ),
+    server.runners.worker.fetch("./src/index.js", new Request("http://localhost/")).then(
+      () => "resolved",
+      (error) => `rejected: ${error instanceof Error ? error.message : String(error)}`,
+    ),
     new Promise((resolve) => setTimeout(() => resolve("timed out"), 15000)),
   ]);
   assert.notEqual(outcome, "timed out", "runner fetch hung instead of failing");
