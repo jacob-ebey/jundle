@@ -25,6 +25,7 @@
       }
     }
   },
+  "language_servers": ["!vtsls", "!typescript-language-server", "..."],
   "languages": {
     "CSS": {
       "format_on_save": "on",
@@ -92,7 +93,8 @@
         {
           "code_action": "source.fixAll.oxc"
         }
-      ]
+      ],
+      "language_servers": ["typescript-ls", "!vtsls", "!typescript-language-server", "..."]
     },
     "JSON": {
       "format_on_save": "on",
@@ -105,7 +107,8 @@
             "name": "oxfmt"
           }
         }
-      ]
+      ],
+      "language_servers": ["typescript-ls", "!vtsls", "!typescript-language-server", "..."]
     },
     "JSON5": {
       "format_on_save": "on",
@@ -118,7 +121,8 @@
             "name": "oxfmt"
           }
         }
-      ]
+      ],
+      "language_servers": ["typescript-ls", "!vtsls", "!typescript-language-server", "..."]
     },
     "JSONC": {
       "format_on_save": "on",
@@ -197,7 +201,7 @@
           }
         }
       ],
-      "language_servers": ["typescript-ls", "...", "!vtsls", "!typescript-language-server"]
+      "language_servers": ["typescript-ls", "!vtsls", "!typescript-language-server", "..."]
     },
     "TSX": {
       "format_on_save": "on",
@@ -211,7 +215,7 @@
           }
         }
       ],
-      "language_servers": ["typescript-ls", "...", "!vtsls", "!typescript-language-server"]
+      "language_servers": ["typescript-ls", "!vtsls", "!typescript-language-server", "..."]
     },
     "Vue.js": {
       "format_on_save": "on",

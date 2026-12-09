@@ -9,13 +9,50 @@ import {
   renderToReadableStream,
 } from "react-server-dom-jundle/server";
 
-import { renderHtml } from "./ssr.tsx" with { env: "react-client" };
+import { renderHtml as clientRenderHtml } from "./ssr.tsx" with { env: "react-client" };
 
 export type Payload = {
   action?: Promise<unknown>;
   formState?: ReactFormState;
   root: React.ReactNode;
 };
+
+export function renderHtml(
+  root: React.ReactNode,
+  {
+    action,
+    formState,
+    headers,
+    nonce,
+    signal,
+    temporaryReferences,
+  }: {
+    action?: Promise<unknown>;
+    formState?: ReactFormState;
+    headers?: HeadersInit;
+    nonce?: string;
+    signal?: AbortSignal;
+    temporaryReferences?: unknown;
+  } = {},
+) {
+  const payload: Payload = {
+    action,
+    formState,
+    root: <NonceProvider nonce={nonce}>{root}</NonceProvider>,
+  };
+
+  const stream = renderToReadableStream(payload, {
+    temporaryReferences,
+    signal,
+  });
+
+  return clientRenderHtml(stream, {
+    formState,
+    headers,
+    nonce,
+    signal,
+  });
+}
 
 export async function renderLocation(
   request: Request,
@@ -57,7 +94,7 @@ export async function renderLocation(
     });
   }
 
-  return renderHtml(stream, {
+  return clientRenderHtml(stream, {
     formState,
     headers,
     nonce,

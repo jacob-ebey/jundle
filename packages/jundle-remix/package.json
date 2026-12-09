@@ -1,6 +1,6 @@
 {
   "name": "@jundle/remix",
-  "version": "0.0.0",
+  "version": "0.0.1-21",
   "description": "Remix v3 plugin for jundle",
   "keywords": [],
   "license": "MIT",
