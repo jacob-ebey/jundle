@@ -1207,6 +1207,62 @@ test("assets imports describe a cross-bundle entry as data", async (t) => {
   assert.deepEqual(loaded.default, entry.out.client);
 });
 
+test("a module can self-import its own assets", async (t) => {
+  // Arrange: the browser entry self-imports statically and
+  // dynamically; the server entry self-imports in its own
+  // bundle while also importing the client's assets; a
+  // non-entry module self-imports and is re-exported through
+  // a local binding.
+  const root = makeProject(t, {
+    "src/server.js":
+      'import client from "./client.js" with { type: "assets" };\n' +
+      'import self from "./server.js" with { type: "assets", bundle: "main" };\n' +
+      'export { default as re } from "./server.js" with { type: "assets", bundle: "main" };\n' +
+      "export const out = { client, self };\n",
+    "src/client.js":
+      'import self from "./client.js" with { type: "assets" };\n' +
+      'import "./client.css";\n' +
+      "export const out = self;\n" +
+      'export const load = () => import("./client.js", { with: { type: "assets" } });\n',
+    "src/client.css": ".client { color: blue; }\n",
+  });
+  const libRoot = makeProject(t, {
+    "src/index.js": 'import { out } from "./lib.js";\nexport { out };\n',
+    "src/lib.js":
+      'import self from "./lib.js" with { type: "assets", bundle: "main" };\n' +
+      "export const out = self;\n",
+  });
+
+  // Act
+  const result = await build({
+    root,
+    clientBundle: "browser",
+    bundles: {
+      main: { entries: ["./src/server.js"], platform: "node" },
+      browser: { entries: ["./src/client.js"], platform: "browser" },
+    },
+  });
+  const server = await importEntry(root, result);
+  const browserEntry = result.manifest.bundles.browser.chunks.find((c) => c.isEntry);
+  const client = await import(
+    pathToFileURL(path.join(root, result.manifest.bundles.browser.outDir, browserEntry.file)).href
+  );
+  const libResult = await buildMain(libRoot);
+  const libEntry = await importEntry(libRoot, libResult);
+
+  // Assert: self data matches the cross-bundle view of the
+  // same entry, dynamic self-import resolves identically,
+  // and the server's own styles do not claim the client's.
+  assert.deepEqual(client.out, server.out.client);
+  assert.match(client.out.scripts[0].src, /^\/client-[0-9a-f]{8}\.js$/);
+  assert.equal(client.out.styles.length, 1);
+  assert.deepEqual((await client.load()).default, client.out);
+  assert.deepEqual(server.out.self.scripts, [{ src: "/server.js" }]);
+  assert.deepEqual(server.out.self.styles, []);
+  assert.deepEqual(server.re, server.out.self);
+  assert.deepEqual(libEntry.out.scripts, [{ src: "/lib.js" }]);
+});
+
 test("assets imports reject unknown bundles and named imports", async (t) => {
   const unknown = makeProject(t, {
     "src/index.js":

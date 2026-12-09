@@ -514,6 +514,63 @@ test("assets imports give dev entry data and invalidate on edit", async (t) => {
   );
 });
 
+test("a module can self-import its own assets in dev", async (t) => {
+  // Arrange: the client entry self-imports; the server
+  // self-imports in its own bundle and imports the
+  // client's assets.
+  const root = makeProject(t, {
+    "src/server.js":
+      'import client from "./client.js" with { type: "assets" };\n' +
+      'import self from "./server.js" with { type: "assets", bundle: "node" };\n' +
+      "export default { fetch() { return Response.json({ client, self }); } };\n",
+    "src/client.js":
+      'import self from "./client.js" with { type: "assets" };\n' +
+      'import "./client.css";\n' +
+      'console.log("client-v1", self);\n',
+    "src/client.css": ".client { color: blue; }\n",
+  });
+  const server = await dev(config(root), { port: 0 });
+  t.after(() => server.close());
+
+  // Act / Assert: dev URLs for both, and the server's own
+  // styles do not claim the client's stylesheet.
+  const data = await (await fetch(`${server.url}/`)).json();
+  assert.match(data.client.scripts[0].src, /^\/@browser\/src\/client\.js\?v=\d+$/);
+  assert.equal(data.client.styles.length, 1);
+  assert.match(data.self.scripts[0].src, /^\/@node\/src\/server\.js\?v=\d+$/);
+  assert.deepEqual(data.self.styles, []);
+
+  // The client's self-import resolves to a synthetic module
+  // describing the client entry itself.
+  const clientCode = await (await fetch(`${server.url}${data.client.scripts[0].src}`)).text();
+  const syntheticUrl = clientCode.match(/from "([^"]+type=assets[^"]*)"/)?.[1];
+  assert.ok(syntheticUrl, clientCode);
+  const synthetic = await (await fetch(`${server.url}${syntheticUrl}`)).text();
+  assert.ok(synthetic.includes(data.client.scripts[0].src), synthetic);
+
+  // Act: edit the self-importing client and its stylesheet.
+  fs.writeFileSync(
+    path.join(root, "src/client.js"),
+    'import self from "./client.js" with { type: "assets" };\n' +
+      'import "./client.css";\n' +
+      'console.log("client-v2", self);\n',
+  );
+  fs.writeFileSync(path.join(root, "src/client.css"), ".client { color: green; }\n");
+  await server.service.invalidate([
+    path.join(root, "src/client.js"),
+    path.join(root, "src/client.css"),
+  ]);
+
+  // Assert: fresh URLs/content, still no style leak.
+  const updated = await (await fetch(`${server.url}/`)).json();
+  assert.notEqual(updated.client.scripts[0].src, data.client.scripts[0].src);
+  assert.match(
+    await (await fetch(`${server.url}${updated.client.scripts[0].src}`)).text(),
+    /client-v2/,
+  );
+  assert.deepEqual(updated.self.styles, []);
+});
+
 test("plugin source maps compose into the dev module map", async (t) => {
   // Arrange: msg sits on original line 6 (0-based 5); the
   // plugin emits it on generated line 0 with a map saying so

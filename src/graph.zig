@@ -12028,7 +12028,30 @@ fn facadeAddExport(
     const names = chunk_names[chunk_index];
     if (try names.wideForModuleExport(module_index, name)) |wide| {
         try facadeSet(chunk_index, if (original) name else wide, wide);
-    } else if (!facadeHas(chunk_index, name)) {
+        return;
+    }
+    // Defined in another chunk/external, but re-exported
+    // through a local import binding (`import { x } from
+    // "./lib"; export { x };` — including a module that
+    // became a root via a type: "assets" self-import):
+    // there is no re-export declaration to keep, so the
+    // facade exports the imported binding itself.
+    if (modulePtr(module_index)) |module| {
+        for (module.exports) |ref| {
+            if (ref.type_only or ref.name == null) continue;
+            if (!std.mem.eql(u8, ref.name.?, name)) continue;
+            const local = ref.local orelse continue;
+            if (names.wideName(module_index, local)) |wide| {
+                if (!facadeHas(chunk_index, name) or
+                    facadeNeedsProvided(chunk_index, name))
+                {
+                    try facadeSet(chunk_index, name, wide);
+                }
+                return;
+            }
+        }
+    }
+    if (!facadeHas(chunk_index, name)) {
         try facadeSet(chunk_index, name, null);
     }
 }
@@ -12475,9 +12498,13 @@ fn visitCssAssets(
         }
         return;
     }
-    if (module.assets_target) |target| {
-        try visitCssAssets(target, seen, result, bundle);
-    }
+    // A type: "assets" synthetic module is data about
+    // another entry, not code this entry runs: its
+    // target's styles belong to that entry's assets,
+    // not to this entry's CSS closure (a server entry
+    // importing both its own assets and the client's
+    // must not claim the client's styles as its own).
+    if (module.assets_target != null) return;
     if (module.reference_target) |target| {
         try visitCssAssets(target, seen, result, bundle);
     }
