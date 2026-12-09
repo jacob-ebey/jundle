@@ -1,5 +1,6 @@
 "use server-entry";
 
+import { streamingIifeCode } from "@unhead/vue/stream/iife";
 import { createStreamableHead } from "@unhead/vue/stream/server";
 import { createMemoryHistory } from "vue-router";
 import { renderToWebStream } from "vue/server-renderer";
@@ -21,6 +22,14 @@ export async function render(url: string): Promise<Response> {
   const nonce = crypto.randomUUID();
   const { head, wrapStream } = createStreamableHead({ nonce });
   app.use(head);
+  // wrapStream only emits the window.__unhead__ queue stub;
+  // the streaming client that drains it and populates
+  // _head is normally injected by unhead's Vite plugin.
+  // Without it, inject the IIFE ourselves (its inline
+  // mode), before the client module runs.
+  head.push({
+    script: [{ innerHTML: streamingIifeCode, nonce, tagPriority: "critical" }],
+  });
   // Feed the entry assets to unhead; it renders them into
   // the document head (styles before content, no FOUC) and
   // the client head instance adopts them on hydration.
