@@ -1267,6 +1267,38 @@ test("context segment disambiguates multiple copies of one file", async (t) => {
   assert.ok(altCopy.includes('createHotContext("browser:alt::src/shared.js")'), altCopy);
 });
 
+test("array contexts keep dev copies distinct per environment", async (t) => {
+  // Arrange: root and alt graphs each carry two contexts.
+  const root = makeProject(t, {
+    ...basicFiles,
+    "src/shared.js": "export const ctx = import.meta.env.CONTEXT;\n",
+    "src/client.js":
+      'import { ctx } from "./shared.js";\n' +
+      'import { ctx as altCtx } from "./shared.js" with { env: "alt" };\n' +
+      "console.log(ctx, altCtx);\n",
+  });
+  const cfg = config(root);
+  cfg.bundles.browser.graph = {
+    resolution: { context: ["react-client", "vue-client"] },
+    environments: { alt: { context: ["react-server", "vue-server"] } },
+  };
+  const server = await dev(cfg, { port: 0 });
+  t.after(() => server.close());
+  const client = server.service.graph.modules.find((m) => m.file === "src/client.js");
+  await server.service.moduleCode(client.id);
+
+  // Act
+  const code = server.service.finalize(await server.service.moduleCode(client.id), "browser");
+  const rootCopy = await (await fetch(`${server.url}/@browser/src/shared.js?v=1`)).text();
+  const altCopy = await (await fetch(`${server.url}/@browser/alt/src/shared.js?v=1`)).text();
+
+  // Assert: distinct identities, each with its context set.
+  assert.ok(code.includes('"/@browser/src/shared.js?v=1"'), code);
+  assert.ok(code.includes('"/@browser/alt/src/shared.js?v=1"'), code);
+  assert.ok(rootCopy.includes('["react-client", "vue-client"]'), rootCopy);
+  assert.ok(altCopy.includes('["react-server", "vue-server"]'), altCopy);
+});
+
 test("virtual ids load through readable @virtual URLs", async (t) => {
   // Arrange: a jundle: scheme id, another scheme id, and a
   // \0-prefixed id, all plugin-provided.

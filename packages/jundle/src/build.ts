@@ -273,23 +273,51 @@ function readTsConfig(root: string): {
 type SerializedResolution = {
   conditions?: string[];
   externals?: (string | { regex: string; flags: string })[];
-  context?: string;
+  context?: string[];
   extensions?: string[];
   mainFields?: string[];
   alias?: { from: string; to: string | null }[];
 };
+
+/**
+ * Normalize a resolution `context` (string or string array)
+ * to the deduped context set crossing to the core. Absent
+ * stays absent (an environment inherits its bundle's); an
+ * empty array is an explicit empty set. Anything else —
+ * a non-string, an empty/whitespace-only name — is a loud
+ * config error naming the scope, never silently dropped.
+ */
+function serializeContext(
+  context: string | string[] | undefined,
+  label: string,
+): string[] | undefined {
+  if (context === undefined) return undefined;
+  const list = Array.isArray(context) ? context : [context];
+  const contexts: string[] = [];
+  for (const entry of list) {
+    if (typeof entry !== "string" || entry.trim() === "") {
+      throw new Error(
+        `${label}: context must be a non-empty string or an array of non-empty strings, ` +
+          `got ${JSON.stringify(context)}.`,
+      );
+    }
+    if (!contexts.includes(entry)) contexts.push(entry);
+  }
+  return contexts;
+}
 
 function serializeResolution(
   resolution:
     | {
         conditions?: string[];
         externals?: (string | RegExp)[];
-        context?: string;
+        context?: string | string[];
         extensions?: string[];
         mainFields?: string[];
         alias?: Record<string, string | false>;
       }
     | undefined,
+  label: string,
 ): SerializedResolution | undefined {
   if (!resolution) return undefined;
   return {
@@ -297,7 +325,7 @@ function serializeResolution(
     externals: resolution.externals?.map((external) =>
       typeof external === "string" ? external : { regex: external.source, flags: external.flags },
     ),
-    context: resolution.context,
+    context: serializeContext(resolution.context, label),
     extensions: resolution.extensions,
     mainFields: resolution.mainFields,
     // Ordered entries: exact (`$`) aliases win over prefix
@@ -442,11 +470,11 @@ export async function serializeConfig(
         typeof entry === "string" ? { request: entry } : entry,
       ),
       graph: {
-        resolution: serializeResolution(bundle.graph?.resolution),
+        resolution: serializeResolution(bundle.graph?.resolution, `bundle "${name}"`),
         environments: Object.entries(bundle.graph?.environments ?? {}).map(
           ([envName, resolution]) => ({
             name: envName,
-            ...serializeResolution(resolution),
+            ...serializeResolution(resolution, `bundle "${name}" environment "${envName}"`),
           }),
         ),
       },
