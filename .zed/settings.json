@@ -38,7 +38,8 @@
             "name": "oxfmt"
           }
         }
-      ]
+      ],
+      "language_servers": ["tailwindcss-intellisense-css", "!vscode-css-language-server", "..."]
     },
     "GraphQL": {
       "format_on_save": "on",
