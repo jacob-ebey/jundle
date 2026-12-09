@@ -17,6 +17,9 @@
     "./jundle.exe": "./jundle.exe",
     "./package.json": "./package.json"
   },
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "prepack": "node ../../scripts/check-pack.mjs"
   }
