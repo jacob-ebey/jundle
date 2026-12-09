@@ -196,7 +196,7 @@ async function rewritePackageJson(target: string): Promise<void> {
     }),
   );
   for (const { section, name } of rewrites) {
-    (packageJson[section] as Record<string, string>)[name] = `^${versions.get(name)}`;
+    (packageJson[section] as Record<string, string>)[name] = `${versions.get(name)}`;
   }
 
   fs.writeFileSync(packageJsonPath, JSON.stringify(packageJson, null, 2) + "\n");

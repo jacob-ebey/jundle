@@ -118,11 +118,11 @@ test("init with flags copies template and rewrites workspace/catalog refs", asyn
 
   const packageJson = JSON.parse(fs.readFileSync(path.join(target, "package.json"), "utf8"));
   assert.equal(packageJson.name, "my-app");
-  assert.equal(packageJson.dependencies.hono, "^4.0.0");
+  assert.equal(packageJson.dependencies.hono, "4.0.0");
   assert.equal(packageJson.dependencies.untouched, "^9.9.9");
-  assert.equal(packageJson.devDependencies.jundle, "^1.2.3");
-  assert.equal(packageJson.devDependencies["@jundle/vue"], "^1.2.3");
-  assert.equal(packageJson.devDependencies.vue, "^3.5.0");
+  assert.equal(packageJson.devDependencies.jundle, "1.2.3");
+  assert.equal(packageJson.devDependencies["@jundle/vue"], "1.2.3");
+  assert.equal(packageJson.devDependencies.vue, "3.5.0");
   assert.match(result.stdout, /npm install/);
 });
 
