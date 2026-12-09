@@ -7,7 +7,40 @@ import { parseArgs } from "node:util";
 
 import { build, createSondaReport, dev, logBuildResult, watch } from "./dist/node/mod.js";
 
-if (process.argv[2] === "analyze") {
+const usage = `Usage:
+  jundle [--config <path>] [--mode development|production] [--report <path>] [--watch]
+  jundle dev [--config <path>] [--port <port>] [--host <host>]
+  jundle analyze <report.json> [--port <port>] [--host <host>] [--no-open]
+  jundle init [--template <name>] [--dir <path>]`;
+
+if (process.argv[2] === "--help" || process.argv[2] === "-h" || process.argv[2] === "help") {
+  console.log(usage);
+} else if (process.argv[2] === "init") {
+  const { values, positionals } = parseArgs({
+    args: process.argv.slice(3),
+    allowPositionals: true,
+    options: {
+      template: { type: "string" },
+      dir: { type: "string" },
+      help: { type: "boolean", short: "h", default: false },
+    },
+  });
+  if (values.help) {
+    console.log("Usage: jundle init [--template <name>] [--dir <path>]");
+  } else if (positionals.length > 0) {
+    console.error(`Unexpected argument ${JSON.stringify(positionals[0])}.`);
+    console.error("Usage: jundle init [--template <name>] [--dir <path>]");
+    process.exit(1);
+  } else {
+    const { init } = await import("./dist/node/init.js");
+    try {
+      await init({ template: values.template, dir: values.dir });
+    } catch (error) {
+      console.error(error.message);
+      process.exit(1);
+    }
+  }
+} else if (process.argv[2] === "analyze") {
   const { values, positionals } = parseArgs({
     args: process.argv.slice(3),
     allowPositionals: true,
