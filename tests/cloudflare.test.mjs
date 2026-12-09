@@ -1921,3 +1921,57 @@ export default {
   assert.match(workerCode, new RegExp(clientFile.replace(".", "\\.")));
   assert.doesNotMatch(workerCode, /"uuid":"dev"/);
 });
+
+test("module fallback transform failure logs the underlying error, not just workerd's No such module", async (t) => {
+  const root = makeProject(t, {
+    "wrangler.jsonc": wranglerConfig(),
+    "static/robots.txt": "from-public-dir",
+    "src/index.js": `
+import { msg } from "./msg.js";
+export default { fetch() { return new Response(msg); } };
+`,
+    "src/msg.js": `
+import { missing } from "./does-not-exist.js";
+export const msg = "hello";
+`,
+  });
+  const logged = [];
+  const originalError = console.error;
+  console.error = (...args) => {
+    logged.push(args.join(" "));
+  };
+  t.after(() => {
+    console.error = originalError;
+  });
+  const server = await startDev(t, root, basicConfig(root));
+  // Miniflare cannot start while the entry fails to transform;
+  // the fetch rejects with the stored creation failure.
+  const outcome = await Promise.race([
+    server.runners.worker
+      .fetch("./src/index.js", new Request("http://localhost/"))
+      .then(
+        () => "resolved",
+        (error) => `rejected: ${error instanceof Error ? error.message : String(error)}`,
+      ),
+    new Promise((resolve) => setTimeout(() => resolve("timed out"), 15000)),
+  ]);
+  assert.notEqual(outcome, "timed out", "runner fetch hung instead of failing");
+  assert.match(outcome, /^rejected:/, `runner fetch unexpectedly ${outcome}`);
+  // The fallback must have logged the underlying resolution
+  // error loudly instead of leaving only workerd's opaque
+  // "No such module" behind.
+  const failure = await poll(
+    () =>
+      logged.find(
+        (line) =>
+          line.includes("failed to transform module") &&
+          line.includes("Failed to resolve") &&
+          line.includes("does-not-exist.js"),
+      ) ?? null,
+    15000,
+  );
+  assert.ok(
+    failure,
+    `expected a loud transform failure in console output, got:\n${logged.join("\n")}`,
+  );
+});

@@ -1782,23 +1782,39 @@ async function serveFallbackModule(
     );
     return new Response(`unknown module ${parsed.specifier}`, { status: 404 });
   }
-  const code = await service.moduleCode(id, generation);
-  let finalized = service.finalize(code, "runner", generation);
-  // Canonical ids are not valid bare specifiers in workerd
-  // (they would resolve relative to the referrer), so imports
-  // use the absolute encoded form the fallback decodes above.
-  // Externals already keep their exact specifier.
-  for (const imp of code.imports) {
-    if (imp.external) continue;
-    finalized = finalized
-      .split(JSON.stringify(imp.target))
-      .join(JSON.stringify(`/${encodeURIComponent(imp.target)}`));
+  // A transform failure (e.g. an unresolvable nested import)
+  // must not surface as workerd's opaque "No such module":
+  // Miniflare reports only that the fallback failed, so the
+  // underlying error would otherwise never be seen.
+  try {
+    const code = await service.moduleCode(id, generation);
+    let finalized = service.finalize(code, "runner", generation);
+    // Canonical ids are not valid bare specifiers in workerd
+    // (they would resolve relative to the referrer), so imports
+    // use the absolute encoded form the fallback decodes above.
+    // Externals already keep their exact specifier.
+    for (const imp of code.imports) {
+      if (imp.external) continue;
+      finalized = finalized
+        .split(JSON.stringify(imp.target))
+        .join(JSON.stringify(`/${encodeURIComponent(imp.target)}`));
+    }
+    if (code.map) {
+      const encoded = Buffer.from(code.map).toString("base64");
+      finalized += `\n//# sourceMappingURL=data:application/json;base64,${encoded}\n`;
+    }
+    return Response.json({ name, esModule: finalized });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.error(
+      `@jundle/cloudflare: failed to transform module ` +
+        `${JSON.stringify(parsed.specifier)} (id ${JSON.stringify(id)}) ` +
+        `in generation ${generation}: ${message}`,
+    );
+    return new Response(`failed to transform module ${parsed.specifier}: ${message}`, {
+      status: 500,
+    });
   }
-  if (code.map) {
-    const encoded = Buffer.from(code.map).toString("base64");
-    finalized += `\n//# sourceMappingURL=data:application/json;base64,${encoded}\n`;
-  }
-  return Response.json({ name, esModule: finalized });
 }
 
 class CloudflareRunners {
