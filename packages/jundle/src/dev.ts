@@ -1440,7 +1440,11 @@ export class ModuleService implements DevModuleService {
         }
         return;
       }
-      if (loaded.assetsTarget) await visit(loaded.assetsTarget);
+      // A type: "assets" synthetic module is data about
+      // another entry: its target's styles are that
+      // entry's, not this entry's CSS closure. Mirrors
+      // production visitCssAssets.
+      if (loaded.assetsTarget) return;
       if (loaded.referenceTarget) await visit(loaded.referenceTarget);
       for (const css of loaded.cssImports) await visit(css.target);
       for (const imp of loaded.imports) {

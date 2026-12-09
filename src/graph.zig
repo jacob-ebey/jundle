@@ -273,7 +273,10 @@ const External = union(enum) {
 const Resolution = struct {
     conditions: []const []const u8,
     externals: []const External,
-    context: ?[]const u8,
+    /// Context set this graph belongs to. Null = absent (an
+    /// environment inherits its bundle's); an empty slice is
+    /// an explicit empty set. Matching is by intersection.
+    contexts: ?[]const []const u8,
     extensions: []const []const u8 = &.{ ".js", ".json", ".node", ".css" },
     main_fields: []const []const u8 = &.{"main"},
     alias: []const resolver_mod.Alias = &.{},
@@ -380,17 +383,55 @@ fn bundleIndex(name: []const u8) ?usize {
     return null;
 }
 
-fn contextFor(bundle: usize, env: ?[]const u8) ?[]const u8 {
+/// The context set of a graph: the environment's own when
+/// configured (an explicit empty set included), else the
+/// bundle root's, else empty.
+fn contextsFor(bundle: usize, env: ?[]const u8) []const []const u8 {
     const b = &config.bundles[bundle];
     if (env) |name| {
         for (b.environments) |environment| {
             if (std.mem.eql(u8, environment.name, name)) {
-                if (environment.resolution.context) |ctx| return ctx;
+                if (environment.resolution.contexts) |contexts| return contexts;
                 break;
             }
         }
     }
-    return b.resolution.context;
+    return b.resolution.contexts orelse &.{};
+}
+
+/// Whether two context sets share a context.
+fn contextsIntersect(a: []const []const u8, b: []const []const u8) bool {
+    for (a) |x| {
+        for (b) |y| {
+            if (std.mem.eql(u8, x, y)) return true;
+        }
+    }
+    return false;
+}
+
+/// The client/server canonical context sets: the root
+/// contexts of the client/server bundles.
+fn canonicalContexts(bundle_name: []const u8) []const []const u8 {
+    const bundle = bundleIndex(bundle_name) orelse return &.{};
+    return contextsFor(bundle, null);
+}
+
+/// Write a context set as hook-arg JSON: one context as a
+/// plain string (the historical shape), several as an array,
+/// none as null.
+fn writeContextsJson(writer: anytype, contexts: []const []const u8) BuildError!void {
+    if (contexts.len == 0) {
+        try writer.writeAll("null");
+    } else if (contexts.len == 1) {
+        try jsonEscape(writer, contexts[0]);
+    } else {
+        try writer.writeByte('[');
+        for (contexts, 0..) |context, i| {
+            if (i > 0) try writer.writeByte(',');
+            try jsonEscape(writer, context);
+        }
+        try writer.writeByte(']');
+    }
 }
 
 fn hasPlugin(name: []const u8) bool {
@@ -552,10 +593,33 @@ fn parseResolution(value: ?Json, platform: Platform, mode: Mode) BuildError!Reso
         }
     }
 
+    // Context set: a string, an array of strings, or absent.
+    // The host validates and normalizes to an array; parse
+    // both shapes here so the core never silently drops a
+    // malformed context.
+    var contexts: ?[]const []const u8 = null;
+    if (jsonGet(value orelse .null, "context")) |raw| {
+        var list: std.ArrayList([]const u8) = .empty;
+        const items: []const Json = if (raw == .array) raw.array.items else &.{raw};
+        for (items) |item| {
+            const context = jsonString(item) orelse
+                return fail("context must be a string or an array of strings.", .{});
+            if (std.mem.trim(u8, context, " \t\r\n").len == 0) {
+                return fail("context names must be non-empty strings.", .{});
+            }
+            var duplicate = false;
+            for (list.items) |existing| {
+                if (std.mem.eql(u8, existing, context)) duplicate = true;
+            }
+            if (!duplicate) try list.append(alloc(), context);
+        }
+        contexts = list.items;
+    }
+
     return .{
         .conditions = conditions.items,
         .externals = externals.items,
-        .context = jsonString(jsonGet(value orelse .null, "context")),
+        .contexts = contexts,
         .extensions = if (extensions.items.len > 0) extensions.items else &.{ ".js", ".json", ".node", ".css" },
         .main_fields = if (main_fields.items.len > 0) main_fields.items else defaultMainFields(platform),
         .alias = alias.items,
@@ -3610,14 +3674,26 @@ fn prepareModule(
         if (std.mem.indexOf(u8, source, "import.meta.env") != null and
             !define.contains("import.meta.env.CONTEXT"))
         {
-            // CONTEXT is per-graph: the resolution context of
-            // the graph this module is built for.
+            // CONTEXT is per-graph: the resolution context(s)
+            // of the graph this module is built for — a string
+            // for one context, an array for several, undefined
+            // for none.
             define = define.clone() catch |err| return oom(err);
-            const context = contextFor(bundle, env);
-            const context_value = if (context) |ctx|
-                try jsonStringLiteral(ctx)
-            else
-                "undefined";
+            const contexts = contextsFor(bundle, env);
+            const context_value = if (contexts.len == 0)
+                "undefined"
+            else if (contexts.len == 1)
+                try jsonStringLiteral(contexts[0])
+            else blk: {
+                var list: std.ArrayList(u8) = .empty;
+                try list.append(alloc(), '[');
+                for (contexts, 0..) |context, i| {
+                    if (i > 0) try list.appendSlice(alloc(), ", ");
+                    try list.appendSlice(alloc(), try jsonStringLiteral(context));
+                }
+                try list.append(alloc(), ']');
+                break :blk list.items;
+            };
             define.put("import.meta.env.CONTEXT", context_value) catch |err|
                 return oom(err);
             const bundle_value = try jsonStringLiteral(config.bundles[bundle].name);
@@ -4120,7 +4196,7 @@ fn loadAndTransform(
                 module.jsx_done = prepared.jsx_done;
                 module.analysis = prepared.analysis;
                 module.link_plan = prepared.link_plan;
-            module.asset_registrars = prepared.asset_registrars;
+                module.asset_registrars = prepared.asset_registrars;
                 module.source_maps = prepared.source_maps;
                 module.hot_boundary = prepared.hot_boundary;
             }
@@ -4234,7 +4310,7 @@ fn loadAndTransform(
         module.jsx_done = prepared.jsx_done;
         module.analysis = prepared.analysis;
         module.link_plan = prepared.link_plan;
-            module.asset_registrars = prepared.asset_registrars;
+        module.asset_registrars = prepared.asset_registrars;
         module.source_maps = prepared.source_maps;
         module.hot_boundary = prepared.hot_boundary;
     }
@@ -4504,17 +4580,9 @@ fn resolveTarget(
 
 fn manifestGate(spec: []const u8, bundle: usize, env: ?[]const u8) BuildError!void {
     if (!isManifestSpecifier(spec)) return;
-    const ctx = contextFor(bundle, env);
-    const client_ctx = if (bundleIndex(config.client_bundle)) |cb|
-        contextFor(cb, null)
-    else
-        null;
-    const server_ctx = if (bundleIndex(config.server_bundle)) |sb|
-        contextFor(sb, null)
-    else
-        null;
-    const is_client = ctx != null and client_ctx != null and std.mem.eql(u8, ctx.?, client_ctx.?);
-    const is_server = ctx != null and server_ctx != null and std.mem.eql(u8, ctx.?, server_ctx.?);
+    const contexts = contextsFor(bundle, env);
+    const is_client = contextsIntersect(contexts, canonicalContexts(config.client_bundle));
+    const is_server = contextsIntersect(contexts, canonicalContexts(config.server_bundle));
     if (std.mem.eql(u8, spec, "jundle:ssr-manifest")) {
         if (!is_client and !is_server) {
             return fail(
@@ -4971,12 +5039,10 @@ fn buildParsedModule(
             !std.mem.eql(u8, config.bundles[bundle].name, config.client_bundle))
         {
             // SSR copy: client-context graph outside client bundle.
-            const ctx = contextFor(bundle, env);
-            const client_ctx = if (bundleIndex(config.client_bundle)) |cb|
-                contextFor(cb, null)
-            else
-                null;
-            if (ctx != null and client_ctx != null and std.mem.eql(u8, ctx.?, client_ctx.?)) {
+            if (contextsIntersect(
+                contextsFor(bundle, env),
+                canonicalContexts(config.client_bundle),
+            )) {
                 try assetTransform(index, bundle, env, file, .client);
             }
         } else if (std.mem.eql(u8, config.bundles[bundle].name, config.client_bundle) and
@@ -4995,12 +5061,8 @@ fn buildParsedModule(
     // plugins chain transformServerModuleForServerGraph, each
     // seeing the previous result. Works without react present.
     if (is_server and !server_transformed) {
-        const ctx = contextFor(bundle, env);
-        const server_ctx = if (bundleIndex(config.server_bundle)) |sb|
-            contextFor(sb, null)
-        else
-            null;
-        if (ctx != null and server_ctx != null and std.mem.eql(u8, ctx.?, server_ctx.?)) {
+        const contexts = contextsFor(bundle, env);
+        if (contextsIntersect(contexts, canonicalContexts(config.server_bundle))) {
             // Addressable like a cross-context split point: the
             // manifest loader must resolve its exports by name
             // from the chunk facade.
@@ -5025,7 +5087,7 @@ fn buildParsedModule(
                 try writer.writeAll(",\"exports\":");
                 try writeRecordExportsJson(index, writer);
                 try writer.writeAll(",\"context\":");
-                try jsonEscape(writer, ctx.?);
+                try writeContextsJson(writer, contexts);
                 try writer.writeAll(",\"bundleName\":");
                 try jsonEscape(writer, config.bundles[bundle].name);
                 try writer.writeByte('}');
@@ -5429,43 +5491,40 @@ fn routeCrossContext(
 ) BuildError!bool {
     const canonical_name = if (is_client_directive) config.client_bundle else config.server_bundle;
     const canonical = bundleIndex(canonical_name) orelse return false;
-    const target_context = contextFor(canonical, null) orelse return false;
-    const current_context = contextFor(bundle, env);
-    if (current_context != null and std.mem.eql(u8, current_context.?, target_context)) {
+    // The canonical graph's context set defines the target
+    // side; a graph sharing any of those contexts already
+    // builds the module in place.
+    const target_contexts = contextsFor(canonical, null);
+    if (target_contexts.len == 0) return false;
+    const current_contexts = contextsFor(bundle, env);
+    if (contextsIntersect(current_contexts, target_contexts)) {
         return false;
     }
 
     // findTargetGraph: current bundle root, its environments in
-    // insertion order, canonical bundle root.
+    // insertion order, canonical bundle root — the first graph
+    // sharing a context with the canonical set.
     var target_bundle: ?usize = null;
     var target_env: ?[]const u8 = null;
-    if (contextFor(bundle, null)) |ctx| {
-        if (std.mem.eql(u8, ctx, target_context)) {
-            target_bundle = bundle;
-        }
+    if (contextsIntersect(contextsFor(bundle, null), target_contexts)) {
+        target_bundle = bundle;
     }
     if (target_bundle == null) {
         for (config.bundles[bundle].environments) |environment| {
-            if (contextFor(bundle, environment.name)) |ctx| {
-                if (std.mem.eql(u8, ctx, target_context)) {
-                    target_bundle = bundle;
-                    target_env = environment.name;
-                    break;
-                }
+            if (contextsIntersect(
+                contextsFor(bundle, environment.name),
+                target_contexts,
+            )) {
+                target_bundle = bundle;
+                target_env = environment.name;
+                break;
             }
         }
     }
     if (target_bundle == null) {
-        if (contextFor(canonical, null)) |ctx| {
-            if (std.mem.eql(u8, ctx, target_context)) {
-                target_bundle = canonical;
-            }
-        }
+        target_bundle = canonical;
     }
-    const tb = target_bundle orelse return fail(
-        "No graph with context \"{s}\" for a \"{s}\" module: {s}",
-        .{ target_context, if (is_client_directive) "use client" else "use server", file },
-    );
+    const tb = target_bundle.?;
 
     const split = try loadAndTransform(tb, target_env, file, .module, chain, null);
     try markSplitPoint(split);
@@ -5474,18 +5533,14 @@ fn routeCrossContext(
     // is a placeholder; the split point itself loaded
     // shallowly above for export enumeration.
     if (tb != canonical or target_env != null) {
-        if (contextFor(canonical, null)) |ctx| {
-            if (std.mem.eql(u8, ctx, target_context)) {
-                const canonical_copy = if (dev_shallow) blk: {
-                    const placeholder = try getOrCreateNodeVariant(canonical, null, file, null);
-                    if (modulePtr(placeholder)) |m| {
-                        if (m.state == .empty) nodes.items[placeholder].module_type = .module;
-                    }
-                    break :blk placeholder;
-                } else try loadAndTransform(canonical, null, file, .module, chain, null);
-                try markSplitPoint(canonical_copy);
+        const canonical_copy = if (dev_shallow) blk: {
+            const placeholder = try getOrCreateNodeVariant(canonical, null, file, null);
+            if (modulePtr(placeholder)) |m| {
+                if (m.state == .empty) nodes.items[placeholder].module_type = .module;
             }
-        }
+            break :blk placeholder;
+        } else try loadAndTransform(canonical, null, file, .module, chain, null);
+        try markSplitPoint(canonical_copy);
     }
     if (dev_shallow) try ensureExportClosure(split);
 
@@ -5520,9 +5575,9 @@ fn routeCrossContext(
         try writer.writeAll(",\"exports\":");
         try writeExportRefsJson(writer, targetExports(split), false);
         try writer.writeAll(",\"fromContext\":");
-        if (current_context) |ctx| try jsonEscape(writer, ctx) else try writer.writeAll("null");
+        try writeContextsJson(writer, current_contexts);
         try writer.writeAll(",\"toContext\":");
-        try jsonEscape(writer, target_context);
+        try writeContextsJson(writer, target_contexts);
         try writer.writeAll(",\"bundleName\":");
         try jsonEscape(writer, config.bundles[bundle].name);
         try writer.writeByte('}');
@@ -12028,7 +12083,30 @@ fn facadeAddExport(
     const names = chunk_names[chunk_index];
     if (try names.wideForModuleExport(module_index, name)) |wide| {
         try facadeSet(chunk_index, if (original) name else wide, wide);
-    } else if (!facadeHas(chunk_index, name)) {
+        return;
+    }
+    // Defined in another chunk/external, but re-exported
+    // through a local import binding (`import { x } from
+    // "./lib"; export { x };` — including a module that
+    // became a root via a type: "assets" self-import):
+    // there is no re-export declaration to keep, so the
+    // facade exports the imported binding itself.
+    if (modulePtr(module_index)) |module| {
+        for (module.exports) |ref| {
+            if (ref.type_only or ref.name == null) continue;
+            if (!std.mem.eql(u8, ref.name.?, name)) continue;
+            const local = ref.local orelse continue;
+            if (names.wideName(module_index, local)) |wide| {
+                if (!facadeHas(chunk_index, name) or
+                    facadeNeedsProvided(chunk_index, name))
+                {
+                    try facadeSet(chunk_index, name, wide);
+                }
+                return;
+            }
+        }
+    }
+    if (!facadeHas(chunk_index, name)) {
         try facadeSet(chunk_index, name, null);
     }
 }
@@ -12127,8 +12205,8 @@ fn computeFacades() BuildError!void {
 fn referenceTargets() BuildError![]ReferenceTarget {
     var list: std.ArrayList(ReferenceTarget) = .empty;
     var seen = std.AutoHashMap(usize, void).init(alloc());
-    const client_ctx = if (bundleIndex(config.client_bundle)) |cb| contextFor(cb, null) else null;
-    const server_ctx = if (bundleIndex(config.server_bundle)) |sb| contextFor(sb, null) else null;
+    const client_contexts = canonicalContexts(config.client_bundle);
+    const server_contexts = canonicalContexts(config.server_bundle);
     for (nodes.items, 0..) |node, index| {
         const module = switch (node.kind) {
             .module => |m| m,
@@ -12147,11 +12225,12 @@ fn referenceTargets() BuildError![]ReferenceTarget {
             try seen.put(target, {});
             const target_node = nodes.items[target];
             if (target_node.kind == .module and target_node.kind.module.dropped) continue;
-            const ctx = if (target_node.bundle) |b| contextFor(b, target_node.env) else null;
-            const is_client = ctx != null and client_ctx != null and
-                std.mem.eql(u8, ctx.?, client_ctx.?);
-            const is_server = ctx != null and server_ctx != null and
-                std.mem.eql(u8, ctx.?, server_ctx.?);
+            const contexts = if (target_node.bundle) |b|
+                contextsFor(b, target_node.env)
+            else
+                &.{};
+            const is_client = contextsIntersect(contexts, client_contexts);
+            const is_server = contextsIntersect(contexts, server_contexts);
             if (!is_client and !is_server) continue;
             try list.append(alloc(), .{ .target = target, .is_client = is_client });
         }
@@ -12184,10 +12263,7 @@ fn generateManifestModules() BuildError!void {
             if (!isManifestSpecifier(node.file)) continue;
             const module = modulePtr(index) orelse continue;
             const is_ssr = std.mem.eql(u8, node.file, "jundle:ssr-manifest");
-            const client_ctx = if (bundleIndex(config.client_bundle)) |cb|
-                contextFor(cb, null)
-            else
-                null;
+            const client_contexts = canonicalContexts(config.client_bundle);
 
             const ManifestEntry = struct {
                 id: []const u8,
@@ -12210,12 +12286,11 @@ fn generateManifestModules() BuildError!void {
                         if (!std.mem.eql(u8, candidate.file, target_node.file)) continue;
                         if (candidate.bundle == bundleIndex(config.client_bundle)) continue;
                         if (candidate.kind != .module or candidate.kind.module.dropped) continue;
-                        const ctx = if (candidate.bundle) |b|
-                            contextFor(b, candidate.env)
+                        const contexts = if (candidate.bundle) |b|
+                            contextsFor(b, candidate.env)
                         else
-                            null;
-                        if (ctx == null or client_ctx == null or
-                            !std.mem.eql(u8, ctx.?, client_ctx.?)) continue;
+                            &.{};
+                        if (!contextsIntersect(contexts, client_contexts)) continue;
                         if (ssr_module == null) ssr_module = candidate_index;
                         if (candidate.kind.module.split_point) {
                             ssr_module = candidate_index;
@@ -12475,9 +12550,13 @@ fn visitCssAssets(
         }
         return;
     }
-    if (module.assets_target) |target| {
-        try visitCssAssets(target, seen, result, bundle);
-    }
+    // A type: "assets" synthetic module is data about
+    // another entry, not code this entry runs: its
+    // target's styles belong to that entry's assets,
+    // not to this entry's CSS closure (a server entry
+    // importing both its own assets and the client's
+    // must not claim the client's styles as its own).
+    if (module.assets_target != null) return;
     if (module.reference_target) |target| {
         try visitCssAssets(target, seen, result, bundle);
     }
@@ -15284,7 +15363,7 @@ pub fn build(config_json: []const u8) BuildError![]const u8 {
             try writer.writeAll("{\"key\":");
             try jsonEscape(writer, node.key);
             try writer.print(",\"sourceSize\":{d}", .{module.source.len});
-        try writer.writeAll(",\"imports\":[");
+            try writer.writeAll(",\"imports\":[");
             for (module.imports, 0..) |ref, i| {
                 if (i > 0) try writer.writeByte(',');
                 try writer.writeAll("{\"target\":");

@@ -15,6 +15,8 @@ import { build, createSondaReport, logBuildResult } from "../packages/jundle/dis
 import { cjsToEsm } from "../packages/jundle/dist/node/plugins/cjs-to-esm.js";
 import { react } from "../packages/jundle/dist/node/plugins/react.js";
 import { solid } from "../packages/jundle-solid/dist/node/mod.js";
+import { svelte } from "../packages/jundle-svelte/dist/node/mod.js";
+import { vue } from "../packages/jundle-vue/dist/node/mod.js";
 
 // Arrange helper: write a project to a fresh temp dir.
 function makeProject(t, files) {
@@ -1207,6 +1209,62 @@ test("assets imports describe a cross-bundle entry as data", async (t) => {
   assert.deepEqual(loaded.default, entry.out.client);
 });
 
+test("a module can self-import its own assets", async (t) => {
+  // Arrange: the browser entry self-imports statically and
+  // dynamically; the server entry self-imports in its own
+  // bundle while also importing the client's assets; a
+  // non-entry module self-imports and is re-exported through
+  // a local binding.
+  const root = makeProject(t, {
+    "src/server.js":
+      'import client from "./client.js" with { type: "assets" };\n' +
+      'import self from "./server.js" with { type: "assets", bundle: "main" };\n' +
+      'export { default as re } from "./server.js" with { type: "assets", bundle: "main" };\n' +
+      "export const out = { client, self };\n",
+    "src/client.js":
+      'import self from "./client.js" with { type: "assets" };\n' +
+      'import "./client.css";\n' +
+      "export const out = self;\n" +
+      'export const load = () => import("./client.js", { with: { type: "assets" } });\n',
+    "src/client.css": ".client { color: blue; }\n",
+  });
+  const libRoot = makeProject(t, {
+    "src/index.js": 'import { out } from "./lib.js";\nexport { out };\n',
+    "src/lib.js":
+      'import self from "./lib.js" with { type: "assets", bundle: "main" };\n' +
+      "export const out = self;\n",
+  });
+
+  // Act
+  const result = await build({
+    root,
+    clientBundle: "browser",
+    bundles: {
+      main: { entries: ["./src/server.js"], platform: "node" },
+      browser: { entries: ["./src/client.js"], platform: "browser" },
+    },
+  });
+  const server = await importEntry(root, result);
+  const browserEntry = result.manifest.bundles.browser.chunks.find((c) => c.isEntry);
+  const client = await import(
+    pathToFileURL(path.join(root, result.manifest.bundles.browser.outDir, browserEntry.file)).href
+  );
+  const libResult = await buildMain(libRoot);
+  const libEntry = await importEntry(libRoot, libResult);
+
+  // Assert: self data matches the cross-bundle view of the
+  // same entry, dynamic self-import resolves identically,
+  // and the server's own styles do not claim the client's.
+  assert.deepEqual(client.out, server.out.client);
+  assert.match(client.out.scripts[0].src, /^\/client-[0-9a-f]{8}\.js$/);
+  assert.equal(client.out.styles.length, 1);
+  assert.deepEqual((await client.load()).default, client.out);
+  assert.deepEqual(server.out.self.scripts, [{ src: "/server.js" }]);
+  assert.deepEqual(server.out.self.styles, []);
+  assert.deepEqual(server.re, server.out.self);
+  assert.deepEqual(libEntry.out.scripts, [{ src: "/lib.js" }]);
+});
+
 test("assets imports reject unknown bundles and named imports", async (t) => {
   const unknown = makeProject(t, {
     "src/index.js":
@@ -1411,6 +1469,149 @@ test("import.meta.env.CONTEXT is the graph resolution context", async (t) => {
   assert.equal(entry.out[2].CONTEXT, "react-server");
   assert.equal(entry.out[2].BUNDLE, "main");
   assert.equal(entry.out[3], "main");
+});
+
+test("context accepts an array: CONTEXT is the context set", async (t) => {
+  // Arrange: one graph serving two frameworks; an alt
+  // environment with its own set and a none environment
+  // explicitly clearing the inherited set with [].
+  const root = makeProject(t, {
+    "src/index.js":
+      'import { ctx as altCtx } from "./alt.js" with { env: "alt" };\n' +
+      'import { ctx as noneCtx } from "./none.js" with { env: "none" };\n' +
+      "export const out = [import.meta.env.CONTEXT, altCtx, noneCtx, import.meta.env];\n",
+    "src/alt.js": "export const ctx = import.meta.env.CONTEXT;\n",
+    "src/none.js": "export const ctx = import.meta.env.CONTEXT;\n",
+  });
+
+  // Act
+  const result = await build({
+    root,
+    bundles: {
+      main: {
+        entries: ["./src/index.js"],
+        platform: "node",
+        graph: {
+          resolution: { context: ["react-server", "vue-server", "react-server"] },
+          environments: {
+            alt: { context: ["react-client", "vue-client"] },
+            none: { context: [] },
+          },
+        },
+      },
+    },
+  });
+  const entry = await importEntry(root, result);
+
+  // Assert: duplicates deduped, order preserved.
+  assert.deepEqual(entry.out[0], ["react-server", "vue-server"]);
+  assert.deepEqual(entry.out[1], ["react-client", "vue-client"]);
+  assert.equal(entry.out[2], undefined);
+  assert.deepEqual(entry.out[3].CONTEXT, ["react-server", "vue-server"]);
+});
+
+test("invalid context config fails loudly", async (t) => {
+  // Arrange
+  const root = makeProject(t, {
+    "src/index.js": "export const out = 1;\n",
+  });
+  const buildWith = (context) =>
+    build({
+      root,
+      bundles: {
+        main: {
+          entries: ["./src/index.js"],
+          platform: "node",
+          graph: { resolution: { context } },
+        },
+      },
+    });
+
+  // Act / Assert
+  for (const context of [42, "", "  ", ["ok", ""], ["ok", 42], { name: "x" }]) {
+    await assert.rejects(
+      buildWith(context),
+      /bundle "main": context must be a non-empty string or an array of non-empty strings/,
+      JSON.stringify(context),
+    );
+  }
+  await assert.rejects(
+    build({
+      root,
+      bundles: {
+        main: {
+          entries: ["./src/index.js"],
+          platform: "node",
+          graph: { environments: { alt: { context: [null] } } },
+        },
+      },
+    }),
+    /bundle "main" environment "alt": context must be/,
+  );
+});
+
+test("array contexts compile each framework's client and server variants", async (t) => {
+  // Arrange: one client graph and one server graph, each
+  // carrying every framework's context.
+  const root = makeProject(t, {
+    "src/App.vue": "<template><div>vue</div></template>\n",
+    "src/App.svelte": "<div>svelte</div>\n",
+    "src/Counter.tsx": "export function Counter() { return <div>solid</div>; }\n",
+    "src/browser.js":
+      'import AppVue from "./App.vue";\nimport AppSvelte from "./App.svelte";\n' +
+      'import { Counter } from "./Counter.tsx";\n' +
+      "export const out = [AppVue, AppSvelte, Counter];\n",
+    "src/server.js":
+      'import AppVue from "./App.vue";\nimport AppSvelte from "./App.svelte";\n' +
+      'import { Counter } from "./Counter.tsx";\n' +
+      "export const out = [AppVue, AppSvelte, Counter];\n",
+  });
+  const externals = ["...", "vue", "svelte", "solid-js", "@solidjs/web"];
+
+  // Act
+  const result = await build({
+    root,
+    clientBundle: "browser",
+    serverBundle: "node",
+    bundles: {
+      browser: {
+        entries: ["./src/browser.js"],
+        platform: "browser",
+        graph: {
+          resolution: {
+            context: ["react-client", "vue-client", "svelte-client", "solid-client"],
+            externals,
+          },
+        },
+      },
+      node: {
+        entries: ["./src/server.js"],
+        platform: "node",
+        graph: {
+          resolution: {
+            context: ["react-server", "vue-server", "svelte-server", "solid-server"],
+            externals,
+          },
+        },
+      },
+    },
+    plugins: [vue(), svelte(), solid()],
+  });
+  const codeOf = (bundle) =>
+    result.manifest.bundles[bundle].chunks
+      .map((chunk) => readChunk(root, result, chunk, bundle))
+      .join("\n");
+  const browserCode = codeOf("browser");
+  const nodeCode = codeOf("node");
+
+  // Assert: membership picks each framework's variant.
+  assert.match(browserCode, /ssrRender|render/);
+  assert.ok(!browserCode.includes("ssrRender"), "vue client has no ssrRender");
+  assert.ok(nodeCode.includes("ssrRender"), "vue server has ssrRender");
+  assert.ok(browserCode.includes("svelte/internal/client"), "svelte client-compiled");
+  assert.ok(!nodeCode.includes("svelte/internal/client"), "svelte server-compiled");
+  assert.ok(browserCode.includes("getNextElement"), "solid dom-compiled");
+  assert.ok(nodeCode.includes("ssrHydrationKey"), "solid ssr-compiled");
 });
 
 test("import.meta.glob expands lazy and eager patterns", async (t) => {
@@ -2405,6 +2606,68 @@ test("generic cross-context hooks generate client references and chain server tr
     ["second-client", ["Counter"]],
     ["first-server", "react-server", ["greet"]],
     ["second-server", true],
+  ]);
+});
+
+test("cross-context hooks receive context arrays for multi-context graphs", async (t) => {
+  // Arrange: client and server graphs each carry two
+  // frameworks' contexts; routing is by intersection.
+  const calls = [];
+  const plugin = {
+    name: "multi",
+    transformClientModuleForServerGraph(args) {
+      calls.push(["client", args.fromContext, args.toContext]);
+      return {
+        content: 'export const Counter = "ref:Counter";\n',
+        moduleType: "module",
+      };
+    },
+    transformServerModuleForServerGraph(args) {
+      calls.push(["server", args.context]);
+      return null;
+    },
+  };
+  const root = makeProject(t, {
+    "src/server.js":
+      'import { Counter } from "./counter.js";\nimport "./actions.js";\n' +
+      "export const out = Counter;\n",
+    "src/counter.js": '"use client";\nexport const Counter = "real";\n',
+    "src/actions.js": '"use server";\nexport async function greet() { return "hi"; }\n',
+    "src/browser.js": 'import { Counter } from "./counter.js";\nexport const out = Counter;\n',
+  });
+
+  // Act
+  const result = await build({
+    root,
+    clientBundle: "browser",
+    serverBundle: "node",
+    bundles: {
+      browser: {
+        entries: ["./src/browser.js"],
+        platform: "browser",
+        graph: { resolution: { context: ["react-client", "vue-client"] } },
+      },
+      node: {
+        entries: ["./src/server.js"],
+        platform: "node",
+        graph: {
+          resolution: { context: ["react-server", "vue-server"] },
+          environments: { ssr: { context: ["react-client", "vue-client"] } },
+        },
+      },
+    },
+    plugins: [plugin],
+  });
+  const server = await importEntry(root, result, "node");
+  const browser = await importEntry(root, result, "browser");
+
+  // Assert: routed from the server graph, in place in the
+  // client graph, hook args carry the full sets.
+  assert.equal(server.out, "ref:Counter");
+  assert.equal(browser.out, "real");
+  assert.deepEqual(calls, [
+    ["client", ["react-server", "vue-server"], ["react-client", "vue-client"]],
+    ["server", ["react-server", "vue-server"]],
   ]);
 });
 

@@ -28,6 +28,12 @@ export type SolidOptions = {
   refresh?: boolean | { granular?: boolean };
 };
 
+/** Normalize a resolution `context` (string or array) to its set. */
+function contextsOf(context: string | string[] | undefined): string[] {
+  if (context === undefined) return [];
+  return Array.isArray(context) ? [...new Set(context)] : [context];
+}
+
 /**
  * SolidJS support as a jundle plugin. `.jsx` / `.tsx` (and
  * `.tsrx`) modules compile via `@solidjs/compiler`:
@@ -40,11 +46,24 @@ export function solid(options: SolidOptions = {}): JundlePlugin {
   let dev = options.dev ?? false;
   let modeDev = false;
   let root = process.cwd();
-  // Graph context -> SSR or not, learned in the config hook
-  // from the client/server bundles' resolution contexts.
-  const contextSsr = new Map<string, boolean>();
-  // Bundle name (+ environment) -> graph context.
-  const bundleContexts = new Map<string, string | undefined>();
+  // Client/server context sets, learned in the config hook
+  // from the client/server bundles' root resolution contexts.
+  // A graph may carry several contexts (one per framework);
+  // membership decides the compile variant.
+  let clientContexts = new Set<string>();
+  let serverContexts = new Set<string>();
+  // Bundle name (+ environment) -> graph context set. An
+  // environment without its own context inherits the bundle's.
+  const bundleContexts = new Map<string, string[]>();
+  const ssrFor = (bundleName: string, environment: string | undefined) => {
+    const contexts =
+      bundleContexts.get(environment ? `${bundleName}:${environment}` : bundleName) ?? [];
+    const client = contexts.some((context) => clientContexts.has(context));
+    const server = contexts.some((context) => serverContexts.has(context));
+    // Both (or neither) is ambiguous: undefined, and the
+    // caller decides (emit both, or a loud error).
+    return client === server ? undefined : server;
+  };
 
   return {
     name: "@jundle/solid",
@@ -65,17 +84,21 @@ export function solid(options: SolidOptions = {}): JundlePlugin {
             bundle.graph.resolution.conditions = ["browser", ...conditions];
           }
         }
-        bundleContexts.set(name, bundle.graph?.resolution?.context);
+        const rootContexts = contextsOf(bundle.graph?.resolution?.context);
+        bundleContexts.set(name, rootContexts);
         for (const [env, scope] of Object.entries(bundle.graph?.environments ?? {})) {
-          bundleContexts.set(`${name}:${env}`, scope.context);
+          bundleContexts.set(
+            `${name}:${env}`,
+            scope.context === undefined ? rootContexts : contextsOf(scope.context),
+          );
         }
       }
-      const clientContext =
-        userConfig.bundles?.[userConfig.clientBundle ?? ""]?.graph?.resolution?.context;
-      const serverContext =
-        userConfig.bundles?.[userConfig.serverBundle ?? ""]?.graph?.resolution?.context;
-      if (clientContext) contextSsr.set(clientContext, false);
-      if (serverContext) contextSsr.set(serverContext, true);
+      clientContexts = new Set(
+        contextsOf(userConfig.bundles?.[userConfig.clientBundle ?? ""]?.graph?.resolution?.context),
+      );
+      serverContexts = new Set(
+        contextsOf(userConfig.bundles?.[userConfig.serverBundle ?? ""]?.graph?.resolution?.context),
+      );
       return null;
     },
     transform(moduleType, content, id, environment, bundleName) {
@@ -89,8 +112,7 @@ export function solid(options: SolidOptions = {}): JundlePlugin {
         /from\s*["'](?:solid-js["']|@solidjs\/|@jundle\/solid\/server["'])/.test(content)
           ? { register: "@jundle/solid/server" }
           : undefined;
-      const context = bundleContexts.get(environment ? `${bundleName}:${environment}` : bundleName);
-      const ssr = contextSsr.get(context ?? "");
+      const ssr = ssrFor(bundleName, environment);
       // Solid's lazy() resolves a server-rendered component's
       // client assets through the loaded module's
       // `$$moduleUrl` export (or an explicit moduleUrl

@@ -39,14 +39,21 @@ export type ResolutionConfig = {
    */
   alias?: Record<string, string | false>;
   /**
-   * The resolution context this scope belongs to, e.g. "react-server" or
-   * "react-client". The root graph's context comes from the bundle's
-   * `resolution`; an environment's from its own entry (inheriting the
-   * bundle's when absent). Directives route modules between contexts:
-   * a "use client" module imported from a server context is built in the
-   * matching client-context subgraph, and vice versa for "use server".
+   * The resolution context(s) this scope belongs to, e.g.
+   * "react-server", "react-client", or several at once
+   * (`["react-server", "vue-server"]`) when one graph serves
+   * multiple frameworks. Contexts are a set: matching is by
+   * membership/intersection, duplicates are dropped, and an
+   * empty array explicitly means no contexts. The root
+   * graph's contexts come from the bundle's `resolution`; an
+   * environment's from its own entry (inheriting the
+   * bundle's when absent). Directives route modules between
+   * contexts: a "use client" module imported from a graph
+   * sharing no context with the client bundle's root graph
+   * is built in a matching client-context subgraph, and vice
+   * versa for "use server".
    */
-  context?: string;
+  context?: string | string[];
 };
 
 export type GraphConfig = {
@@ -414,16 +421,18 @@ export type DevOptions = {
  * Input to a cross-context transform hook. `target` is the split point:
  * the real module, built in the matching-context subgraph. `exports` are
  * the real module's exports, which the generated reference must provide.
- * `fromContext` is the importing graph's context, `toContext` the
- * module's own context.
+ * `fromContext` is the importing graph's context(s), `toContext` the
+ * canonical (client/server bundle root) graph's context(s). A graph
+ * with one context reports it as a string, as before; a graph with
+ * several reports the array.
  */
 export type CrossContextTransformArgs = {
   id: string;
   target: ModuleKey;
   exports: ExportRef[];
-  /** The importing graph's context. Undefined when it has none configured. */
-  fromContext: string | undefined;
-  toContext: string;
+  /** The importing graph's context(s). Undefined when it has none. */
+  fromContext: string | string[] | undefined;
+  toContext: string | string[];
   bundleName: string;
 };
 
@@ -445,7 +454,8 @@ export type ServerModuleTransformArgs = {
     local: string | null;
     typeOnly: boolean;
   }[];
-  context: string;
+  /** The graph's context(s): a string for one, the array for several. */
+  context: string | string[];
   bundleName: string;
 };
 
