@@ -195,9 +195,7 @@ export async function remapStackText(
       mapped = null;
     }
     if (mapped) {
-      rewritten.push(
-        `${head}${mapped.source}:${mapped.line + 1}:${mapped.column + 1}${tail}`,
-      );
+      rewritten.push(`${head}${mapped.source}:${mapped.line + 1}:${mapped.column + 1}${tail}`);
     } else {
       rewritten.push(`${head}${id}:${lineText}:${columnText}${tail}`);
     }

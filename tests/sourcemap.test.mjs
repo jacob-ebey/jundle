@@ -70,10 +70,7 @@ test("remapStackText decodes ids and remaps positions, leaving other lines alone
 
 test("remapStackText decodes a known module whose position is unmapped", async () => {
   const getMap = async () => mapJson;
-  const output = await remapStackText(
-    "    at boom (worker%3A%3Asrc%2Ffoo.ts:9:1)",
-    getMap,
-  );
+  const output = await remapStackText("    at boom (worker%3A%3Asrc%2Ffoo.ts:9:1)", getMap);
   // Line 9 has no mappings: the id is decoded, the numbers stay.
   assert.equal(output, "    at boom (worker::src/foo.ts:9:1)");
 });
