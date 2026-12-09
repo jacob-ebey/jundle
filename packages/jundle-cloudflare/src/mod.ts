@@ -2528,6 +2528,38 @@ function relativePosix(fromDir: string, to: string): string {
 }
 
 /**
+ * Copy a directory tree into another, skipping files that
+ * already exist at the destination (the destination's
+ * contents — the built client files — win on name clashes).
+ * A missing source is a no-op: a configured assets directory
+ * that does not exist is already warned about in dev, and
+ * build must not crash over it.
+ */
+function copyTreeSkippingExisting(source: string, destination: string): void {
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(source, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  fs.mkdirSync(destination, { recursive: true });
+  for (const entry of entries) {
+    const from = path.join(source, entry.name);
+    const to = path.join(destination, entry.name);
+    if (entry.isDirectory()) {
+      copyTreeSkippingExisting(from, to);
+    } else if (entry.isFile()) {
+      try {
+        fs.copyFileSync(from, to, fs.constants.COPYFILE_EXCL);
+      } catch {
+        // Destination already exists: the built file wins.
+      }
+    }
+    // Symlinks and other types are not copied.
+  }
+}
+
+/**
  * Generated output `wrangler.json` per cloudflare bundle,
  * written by buildEnd into the bundle's output directory.
  * The input config is never mutated. A named environment
@@ -2622,30 +2654,49 @@ async function writeOutputConfigs(
     if (prepared.uploadSourceMaps !== undefined) {
       output.upload_source_maps = prepared.uploadSourceMaps;
     }
+    // Assets in the deployable output config. The directory
+    // is always the clientBundle output when one is known:
+    // - no assets config at all: synthesize a binding for
+    //   the clientBundle output, so deployment serves the
+    //   client assets even without any assets configuration.
+    // - assets configured: the user's configured directory,
+    //   when one was given, is copied into the clientBundle
+    //   output first (built files win on name clashes), and
+    //   the rest of the user's assets configuration is kept.
     const assets = output.assets as Record<string, unknown> | undefined;
-    if (assets?.directory) {
-      let directory: string;
-      if (options.assetsBundle === false) {
-        directory = path.resolve(prepared.configDir, assets.directory as string);
-      } else {
-        const assetsBundle =
-          options.assetsBundle ??
+    const assetsBundle =
+      options.assetsBundle === false
+        ? undefined
+        : (options.assetsBundle ??
           config.clientBundle ??
-          (result.manifest.bundles.browser ? "browser" : undefined);
-        if (assetsBundle && assetsBundle !== bundle) {
-          const assetsManifest = result.manifest.bundles[assetsBundle];
-          if (!assetsManifest) {
-            fail(
-              `assetsBundle "${assetsBundle}" for bundle "${bundle}" is not ` +
-                "a bundle in the build manifest",
-            );
-          }
-          directory = path.resolve(root, assetsManifest.outDir);
-        } else {
-          directory = path.resolve(prepared.configDir, assets.directory as string);
-        }
+          (result.manifest.bundles.browser ? "browser" : undefined));
+    let clientOutDir: string | undefined;
+    if (assetsBundle && assetsBundle !== bundle) {
+      const assetsManifest = result.manifest.bundles[assetsBundle];
+      if (!assetsManifest) {
+        fail(
+          `assetsBundle "${assetsBundle}" for bundle "${bundle}" is not ` +
+            "a bundle in the build manifest",
+        );
       }
-      output.assets = { ...assets, directory: relativePosix(outputDir, directory) };
+      clientOutDir = path.resolve(root, assetsManifest.outDir);
+    }
+    if (assets?.directory && clientOutDir) {
+      const userDirectory = path.resolve(prepared.configDir, assets.directory as string);
+      if (userDirectory !== clientOutDir) {
+        copyTreeSkippingExisting(userDirectory, clientOutDir);
+      }
+      output.assets = { ...assets, directory: relativePosix(outputDir, clientOutDir) };
+    } else if (assets?.directory) {
+      output.assets = {
+        ...assets,
+        directory: relativePosix(
+          outputDir,
+          path.resolve(prepared.configDir, assets.directory as string),
+        ),
+      };
+    } else if (!assets && clientOutDir) {
+      output.assets = { binding: "ASSETS", directory: relativePosix(outputDir, clientOutDir) };
     }
     // Rebase other path-valued fields from the input config
     // directory to the output config location.
