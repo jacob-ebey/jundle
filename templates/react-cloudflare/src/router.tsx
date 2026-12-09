@@ -33,15 +33,6 @@ const router = createRouter({
   ],
 } as const);
 
-if (import.meta.env.DEV) {
-  router.get("/.well-known/appspecific/com.chrome.devtools.json", () =>
-    Response.json({
-      root: typeof process !== "undefined" && process.cwd ? process.cwd() : "/",
-      uuid: crypto.randomUUID(),
-    }),
-  );
-}
-
 router.route("ANY", "/", async (c) => c.render(<Home />));
 router.route("ANY", "/about", async (c) => c.render(<About />));
 

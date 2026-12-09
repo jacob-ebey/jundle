@@ -42,6 +42,14 @@ export default defineConfig({
   configureServer(server) {
     return () => {
       server.use(async (request) => {
+        const url = new URL(request.url);
+        if (url.pathname === "/.well-known/appspecific/com.chrome.devtools.json") {
+          return Response.json({
+            root: process.cwd(),
+            uuid: crypto.randomUUID(),
+          });
+        }
+
         return server.runners.worker.fetch("./src/router.tsx", request);
       });
     };
