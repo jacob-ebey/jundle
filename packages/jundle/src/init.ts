@@ -53,12 +53,17 @@ export async function init(options: InitOptions): Promise<void> {
       const target = path.resolve(dir);
       assertTargetAvailable(target);
 
+      // Resolve registry versions before touching the target, so a
+      // registry failure leaves no half-scaffold blocking a retry.
+      const templateDir = path.join(repoDir, "templates", template);
+      const packageJson = await rewrittenPackageJson(templateDir, target);
+
       fs.mkdirSync(target, { recursive: true });
-      fs.cpSync(path.join(repoDir, "templates", template), target, {
+      fs.cpSync(templateDir, target, {
         recursive: true,
         filter: (source) => !EXCLUDED_NAMES.has(path.basename(source)),
       });
-      await rewritePackageJson(target);
+      fs.writeFileSync(path.join(target, "package.json"), packageJson);
 
       console.log(`\nCreated ${template} template in ${target}`);
       console.log("\nNext steps:");
@@ -167,12 +172,10 @@ function assertTargetAvailable(target: string): void {
   }
 }
 
-async function rewritePackageJson(target: string): Promise<void> {
-  const packageJsonPath = path.join(target, "package.json");
-  const packageJson = JSON.parse(fs.readFileSync(packageJsonPath, "utf8")) as Record<
-    string,
-    unknown
-  >;
+async function rewrittenPackageJson(templateDir: string, target: string): Promise<string> {
+  const packageJson = JSON.parse(
+    fs.readFileSync(path.join(templateDir, "package.json"), "utf8"),
+  ) as Record<string, unknown>;
   packageJson.name = sanitizePackageName(path.basename(target));
 
   const rewrites: { section: string; name: string }[] = [];
@@ -199,7 +202,7 @@ async function rewritePackageJson(target: string): Promise<void> {
     (packageJson[section] as Record<string, string>)[name] = `${versions.get(name)}`;
   }
 
-  fs.writeFileSync(packageJsonPath, JSON.stringify(packageJson, null, 2) + "\n");
+  return JSON.stringify(packageJson, null, 2) + "\n";
 }
 
 async function latestVersion(name: string): Promise<string> {

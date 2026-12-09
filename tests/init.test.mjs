@@ -183,4 +183,20 @@ test("init fails loudly when a package is missing from the registry", async (t) 
   ]);
   assert.equal(result.status, 1);
   assert.match(result.stderr, /Failed to fetch latest version of/);
+  // No half-scaffold: the target must not exist, so a retry can proceed.
+  assert.equal(fs.existsSync(path.join(cwd, "app")), false);
+});
+
+test("init registry failure leaves a pre-existing empty directory empty", async (t) => {
+  const { cwd, env } = await setup(t);
+  fs.mkdirSync(path.join(cwd, "app"));
+  const result = await runInit({ ...env, JUNDLE_INIT_REGISTRY: "http://127.0.0.1:1" }, cwd, [
+    "--template",
+    "alpha",
+    "--dir",
+    "app",
+  ]);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /Failed to fetch latest version of/);
+  assert.deepEqual(fs.readdirSync(path.join(cwd, "app")), []);
 });
