@@ -100,7 +100,7 @@ import {
 } from "wrangler";
 
 import { resolveAssetsRequest, serveAssetFile, type AssetsRouting } from "./assets.ts";
-import { remapStackText } from "./sourcemap.ts";
+import { SOURCE_MAP_REGISTRY, STACK_INTERCEPTOR_ID } from "./stack-interceptor.ts";
 
 export type CloudflareBundleOptions = {
   /**
@@ -1236,17 +1236,12 @@ function resolveCloudflared(): string | undefined {
  * Structured worker logs re-printed on the host console at
  * their level. Installing the handler replaces workerd's
  * own printing, so this is what surfaces `console.*` from
- * Workers in dev. Stacks in those logs are rewritten first:
- * V8 reports transformed positions against encoded module
- * urls, and the dev service's source maps turn them back
- * into readable source positions. A remap failure never
- * swallows the log: the original message is printed.
+ * Workers in dev. Stacks in those logs arrive already
+ * source-mapped: the in-isolate stack interceptor (see
+ * stack-interceptor.ts) remaps every `error.stack` at the
+ * point it is read, so the host prints the message as-is.
  */
-async function printStructuredLog(
-  service: DevModuleService,
-  generation: number,
-  log: { level: string; message: string },
-): Promise<void> {
+function printStructuredLog(log: { level: string; message: string }): void {
   const method =
     log.level === "error"
       ? console.error
@@ -1255,20 +1250,7 @@ async function printStructuredLog(
         : log.level === "debug"
           ? console.debug
           : console.log;
-  let message = log.message;
-  try {
-    message = await remapStackText(log.message, async (id) => {
-      if (!service.module(id, generation)) return null;
-      try {
-        return (await service.moduleCode(id, generation)).map ?? null;
-      } catch {
-        return null;
-      }
-    });
-  } catch {
-    message = log.message;
-  }
-  method(message);
+  method(log.message);
 }
 
 const warnedAssetsDirs = new Set<string>();
@@ -1362,7 +1344,15 @@ type SyntheticGate = {
  * and RPC methods pass through untouched.
  */
 function syntheticMain(specifier: string, hasDefault: boolean, gate: SyntheticGate): string {
-  const lines = [`export * from ${JSON.stringify(specifier)};`];
+  const lines: string[] = [];
+  if (getStackInterceptorCode() !== null) {
+    // Install the in-isolate stack interceptor before any
+    // user module evaluates, so every error.stack is
+    // source-mapped at the point it is read (the Vite
+    // module-runner approach).
+    lines.push(`import ${JSON.stringify(`/${encodeURIComponent(STACK_INTERCEPTOR_ID)}`)};`);
+  }
+  lines.push(`export * from ${JSON.stringify(specifier)};`);
   if (!hasDefault) return `${lines.join("\n")}\n`;
   lines.push(
     `import __jundle_default from ${JSON.stringify(specifier)};`,
@@ -1394,8 +1384,9 @@ function syntheticMain(specifier: string, hasDefault: boolean, gate: SyntheticGa
     // An entry-point throw would otherwise reach the host
     // with only Miniflare's proxy frame: the worker's own
     // stack is lost crossing the isolate boundary. Log it
-    // from inside the isolate first (the host remaps it to
-    // source positions), then let it propagate as before.
+    // from inside the isolate first (the stack interceptor
+    // has already remapped it to source positions), then let
+    // it propagate as before.
     `async function __jundle_callLogged(fn, args, target) {`,
     `  try {`,
     `    return await fn.apply(target, args);`,
@@ -1722,7 +1713,7 @@ async function createInstance(
       ...(inspector.enabled.size > 0 ? { inspectorPort: 0 } : {}),
       unsafeObservability: [...prepared.values()].some((p) => p.observability),
       handleStructuredLogs: (log: { level: string; message: string }) => {
-        void printStructuredLog(service, generation, log);
+        printStructuredLog(log);
       },
       ...(logRequests ? { logRequests: true, log: new Log(LogLevel.INFO) } : {}),
       ...(persist === false ? {} : { resourcePersistencePath: path.join(persist, "v3") }),
@@ -1764,6 +1755,28 @@ async function createInstance(
  * name must match the requested specifier. Serving is shallow:
  * exactly one module is transformed per fallback request.
  */
+/**
+ * The stack interceptor (stack-interceptor.ts) is served to
+ * workers as a virtual module; this is its compiled source,
+ * read from this package's own dist. Null when it cannot be
+ * read (a stale build), in which case the synthetic main
+ * omits the import and stacks stay unmapped.
+ */
+let stackInterceptorCode: string | null | undefined;
+function getStackInterceptorCode(): string | null {
+  if (stackInterceptorCode === undefined) {
+    try {
+      stackInterceptorCode = fs.readFileSync(
+        new URL("./stack-interceptor.js", import.meta.url),
+        "utf8",
+      );
+    } catch {
+      stackInterceptorCode = null;
+    }
+  }
+  return stackInterceptorCode;
+}
+
 async function serveFallbackModule(
   service: DevModuleService,
   generation: number,
@@ -1783,6 +1796,13 @@ async function serveFallbackModule(
   }
   if (id === "jundle:empty") {
     return Response.json({ name, esModule: "export {};\n" });
+  }
+  if (id === STACK_INTERCEPTOR_ID) {
+    const code = getStackInterceptorCode();
+    if (code === null) {
+      return new Response(`unknown module ${parsed.specifier}`, { status: 404 });
+    }
+    return Response.json({ name, esModule: code });
   }
   let mod = service.module(id, generation);
   if (!mod || mod.kind === "external") {
@@ -1843,6 +1863,16 @@ async function serveFallbackModule(
         .join(JSON.stringify(`/${encodeURIComponent(imp.target)}`));
     }
     if (code.map) {
+      // Register the map for the in-isolate stack
+      // interceptor: the hook looks each callsite's script
+      // up in this registry, so stacks are remapped at the
+      // point they are read. The map is embedded as a JSON
+      // string; the data: URL below is for the inspector.
+      // The registration goes before the sourceMappingURL
+      // comment so the comment stays the last line.
+      finalized +=
+        `\n;(globalThis.${SOURCE_MAP_REGISTRY} ??= new Map()).set(` +
+        `${JSON.stringify(name)}, ${JSON.stringify(code.map)});\n`;
       const encoded = Buffer.from(code.map).toString("base64");
       finalized += `\n//# sourceMappingURL=data:application/json;base64,${encoded}\n`;
     }
