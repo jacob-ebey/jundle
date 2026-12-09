@@ -2045,3 +2045,44 @@ export const msg = "hello";
     `expected a loud transform failure in console output, got:\n${logged.join("\n")}`,
   );
 });
+
+test("worker throw logs a source-mapped stack in dev", async (t) => {
+  const root = makeProject(t, {
+    "wrangler.jsonc": wranglerConfig(),
+    "src/index.js": `import { boom } from "./boom.js";\n\nexport default {\n  fetch() {\n    boom();\n    return new Response("ok");\n  },\n};\n`,
+    "src/helper.js": "export function helper() {\n  return 1;\n}\n",
+    // The throw is on source line 5; the served code has a
+    // preamble, so the transformed line differs and only a
+    // source-mapped stack points at line 5.
+    "src/boom.js": `import { helper } from "./helper.js";\n\nexport function boom() {\n  helper();\n  throw new Error("oops");\n}\n`,
+  });
+  const config = {
+    root,
+    bundles: { worker: {} },
+    plugins: [cloudflare({ bundles: { worker: { persistState: false } } })],
+  };
+  const server = await startDev(t, root, config);
+  const logged = [];
+  const originalError = console.error;
+  console.error = (...args) => {
+    logged.push(args.join(" "));
+  };
+  t.after(() => {
+    console.error = originalError;
+  });
+  // A bare entry-point throw rejects with only Miniflare's
+  // proxy frame; the synthetic main logs the worker's own
+  // stack from inside the isolate first, and the host
+  // remaps it to source positions before printing.
+  await assert.rejects(
+    server.runners.worker.fetch("./src/index.js", new Request("http://localhost/")),
+  );
+  const stack = await poll(
+    () => logged.find((line) => line.includes("src/boom.js")) ?? null,
+    10000,
+  );
+  assert.ok(stack, `expected a remapped stack in console output, got:\n${logged.join("\n")}`);
+  assert.match(stack, /at boom \(src\/boom\.js:5:/);
+  assert.doesNotMatch(stack, /worker%3A/);
+  await server.close();
+});

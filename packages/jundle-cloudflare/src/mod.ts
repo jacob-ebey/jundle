@@ -100,6 +100,7 @@ import {
 } from "wrangler";
 
 import { resolveAssetsRequest, serveAssetFile, type AssetsRouting } from "./assets.ts";
+import { remapStackText } from "./sourcemap.ts";
 
 export type CloudflareBundleOptions = {
   /**
@@ -1235,9 +1236,17 @@ function resolveCloudflared(): string | undefined {
  * Structured worker logs re-printed on the host console at
  * their level. Installing the handler replaces workerd's
  * own printing, so this is what surfaces `console.*` from
- * Workers in dev.
+ * Workers in dev. Stacks in those logs are rewritten first:
+ * V8 reports transformed positions against encoded module
+ * urls, and the dev service's source maps turn them back
+ * into readable source positions. A remap failure never
+ * swallows the log: the original message is printed.
  */
-function printStructuredLog(log: { level: string; message: string }): void {
+async function printStructuredLog(
+  service: DevModuleService,
+  generation: number,
+  log: { level: string; message: string },
+): Promise<void> {
   const method =
     log.level === "error"
       ? console.error
@@ -1246,7 +1255,20 @@ function printStructuredLog(log: { level: string; message: string }): void {
         : log.level === "debug"
           ? console.debug
           : console.log;
-  method(log.message);
+  let message = log.message;
+  try {
+    message = await remapStackText(log.message, async (id) => {
+      if (!service.module(id, generation)) return null;
+      try {
+        return (await service.moduleCode(id, generation)).map ?? null;
+      } catch {
+        return null;
+      }
+    });
+  } catch {
+    message = log.message;
+  }
+  method(message);
 }
 
 const warnedAssetsDirs = new Set<string>();
@@ -1369,6 +1391,19 @@ function syntheticMain(specifier: string, hasDefault: boolean, gate: SyntheticGa
     `  }`,
     `  for (const message of batch.messages) message.retry({ delaySeconds: 5 });`,
     `}`,
+    // An entry-point throw would otherwise reach the host
+    // with only Miniflare's proxy frame: the worker's own
+    // stack is lost crossing the isolate boundary. Log it
+    // from inside the isolate first (the host remaps it to
+    // source positions), then let it propagate as before.
+    `async function __jundle_callLogged(fn, args, target) {`,
+    `  try {`,
+    `    return await fn.apply(target, args);`,
+    `  } catch (error) {`,
+    `    console.error(error?.stack ?? String(error));`,
+    `    throw error;`,
+    `  }`,
+    `}`,
     `function __jundle_wrapObject(def) {`,
     `  return new Proxy(def, {`,
     `    get(target, prop) {`,
@@ -1377,14 +1412,15 @@ function syntheticMain(specifier: string, hasDefault: boolean, gate: SyntheticGa
     `      if (prop === "scheduled" && __jundle_gate.gateScheduled) {`,
     `        return async (...args) => {`,
     `          if ((await __jundle_isOwner("scheduled")) === false) return;`,
-    `          return value.apply(target, args);`,
+    `          return __jundle_callLogged(value, args, target);`,
     `        };`,
     `      }`,
     `      if (prop === "queue") {`,
     `        return (batch, env, ctx) =>`,
-    `          __jundle_queueGate(batch, env, () => value.call(target, batch, env, ctx));`,
+    `          __jundle_queueGate(batch, env, () =>`,
+    `            __jundle_callLogged(value, [batch, env, ctx], target));`,
     `      }`,
-    `      return value.bind(target);`,
+    `      return (...args) => __jundle_callLogged(value, args, target);`,
     `    },`,
     `  });`,
     `}`,
@@ -1393,13 +1429,18 @@ function syntheticMain(specifier: string, hasDefault: boolean, gate: SyntheticGa
     `  if (__jundle_gate.gateScheduled && typeof def.prototype.scheduled === "function") {`,
     `    Wrapped.prototype.scheduled = async function (...args) {`,
     `      if ((await __jundle_isOwner("scheduled")) === false) return;`,
-    `      return def.prototype.scheduled.apply(this, args);`,
+    `      return __jundle_callLogged(def.prototype.scheduled, args, this);`,
     `    };`,
     `  }`,
     `  if (typeof def.prototype.queue === "function") {`,
     `    Wrapped.prototype.queue = function (batch, env, ctx) {`,
     `      return __jundle_queueGate(batch, env ?? this.env, () =>`,
-    `        def.prototype.queue.call(this, batch, env, ctx));`,
+    `        __jundle_callLogged(def.prototype.queue, [batch, env, ctx], this));`,
+    `    };`,
+    `  }`,
+    `  if (typeof def.prototype.fetch === "function") {`,
+    `    Wrapped.prototype.fetch = function (...args) {`,
+    `      return __jundle_callLogged(def.prototype.fetch, args, this);`,
     `    };`,
     `  }`,
     `  return Wrapped;`,
@@ -1680,7 +1721,9 @@ async function createInstance(
       // proxy owns the configured port across generations.
       ...(inspector.enabled.size > 0 ? { inspectorPort: 0 } : {}),
       unsafeObservability: [...prepared.values()].some((p) => p.observability),
-      handleStructuredLogs: printStructuredLog,
+      handleStructuredLogs: (log: { level: string; message: string }) => {
+        void printStructuredLog(service, generation, log);
+      },
       ...(logRequests ? { logRequests: true, log: new Log(LogLevel.INFO) } : {}),
       ...(persist === false ? {} : { resourcePersistencePath: path.join(persist, "v3") }),
     } as V4MiniflareOptions),
