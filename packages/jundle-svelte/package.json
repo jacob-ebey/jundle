@@ -1,6 +1,6 @@
 {
   "name": "@jundle/svelte",
-  "version": "0.0.1-26",
+  "version": "0.0.1-27",
   "description": "Svelte component plugin for jundle",
   "keywords": [],
   "license": "MIT",
