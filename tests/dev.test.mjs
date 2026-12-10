@@ -180,6 +180,37 @@ test("HMR update is computed for a self-accepting module", async (t) => {
   assert.ok(update.updates.some((u) => u.acceptedId === client.id));
 });
 
+test("an HMR client disconnecting abruptly does not crash the dev server", async (t) => {
+  const root = makeProject(t, basicFiles);
+  const server = await dev(config(root), { port: 0 });
+  t.after(() => server.close());
+  const url = new URL(server.url);
+  // Raw TCP client: handshake on /__jundle/hmr, then reset
+  // the connection (RST) the way a reloading browser does.
+  // Without an 'error' listener on the server socket, the
+  // resulting ECONNRESET is an unhandled 'error' event and
+  // kills the process.
+  const net = await import("node:net");
+  await new Promise((resolve) => {
+    const socket = net.connect(Number(url.port), url.hostname, () => {
+      socket.write(
+        "GET /__jundle/hmr HTTP/1.1\r\n" +
+          `Host: ${url.host}\r\n` +
+          "Upgrade: websocket\r\nConnection: Upgrade\r\n" +
+          "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+      );
+    });
+    socket.on("data", (data) => {
+      if (data.toString().includes("101")) socket.resetAndDestroy();
+    });
+    socket.on("error", () => {});
+    socket.on("close", resolve);
+  });
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  const page = await fetch(`${server.url}/hello`);
+  assert.equal(page.status, 200);
+});
+
 test("dev fails loudly on a missing named export", async (t) => {
   const root = makeProject(t, {
     ...basicFiles,

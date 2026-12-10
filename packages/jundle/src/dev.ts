@@ -2588,6 +2588,16 @@ export async function dev(
     }
   });
   httpServer.on("upgrade", (req, socket) => {
+    // A client disconnecting abruptly — a page reload tears
+    // the HMR socket down with ECONNRESET — must not crash
+    // the dev server. The raw socket has no error handler
+    // by default, and an unhandled 'error' event is fatal,
+    // so attach one before anything else (it also covers a
+    // handshake write to a client that went away first).
+    socket.on("error", () => {
+      wsClients.delete(socket);
+      socket.destroy();
+    });
     if (!req.url?.startsWith("/__jundle/hmr")) {
       socket.destroy();
       return;
@@ -2845,6 +2855,7 @@ function parseWsFrames(data: Buffer): { opcode: number; payload: Buffer }[] {
 }
 
 function sendWsText(socket: any, text: string) {
+  if (socket.destroyed) return;
   const payload = Buffer.from(text);
   let header: Buffer;
   if (payload.length < 126) {

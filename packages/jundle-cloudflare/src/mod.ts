@@ -2188,6 +2188,11 @@ class CloudflareRunners {
    */
   private async startInspectorProxy(inspector: InspectorSettings): Promise<void> {
     const proxy = net.createServer((socket) => {
+      // Attach the error handler synchronously: a client
+      // disconnecting while the instance is being resolved
+      // below would otherwise emit an unhandled 'error'
+      // (ECONNRESET) and crash the dev server.
+      socket.on("error", () => socket.destroy());
       void (async () => {
         try {
           const instance = await this.instanceFor(this.service.generation, new Map(), true);
