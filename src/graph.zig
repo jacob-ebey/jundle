@@ -4819,7 +4819,37 @@ fn stripDynamicImportAttrs(tree: *ast.Tree, expr_node: NodeIndex) BuildError!voi
 
 /// Namespace re-export desugar: `export * as ns from "m"` ->
 /// `import * as ns from "m"; export { ns };` (PORT.md §2).
+/// The desugared import must not reuse a name the module
+/// already binds at the top level: `import * as X from "m";
+/// export * as X from "m";` is legal ESM (the export
+/// re-exports without binding X locally), but desugaring the
+/// export into a second `import * as X` would be a duplicate
+/// declaration. A colliding name gets a generated local
+/// instead (`export { __jundle_ns_export_N as X };`).
 fn desugarNamespaceExports(tree: *ast.Tree) BuildError!void {
+    var bound = std.StringHashMap(void).init(alloc());
+    for (bodyOf(tree)) |stmt| {
+        switch (tree.data(stmt)) {
+            .import_declaration => |decl| {
+                for (tree.extra(decl.specifiers)) |spec_node| {
+                    const local = switch (tree.data(spec_node)) {
+                        inline .import_specifier, .import_default_specifier, .import_namespace_specifier => |spec| spec.local,
+                        else => continue,
+                    };
+                    try bound.put(nodeName(tree, local), {});
+                }
+            },
+            .export_named_declaration => |decl| {
+                if (decl.declaration != .null) {
+                    for (try declaredNames(tree, decl.declaration)) |name| try bound.put(name, {});
+                }
+            },
+            .variable_declaration, .function, .class => {
+                for (try declaredNames(tree, stmt)) |name| try bound.put(name, {});
+            },
+            else => {},
+        }
+    }
     var body: std.ArrayList(NodeIndex) = .empty;
     var changed = false;
     var counter: usize = 0;
@@ -4837,13 +4867,16 @@ fn desugarNamespaceExports(tree: *ast.Tree) BuildError!void {
         }
         changed = true;
         const exported_name = nodeName(tree, decl.exported);
-        const local = if (isIdentifier(exported_name))
+        const local = if (isIdentifier(exported_name) and !bound.contains(exported_name))
             exported_name
         else blk: {
-            const generated = try std.fmt.allocPrint(alloc(), "__jundle_ns_export_{d}", .{counter});
-            counter += 1;
-            break :blk generated;
+            while (true) {
+                const generated = try std.fmt.allocPrint(alloc(), "__jundle_ns_export_{d}", .{counter});
+                counter += 1;
+                if (!bound.contains(generated)) break :blk generated;
+            }
         };
+        try bound.put(local, {});
         const span = tree.span(stmt);
         const namespace_spec = try tree.addNode(.{ .import_namespace_specifier = .{
             .local = try tree.addNode(.{ .binding_identifier = .{

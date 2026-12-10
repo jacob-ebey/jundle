@@ -70,6 +70,33 @@ test("dev serves modules individually and dispatches to the node runner", async 
   assert.ok(!code.includes("modulepreload"), "no preloads in dev");
 });
 
+test("a namespace re-export sharing a name with an import does not duplicate the binding", async (t) => {
+  // `import * as X from "./x.js"; export * as X from "./x.js";`
+  // is legal ESM (the export re-exports without binding X
+  // locally), but desugaring the export into a second
+  // `import * as X` would be a duplicate declaration and
+  // fail at parse time in the runtime. The desugared import
+  // must get a generated local instead.
+  const root = makeProject(t, {
+    "src/x.js": "export const thing = 42;\n",
+    "src/mod.js":
+      'import * as X from "./x.js";\n' +
+      'export * as X from "./x.js";\n' +
+      "export const value = X.thing;\n",
+    "src/server.js":
+      'import { value } from "./mod.js";\n' +
+      "export default { fetch() { return new Response(`value=${value}`); } };\n",
+    "src/client.js": 'console.log("client");\n',
+  });
+  const server = await dev(config(root), { port: 0 });
+  t.after(() => server.close());
+  const page = await fetch(`${server.url}/`);
+  assert.equal(await page.text(), "value=42");
+  const code = await (await fetch(`${server.url}/@node/src/mod.js`)).text();
+  assert.equal((code.match(/import \* as X from/g) ?? []).length, 1);
+  assert.match(code, /export \{ __jundle_ns_export_0 as X \}/);
+});
+
 test("configureServer before handlers run before internal serving, after handlers last", async (t) => {
   const root = makeProject(t, basicFiles);
   const order = [];
