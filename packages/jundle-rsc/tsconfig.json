@@ -3,7 +3,7 @@
   "include": ["./src"],
   "compilerOptions": {
     "lib": ["DOM", "DOM.Iterable", "ES2024"],
-    "types": ["navigation-api-types", "node"],
+    "types": ["jundle/types", "navigation-api-types", "node"],
     "jsx": "react-jsx",
     "declaration": true,
     "declarationMap": true,
