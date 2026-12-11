@@ -1,6 +1,6 @@
 {
   "name": "@jundle/cloudflare",
-  "version": "0.0.1-28",
+  "version": "0.0.1-29",
   "description": "Cloudflare Workers runner plugin for jundle",
   "keywords": [],
   "license": "MIT",
