@@ -572,6 +572,67 @@ test("assets imports give dev entry data and invalidate on edit", async (t) => {
   );
 });
 
+test("a source edit that changes generated CSS bumps the stylesheet version in the hint", async (t) => {
+  // Arrange: the stylesheet's generated content is derived
+  // from a source module's class names (the Tailwind
+  // candidate-scanning shape): the CSS file itself never
+  // changes, so its version only moves if invalidation
+  // retransforms the CSS module. The server renders the
+  // stylesheet URL from assets data (the hint a server
+  // entry passes to preinit); unversioned, the client
+  // dedupes it against the existing link and never
+  // re-fetches the CSS the edit changed.
+  const scanCss = {
+    name: "test:scan-css",
+    watchChange() {},
+    transform(moduleType, content, id) {
+      if (moduleType !== "css" || typeof content !== "string") return null;
+      if (!content.includes("@scan")) return null;
+      const source = fs.readFileSync(path.join(path.dirname(id), "component.js"), "utf8");
+      const classes = [...source.matchAll(/className = "([^"]+)"/g)].flatMap((m) =>
+        m[1].split(/\s+/),
+      );
+      return {
+        content: classes.map((c) => `.${c} { color: red; }`).join("\n") + "\n",
+        moduleType: "css",
+      };
+    },
+  };
+  const root = makeProject(t, {
+    "src/server.js":
+      'import styles from "./styles.css" with { type: "assets" };\n' +
+      'import { className } from "./component.js";\n' +
+      "export default { fetch() { return Response.json({ styles, className }); } };\n",
+    "src/client.js": 'console.log("client");\n',
+    "src/component.js": 'export const className = "alpha";\n',
+    "src/styles.css": "@scan;\n",
+  });
+  const server = await dev(
+    config(root, { plugins: [nodeRunner({ bundles: ["node"] }), scanCss] }),
+    {
+      port: 0,
+    },
+  );
+  t.after(() => server.close());
+
+  const before = await (await fetch(`${server.url}/`)).json();
+  const hrefBefore = before.styles.styles[0].href;
+  assert.match(hrefBefore, /^\/@browser\/src\/styles\.css\?v=\d+$/, "hint is versioned");
+  assert.match(await (await fetch(`${server.url}${hrefBefore}`)).text(), /\.alpha/);
+
+  // Act: a source edit adds a class; the CSS file is untouched.
+  fs.writeFileSync(path.join(root, "src/component.js"), 'export const className = "alpha beta";\n');
+  await server.service.invalidate([path.join(root, "src/component.js")]);
+
+  // Assert: the hint names a new version and the served CSS
+  // has the new rule, so the client re-fetches instead of
+  // deduping against the stale link.
+  const after = await (await fetch(`${server.url}/`)).json();
+  const hrefAfter = after.styles.styles[0].href;
+  assert.notEqual(hrefAfter, hrefBefore, "stylesheet version bumped");
+  assert.match(await (await fetch(`${server.url}${hrefAfter}`)).text(), /\.beta/);
+});
+
 test("a module can self-import its own assets in dev", async (t) => {
   // Arrange: the client entry self-imports; the server
   // self-imports in its own bundle and imports the

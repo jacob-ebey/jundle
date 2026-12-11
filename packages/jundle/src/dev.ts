@@ -726,9 +726,12 @@ export class ModuleService implements DevModuleService {
     return `${urlPath}?${params.join("&")}`;
   }
 
-  /** Browser URL for a CSS module's stylesheet text. No
-   * version by default (stable, ETag-revalidated); HMR
-   * passes the new version to bust the link. */
+  /** Browser URL for a CSS module's stylesheet text. The
+   * version, when passed, busts the client's stylesheet
+   * link: HMR updates and the finalized stylesheet hints
+   * pass the module's current version so a reload that
+   * changed the generated CSS re-fetches it instead of
+   * deduping against the existing link. */
   cssUrl(id: string, version?: number, generationId?: number): string {
     const generation = this.generationById(generationId);
     const urlPath = this.modulePath(id, generation);
@@ -1521,8 +1524,14 @@ export class ModuleService implements DevModuleService {
       (_match, id: string, suffix: string | undefined) =>
         JSON.stringify(`${this.moduleUrl(id, generation.id)}${suffix ?? ""}`),
     );
+    // The stylesheet URL carries the CSS module's current
+    // version, like the module URLs above: after a server
+    // reload the flight payload's stylesheet hint must name
+    // the new version or React's preinit dedupes against the
+    // existing <link> and the browser never re-fetches the
+    // CSS the edit changed.
     out = out.replace(/"__JUNDLE_DEV_CSS__:([^"]+)"/g, (_match, id: string) =>
-      JSON.stringify(this.cssUrl(id, undefined, generation.id)),
+      JSON.stringify(this.cssUrl(id, this.version(id), generation.id)),
     );
     // A url asset token names only the source; the asset's
     // bundle is the url:<bundle> variant of the synthetic
@@ -1690,13 +1699,24 @@ export class ModuleService implements DevModuleService {
           // manifests referencing it, and server entries
           // whose asset hints name it. Walk that frontier
           // instead of retransforming every closure-
-          // sensitive module in the graph.
+          // sensitive module in the graph. CSS modules join
+          // the queue unconditionally: a plugin-transformed
+          // stylesheet (Tailwind candidate scanning) derives
+          // its content from other files, so a source edit
+          // can change the generated CSS while the CSS file
+          // itself is untouched — retransforming it is what
+          // bumps its version before the update broadcasts,
+          // so the versioned stylesheet hint the client
+          // refetches names the new CSS.
           const queue = [
             ...[...previous.modules.values()].filter(
               (mod) => mod.loaded && mod.kind !== "external" && changedFiles.has(mod.file),
             ),
             ...[...previous.modules.values()].filter(
               (mod) => mod.loaded && mod.kind !== "external" && derivedCss(mod),
+            ),
+            ...[...previous.modules.values()].filter(
+              (mod) => mod.loaded && mod.kind !== "external" && mod.css,
             ),
           ];
           const processed = new Set<string>();
@@ -1707,6 +1727,7 @@ export class ModuleService implements DevModuleService {
             const report =
               changedFiles.has(mod.file) ||
               derivedCss(mod) ||
+              mod.css ||
               mod.serverEntry ||
               mod.client ||
               mod.file === "jundle:ssr-manifest" ||
@@ -1763,7 +1784,10 @@ export class ModuleService implements DevModuleService {
               mod.client ||
               mod.file === "jundle:ssr-manifest" ||
               mod.file === "jundle:server-functions-manifest";
-            if (!fileChanged && !closureSensitive && !derivedCss(mod)) continue;
+            // CSS modules retransform too (see the structural
+            // path): their generated content can depend on
+            // scanned sources, not just their own file.
+            if (!fileChanged && !closureSensitive && !derivedCss(mod) && !mod.css) continue;
             await retransform(mod, true);
           }
         }
@@ -2424,7 +2448,7 @@ export async function dev(
             // pathname is this CSS module's dev URL (the
             // same match HMR updates use). Collapse any
             // duplicates already present to the first link.
-            const cssUrl = service.cssUrl(id, undefined, pin.generation);
+            const cssUrl = service.cssUrl(id, service.version(id), pin.generation);
             body +=
               `\nconst __jundle_css_url = ${JSON.stringify(cssUrl)};\n` +
               `const __jundle_links = [...document.querySelectorAll('link[rel="stylesheet"]')].filter((link) => ` +
