@@ -8,6 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 
 import { cloudflare } from "../packages/jundle-cloudflare/dist/node/mod.js";
 import { build, dev, watch } from "../packages/jundle/dist/node/mod.js";
@@ -226,6 +227,105 @@ test("cloudflare runner dispatches fetch with bindings, DO, queue, and assets bi
   );
   setTimeout(() => abort.abort(), 100);
   await assert.rejects(slow, /abort/i);
+});
+
+test("cloudflare runner returns a Remix action redirect instead of following it", async (t) => {
+  // The Remix v3 router lives in the remix template's
+  // node_modules; link it into the scratch project so the worker
+  // entry can import `remix/router` like a real app does.
+  const remixPath = fileURLToPath(
+    new URL("../templates/remix/node_modules/remix", import.meta.url),
+  );
+  assert.ok(fs.existsSync(remixPath), "remix template dependency is installed");
+  const root = makeProject(t, {
+    "wrangler.jsonc": wranglerConfig({ main: "src/router.js" }),
+    "src/router.js": `
+import { createController, createRouter } from "remix/router";
+import { form, route } from "remix/routes";
+
+const routes = {
+  ...form("/submit"),
+  ...route({ redir: "/redir", redirAbs: "/redir-abs", redirDead: "/redir-dead" }),
+};
+
+const controller = createController(routes, {
+  actions: {
+    index() {
+      return new Response("submit form");
+    },
+    async action(context) {
+      const formData = await context.request.formData();
+      return Response.json({ name: formData.get("name") });
+    },
+    async redir() {
+      return new Response(null, { status: 303, headers: { Location: "/submit" } });
+    },
+    async redirAbs(context) {
+      const url = new URL(context.request.url);
+      return new Response(null, {
+        status: 303,
+        headers: { Location: url.origin + "/submit" },
+      });
+    },
+    async redirDead() {
+      return new Response(null, {
+        status: 303,
+        headers: { Location: "http://localhost:9/nowhere" },
+      });
+    },
+  },
+});
+
+const router = createRouter();
+router.map(routes, controller);
+export default router;
+`,
+  });
+  fs.mkdirSync(path.join(root, "node_modules"), { recursive: true });
+  fs.symlinkSync(remixPath, path.join(root, "node_modules", "remix"), "dir");
+  const server = await startDev(t, root, {
+    root,
+    bundles: { worker: {} },
+    plugins: [cloudflare({ bundles: { worker: true } })],
+    configureServer(server) {
+      return () => {
+        server.use(async (request) => server.runners.worker.fetch("./src/router.js", request));
+      };
+    },
+  });
+
+  const post = (pathname, body) =>
+    fetch(`${server.url}${pathname}`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body,
+      redirect: "manual",
+    });
+
+  // Control: the form action itself works through the router.
+  const submit = await post("/submit", "name=jacob&note=hello");
+  assert.equal(submit.status, 200);
+  assert.deepEqual(await submit.json(), { name: "jacob" });
+
+  // A relative redirect flows back untouched instead of being
+  // followed against workerd's internal origin (which used to
+  // return the redirected-to page with a 200).
+  const rel = await post("/redir", "name=jacob");
+  assert.equal(rel.status, 303);
+  assert.equal(rel.headers.get("location"), "/submit");
+  assert.equal(await rel.text(), "");
+
+  // An absolute redirect to a live URL flows back too.
+  const abs = await post("/redir-abs", "name=jacob");
+  assert.equal(abs.status, 303);
+  assert.equal(abs.headers.get("location"), `${server.url}/submit`);
+
+  // An absolute redirect to a dead URL must not fail with
+  // `fetch failed`: the redirect is the response, and following
+  // it is the caller's job.
+  const dead = await post("/redir-dead", "name=jacob");
+  assert.equal(dead.status, 303);
+  assert.equal(dead.headers.get("location"), "http://localhost:9/nowhere");
 });
 
 test("service bindings between two bundles stay local in one Miniflare instance", async (t) => {

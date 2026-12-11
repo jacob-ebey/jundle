@@ -2462,7 +2462,21 @@ class CloudflareRunners {
           const worker = (await instance.miniflare.getWorker(workerName)) as unknown as {
             fetch(request: Request): Promise<Response>;
           };
-          return worker.fetch(request);
+          // Miniflare's dispatch fetch follows redirects by default,
+          // so a worker redirect is followed inside the proxy
+          // transport: relative Locations resolve against workerd's
+          // internal origin (the caller sees a 200 for the
+          // redirected-to page instead of the redirect) and absolute
+          // Locations trigger a real network fetch (which fails with
+          // a cryptic `fetch failed` when the target is unreachable
+          // — the classic Remix action-redirect shape). Dispatch
+          // with `redirect: "manual"` so the worker's redirect flows
+          // back to the caller untouched; the ultimate client follows
+          // it against the dev server's URL, which is the origin the
+          // Location was written against.
+          const proxied =
+            request.redirect === "manual" ? request : new Request(request, { redirect: "manual" });
+          return worker.fetch(proxied);
         }),
       scheduled: async (entry: string | EntryConfig, options: CloudflareScheduledOptions = {}) => {
         let result: { outcome: string; noRetry: boolean } | undefined;
