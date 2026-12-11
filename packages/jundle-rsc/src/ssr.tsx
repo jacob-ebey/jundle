@@ -30,6 +30,9 @@ export async function renderHtml(
   function Component() {
     payloadPromise ??= Promise.resolve(createFromReadableStream<Payload>(streamA));
     const payload = use(payloadPromise);
+    if (!("root" in payload)) {
+      throw new Error("Invalid render payload");
+    }
     return payload.root;
   }
 

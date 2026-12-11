@@ -26,7 +26,6 @@ export async function hydrate({
 }: Omit<HydrationOptions, "formState"> & {
   callServer?: CallServerFunction;
 } = {}): Promise<Hydrated> {
-  let id = 0;
   let setPayloadPromise: React.Dispatch<React.SetStateAction<Promise<Payload>>>;
 
   setCallServer(
@@ -52,8 +51,15 @@ export async function hydrate({
 
         const payload = await payloadPromise;
 
-        if (hydrated.endAsyncTask(task)) {
+        if (hydrated.endAsyncTask(task) && "root" in payload) {
           startTransition(() => setPayloadPromise(payloadPromise));
+        }
+        if ("redirect" in payload) {
+          if (window.navigation) {
+            window.navigation.navigate(payload.redirect.location);
+          } else {
+            location.href = payload.redirect.location;
+          }
         }
 
         return payload.action;
@@ -66,6 +72,9 @@ export async function hydrate({
     setPayloadPromise = setPayloadPromise_;
 
     const payload = use(payloadPromise);
+    if (!("root" in payload)) {
+      throw new Error("Invalid render payload");
+    }
     return payload.root;
   }
 
@@ -96,7 +105,7 @@ export async function hydrate({
       return canCommit;
     },
     get id() {
-      return id;
+      return taskId;
     },
     root,
     setPayloadPromise(payload) {
