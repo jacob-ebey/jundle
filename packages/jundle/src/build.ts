@@ -31,8 +31,12 @@ const require = createRequire(import.meta.url);
  * Locate the native core binary: the per-target optional dependency
  * (@jundle/<platform>-<arch>, installed only when os/cpu match),
  * falling back to a local zig build for development.
+ * JUNDLE_CORE_BIN overrides the location outright (a locally
+ * built core, or a stand-in in tests).
  */
 function binaryPath(): string {
+  const override = process.env.JUNDLE_CORE_BIN;
+  if (override) return override;
   const target = `${process.platform}-${process.arch}`;
   const exe = process.platform === "win32" ? "jundle.exe" : "jundle";
   try {
@@ -612,21 +616,52 @@ export class CoreSession {
   private transformCache: Map<string, TransformCacheEntry>;
   private cacheTransforms = false;
   private closed = false;
+  /** Tail of the core's stderr, for error messages: the
+   * core's own diagnostic (a panic, a failed assertion)
+   * goes there, and the exit event alone says only that
+   * it died — with a null code when a signal killed it. */
+  private stderrTail = "";
+  /** Set when the core child dies or fails to spawn: later
+   * requests fail with it immediately instead of hanging
+   * on a stdin nobody reads. */
+  private dead: Error | null = null;
   /** Absolute dependency files declared by transforms, for watching. */
   readonly transformDependencies: Set<string>;
 
   constructor(shared?: CoreSessionShared) {
     this.transformCache = shared?.transformCache ?? new Map();
     this.transformDependencies = shared?.transformDependencies ?? new Set();
-    this.child = spawn(binaryPath(), [], { stdio: ["pipe", "pipe", "inherit"] });
-    this.child.on("error", (error) => this.failPending(error));
-    this.child.on("close", (code) => {
+    this.child = spawn(binaryPath(), [], { stdio: ["pipe", "pipe", "pipe"] });
+    this.child.on("error", (error) => {
+      const tail = this.stderrTail.trim();
+      if (tail && !error.message.includes(tail)) error.message += `\n${tail}`;
+      this.dead ??= error;
+      this.failPending(error);
+    });
+    this.child.on("close", (code, signal) => {
       if (!this.closed) {
-        this.failPending(new Error(`jundle core exited with code ${code}`));
+        const error = this.childError(
+          signal ? `jundle core was killed by ${signal}` : `jundle core exited with code ${code}`,
+        );
+        this.dead ??= error;
+        this.failPending(error);
       }
     });
     this.child.stdin!.on("error", () => {});
     this.child.stdout!.on("data", (chunk: Buffer) => this.onData(chunk));
+    this.child.stderr!.on("data", (chunk: Buffer) => {
+      // Forward live (the previous inherit behavior) and
+      // keep the tail for the error message.
+      process.stderr.write(chunk);
+      this.stderrTail = (this.stderrTail + chunk.toString()).slice(-4096);
+    });
+  }
+
+  /** An error from the core child, with its stderr tail
+   * attached when there is one. */
+  private childError(message: string): Error {
+    const tail = this.stderrTail.trim();
+    return new Error(tail ? `${message}\n${tail}` : message);
   }
 
   private failPending(error: Error) {
@@ -702,6 +737,7 @@ export class CoreSession {
   }
 
   private request(tag: string, payload: string): Promise<Buffer> {
+    if (this.dead) return Promise.reject(this.dead);
     return new Promise<Buffer>((resolve, reject) => {
       this.pending = { resolve, reject };
       this.child.stdin!.write(encodeFrame(tag, [payload]));
@@ -873,7 +909,8 @@ export class CoreSession {
         break;
       }
       case "E": {
-        this.failPending(new Error(field(0) || "jundle build failed"));
+        const message = field(0);
+        this.failPending(message ? new Error(message) : this.childError("jundle build failed"));
         break;
       }
       default:

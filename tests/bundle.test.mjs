@@ -2716,3 +2716,87 @@ test("transformClientModuleForServerGraph first non-null result wins", async (t)
   assert.equal(entry.out, "first");
   assert.deepEqual(calls, ["p1"]);
 });
+
+test("a core child killed by a signal rejects with the signal and its stderr", async (t) => {
+  // Arrange: a stand-in core that reports a diagnostic on
+  // stderr, then dies by signal once a request is in flight.
+  // The exit event's code is null for a signal kill; the
+  // error must name the signal and carry the diagnostic
+  // instead of "exited with code null".
+  const root = makeProject(t, { "src/index.js": "export const x = 1;\n" });
+  const fake = path.join(root, "fake-core.mjs");
+  fs.writeFileSync(
+    fake,
+    "#!/usr/bin/env node\n" +
+      "process.stdin.once('data', () => {\n" +
+      "  console.error('fake core: simulated panic diagnostic');\n" +
+      "  process.kill(process.pid, 'SIGKILL');\n" +
+      "});\n",
+  );
+  fs.chmodSync(fake, 0o755);
+  const previous = process.env.JUNDLE_CORE_BIN;
+  process.env.JUNDLE_CORE_BIN = fake;
+  t.after(() => {
+    if (previous === undefined) delete process.env.JUNDLE_CORE_BIN;
+    else process.env.JUNDLE_CORE_BIN = previous;
+  });
+
+  // Act / Assert.
+  await assert.rejects(buildMain(root), (error) => {
+    assert.match(error.message, /killed by SIGKILL/);
+    assert.match(error.message, /simulated panic diagnostic/);
+    assert.doesNotMatch(error.message, /code null/);
+    return true;
+  });
+});
+
+test("a core child exiting non-zero rejects with the code and its stderr", async (t) => {
+  const root = makeProject(t, { "src/index.js": "export const x = 1;\n" });
+  const fake = path.join(root, "fake-core.mjs");
+  fs.writeFileSync(
+    fake,
+    "#!/usr/bin/env node\n" +
+      "process.stdin.once('data', () => {\n" +
+      "  console.error('fake core: could not load the graph');\n" +
+      "  process.exit(3);\n" +
+      "});\n",
+  );
+  fs.chmodSync(fake, 0o755);
+  const previous = process.env.JUNDLE_CORE_BIN;
+  process.env.JUNDLE_CORE_BIN = fake;
+  t.after(() => {
+    if (previous === undefined) delete process.env.JUNDLE_CORE_BIN;
+    else process.env.JUNDLE_CORE_BIN = previous;
+  });
+
+  await assert.rejects(buildMain(root), (error) => {
+    assert.match(error.message, /exited with code 3/);
+    assert.match(error.message, /could not load the graph/);
+    return true;
+  });
+});
+
+test("a core child dead on arrival rejects instead of hanging", { timeout: 15000 }, async (t) => {
+  // Arrange: the stand-in dies before any request is made.
+  const root = makeProject(t, { "src/index.js": "export const x = 1;\n" });
+  const fake = path.join(root, "fake-core.mjs");
+  fs.writeFileSync(
+    fake,
+    "#!/usr/bin/env node\n" +
+      "console.error('fake core: died immediately');\n" +
+      "process.exit(1);\n",
+  );
+  fs.chmodSync(fake, 0o755);
+  const previous = process.env.JUNDLE_CORE_BIN;
+  process.env.JUNDLE_CORE_BIN = fake;
+  t.after(() => {
+    if (previous === undefined) delete process.env.JUNDLE_CORE_BIN;
+    else process.env.JUNDLE_CORE_BIN = previous;
+  });
+
+  await assert.rejects(buildMain(root), (error) => {
+    assert.match(error.message, /exited with code 1/);
+    assert.match(error.message, /died immediately/);
+    return true;
+  });
+});
