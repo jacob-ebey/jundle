@@ -15,6 +15,10 @@
       "types": "./dist/rsc.d.ts",
       "default": "./dist/rsc.js"
     },
+    "./actions": {
+      "types": "./dist/actions.d.ts",
+      "default": "./dist/actions.js"
+    },
     "./error-boundary": {
       "types": "./dist/error-boundary.d.ts",
       "default": "./dist/error-boundary.js"

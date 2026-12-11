@@ -2,7 +2,8 @@ import type {} from "hono";
 import { createMiddleware } from "hono/factory";
 import type { ReactFormState } from "react-dom/client";
 
-import { callAction, renderLocation, type CallActionResult } from "./rsc.tsx";
+import { callAction, type CallActionResult } from "./actions.tsx";
+import { renderLocation } from "./rsc.tsx";
 
 declare module "hono" {
   interface ContextRenderer {

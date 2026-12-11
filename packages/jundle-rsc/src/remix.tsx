@@ -2,7 +2,8 @@ import type { ReactFormState } from "react-dom/client";
 import { Renderer, renderWith } from "remix/middleware/render";
 import { createContextKey, type Middleware } from "remix/router";
 
-import { callAction, renderLocation, type CallActionResult } from "./rsc.tsx";
+import { callAction, type CallActionResult } from "./actions.tsx";
+import { renderLocation } from "./rsc.tsx";
 
 export type ReactSecurityPolicy = { csp: string; nonce: string };
 
@@ -19,6 +20,7 @@ export function reactActions(): Middleware {
   return async (c, next) => {
     if (c.request.method === "POST") {
       const callActionResult = await callAction(c.request);
+
       if (typeof callActionResult !== "undefined") {
         c.set(CallActionResult, callActionResult);
       }
