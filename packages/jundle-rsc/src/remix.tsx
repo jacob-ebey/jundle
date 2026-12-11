@@ -11,7 +11,7 @@ export interface ContextKey<value> {
   defaultValue?: value;
 }
 
-const CallActionResult = createContextKey<CallActionResult | undefined>();
+const CallActionResult = createContextKey<CallActionResult | undefined>(undefined);
 export const ReactSecurityPolicy: ContextKey<ReactSecurityPolicy> =
   createContextKey<ReactSecurityPolicy>();
 
@@ -19,7 +19,9 @@ export function reactActions(): Middleware {
   return async (c, next) => {
     if (c.request.method === "POST") {
       const callActionResult = await callAction(c.request);
-      c.set(CallActionResult, callActionResult);
+      if (typeof callActionResult !== "undefined") {
+        c.set(CallActionResult, callActionResult);
+      }
     }
     return next();
   };
