@@ -24,6 +24,7 @@ export function renderHtml(
     headers,
     nonce,
     signal,
+    status,
     temporaryReferences,
   }: {
     action?: Promise<unknown>;
@@ -31,6 +32,7 @@ export function renderHtml(
     headers?: HeadersInit;
     nonce?: string;
     signal?: AbortSignal;
+    status?: number;
     temporaryReferences?: unknown;
   } = {},
 ) {
@@ -50,6 +52,7 @@ export function renderHtml(
     headers,
     nonce,
     signal,
+    status,
   });
 }
 
@@ -102,10 +105,11 @@ export async function renderLocation(
   }
 
   if (redirect) {
+    const responseHeaders = new Headers(headers);
+    responseHeaders.set("Location", redirect.location);
+
     return new Response("", {
-      headers: {
-        Location: redirect.location,
-      },
+      headers: responseHeaders,
       status: redirect.status,
     });
   }
@@ -115,5 +119,6 @@ export async function renderLocation(
     headers,
     nonce,
     signal: request.signal,
+    status,
   });
 }
