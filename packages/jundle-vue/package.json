@@ -1,6 +1,6 @@
 {
   "name": "@jundle/vue",
-  "version": "0.0.1-31",
+  "version": "0.0.1-32",
   "description": "Vue single-file component plugin for jundle",
   "keywords": [],
   "license": "MIT",
