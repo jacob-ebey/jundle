@@ -10497,20 +10497,72 @@ fn assignChunkNames(chunk_index: usize) BuildError!void {
     // for a module imported by most of the chunk (react).
     // Node-indexed arrays, not hash maps: this loop touches
     // every import edge in the chunk on one thread.
+    //
+    // A named import also registers the importer against the
+    // module defining the binding, not just the module it is
+    // imported from: through a re-export chain (a barrel), the
+    // aliasing module is not a direct importer of the definer,
+    // and a nested binding there can shadow the wide name at
+    // the alias's use sites (`import { shift as floatingShift }`
+    // used inside a function with its own `shift` parameter).
+    // Resolution mirrors phase 2's aliasing, prepared in
+    // parallel and merged in chunk order below.
+    const parallel_prep = chunks.items.len == 1 and chunk.modules.len > 64;
     const importers_of = try alloc().alloc(std.ArrayList(usize), nodes.items.len);
     @memset(importers_of, .empty);
     const in_chunk_flags = try alloc().alloc(bool, nodes.items.len);
     @memset(in_chunk_flags, false);
     for (chunk.modules) |index| in_chunk_flags[index] = true;
+    const alias_targets = try alloc().alloc([]const usize, chunk.modules.len);
+    {
+        const Ctx = struct {
+            modules: []const usize,
+            in_chunk_flags: []const bool,
+            slots: [][]const usize,
+            fn run(ctx: @This(), slot: usize) BuildError!void {
+                const index = ctx.modules[slot];
+                var targets: std.ArrayList(usize) = .empty;
+                for (modulePtr(index).?.imports) |ref| {
+                    if (ref.kind != .static) continue;
+                    const target = followReference(ref.target);
+                    if (!ctx.in_chunk_flags[target]) continue;
+                    for (ref.bindings) |binding| {
+                        if (binding.type_only) continue;
+                        if (std.mem.eql(u8, binding.imported, "*")) continue;
+                        const resolved = (try resolveExport(target, binding.imported)) orelse continue;
+                        if (resolved.node == target) continue;
+                        if (!ctx.in_chunk_flags[resolved.node]) continue;
+                        try targets.append(alloc(), resolved.node);
+                    }
+                }
+                ctx.slots[slot] = targets.items;
+            }
+        };
+        const ctx = Ctx{
+            .modules = chunk.modules,
+            .in_chunk_flags = in_chunk_flags,
+            .slots = alias_targets,
+        };
+        if (parallel_prep) {
+            try parallelFor(chunk.modules.len, ctx, Ctx.run);
+        } else {
+            for (0..chunk.modules.len) |slot| try Ctx.run(ctx, slot);
+        }
+    }
     const target_marks = try alloc().alloc(u32, nodes.items.len);
     @memset(target_marks, 0);
     var target_generation: u32 = 0;
-    for (chunk.modules) |index| {
+    for (chunk.modules, alias_targets) |index, extra_targets| {
         target_generation += 1;
         for (modulePtr(index).?.imports) |ref| {
             if (ref.kind != .static) continue;
             const target = followReference(ref.target);
             if (!in_chunk_flags[target]) continue;
+            if (target_marks[target] == target_generation) continue;
+            target_marks[target] = target_generation;
+            try importers_of[target].append(alloc(), index);
+        }
+        for (extra_targets) |target| {
             if (target_marks[target] == target_generation) continue;
             target_marks[target] = target_generation;
             try importers_of[target].append(alloc(), index);
@@ -10522,7 +10574,6 @@ fn assignChunkNames(chunk_index: usize) BuildError!void {
     // claim application stays sequential in chunk order, so
     // assigned names are identical regardless of scheduling.
     const ClaimReq = struct { symbol: SymbolId, original: []const u8 };
-    const parallel_prep = chunks.items.len == 1 and chunk.modules.len > 64;
 
     // 1. Export bindings, then expression defaults.
     {

@@ -2800,3 +2800,24 @@ test("a core child dead on arrival rejects instead of hanging", { timeout: 15000
     return true;
   });
 });
+
+test("a binding aliased through a re-export chain avoids names shadowed in the aliaser", async (t) => {
+  // Arrange: the defining module is reached through a barrel,
+  // so the aliasing module is not a direct importer of the
+  // definer. Its nested `shift` parameter would shadow the
+  // bare wide name at the alias's use site; the claim must
+  // take a suffixed name instead of failing the build.
+  const root = makeProject(t, {
+    "src/shift.js": 'export function shift() { return "shift"; }\n',
+    "src/barrel.js": 'export { shift } from "./shift.js";\n',
+    "src/index.js":
+      'import { shift as floatingShift } from "./barrel.js";\n' +
+      "export function use(shift) { return floatingShift() + shift; }\n",
+  });
+
+  // Act / Assert: builds, and the alias still reads the
+  // imported binding, not the parameter.
+  const result = await buildMain(root);
+  const entry = await importEntry(root, result);
+  assert.equal(entry.use("x"), "shiftx");
+});
