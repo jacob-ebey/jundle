@@ -1032,6 +1032,30 @@ var dev_loaded: bool = false;
 /// (placeholder/token expansion, type stripping), so each
 /// module emits once per dev graph epoch.
 var dev_emitted: std.StringHashMap([]const u8) = undefined;
+/// Profile-gated dev retention accounting: bytes of emitted
+/// module JSON retained in dev_emitted, and bytes/calls of
+/// devGraphJson serializations (each retained in the bump
+/// arena for the generation's lifetime).
+var dev_stat_emitted_bytes: u64 = 0;
+var dev_stat_graph_bytes: u64 = 0;
+var dev_stat_graph_calls: u64 = 0;
+/// Dev graph delta tracking: module indices whose host-facing
+/// metadata changed since the last graph serialization, plus
+/// how much of the append-only asset/glob/reference lists the
+/// host has already been sent. devLoad sends the full graph;
+/// every later response sends only the delta. Sending the
+/// full graph with every module made retention and host
+/// parse/merge work quadratic in graph size (each emitted
+/// module retained a full graph copy in dev_emitted).
+var dev_dirty: std.AutoHashMap(usize, void) = undefined;
+var dev_sent_url_assets: usize = 0;
+var dev_sent_glob_dirs: usize = 0;
+var dev_sent_references: std.AutoHashMap(u64, u64) = undefined;
+
+fn markDevDirty(index: usize) void {
+    if (!dev_shallow) return;
+    dev_dirty.put(index, {}) catch {};
+}
 
 var nodes: std.ArrayList(Node) = .empty;
 var node_by_key: std.StringHashMap(usize) = undefined;
@@ -1339,6 +1363,7 @@ fn getOrCreateNodeVariant(
         } },
     });
     try node_by_key.put(key, index);
+    markDevDirty(index);
     return index;
 }
 
@@ -1417,6 +1442,7 @@ fn markReference(index: usize, target: usize) BuildError!void {
     const module = modulePtr(index) orelse
         return fail("Module {s} is not a module node", .{nodes.items[index].key});
     module.reference_target = target;
+    markDevDirty(index);
 }
 
 /// resolveExport per PORT.md §1, with seen-set cycle protection and
@@ -4089,6 +4115,7 @@ fn loadAndTransform(
             }
             try buildParsedModule(index, bundle, env, file, try childChain(chain, index), false);
             if (modulePtr(index)) |module| module.state = .done;
+            markDevDirty(index);
             return index;
         }
         if (std.mem.startsWith(u8, type_value, "url:")) {
@@ -4202,6 +4229,7 @@ fn loadAndTransform(
             }
             try buildParsedModule(index, bundle, env, file, try childChain(chain, index), false);
             if (modulePtr(index)) |module| module.state = .done;
+            markDevDirty(index);
             return index;
         }
     }
@@ -4244,6 +4272,7 @@ fn loadAndTransform(
         }
         try buildParsedModule(index, bundle, env, file, try childChain(chain, index), false);
         if (modulePtr(index)) |module| module.state = .done;
+        markDevDirty(index);
         return index;
     }
 
@@ -4332,6 +4361,7 @@ fn loadAndTransform(
     }
     try buildParsedModule(index, bundle, env, file, try childChain(chain, index), false);
     if (modulePtr(index)) |module| module.state = .done;
+    markDevDirty(index);
     return index;
 }
 
@@ -4429,6 +4459,7 @@ fn placeholderTarget(
         if (modulePtr(index)) |module| {
             if (module.state == .empty) nodes.items[index].module_type = .module;
         }
+        markDevDirty(index);
         return index;
     }
     const variant = variantFor(resolved.module_type, effectiveTypeAttr(attrs));
@@ -4436,6 +4467,7 @@ fn placeholderTarget(
     if (modulePtr(index)) |module| {
         if (module.state == .empty) nodes.items[index].module_type = resolved.module_type;
     }
+    markDevDirty(index);
     return index;
 }
 
@@ -4923,6 +4955,7 @@ fn directiveOf(tree: *ast.Tree, stmt: NodeIndex) ?Directive {
 }
 
 fn recordCssImport(importer: usize, target: usize, order: usize) BuildError!void {
+    markDevDirty(importer);
     const assoc = try css_imports.getOrPut(importer);
     if (!assoc.found_existing) assoc.value_ptr.* = .empty;
     for (assoc.value_ptr.items) |existing| {
@@ -7143,6 +7176,7 @@ fn linkModule(
             !std.mem.eql(u8, config.bundles[bundle].name, config.client_bundle) and
             nodes.items[target].kind == .client_entry)
         {
+            markDevDirty(index);
             const assoc = try client_entry_imports.getOrPut(index);
             if (!assoc.found_existing) assoc.value_ptr.* = .empty;
             var exists = false;
@@ -15215,6 +15249,13 @@ fn resetGraphState() BuildError!void {
     emit_root_scopes = &.{};
     emit_root_symbols = &.{};
     dev_emitted = std.StringHashMap([]const u8).init(alloc());
+    dev_stat_emitted_bytes = 0;
+    dev_stat_graph_bytes = 0;
+    dev_stat_graph_calls = 0;
+    dev_dirty = std.AutoHashMap(usize, void).init(alloc());
+    dev_sent_url_assets = 0;
+    dev_sent_glob_dirs = 0;
+    dev_sent_references = std.AutoHashMap(u64, u64).init(alloc());
 }
 
 pub fn build(config_json: []const u8) BuildError![]const u8 {
@@ -15596,8 +15637,28 @@ fn writeJsonStringOrNull(writer: anytype, value: ?[]const u8) BuildError!void {
     if (value) |text| try jsonEscape(writer, text) else try writer.writeAll("null");
 }
 
-fn devGraphJson() BuildError![]const u8 {
+/// Serialize graph metadata for the host. `full` (devLoad)
+/// sends every module; otherwise only the delta since the
+/// last send: dirty modules, new references/assets/glob
+/// dirs, and the watch files of dirty modules. The host
+/// merges deltas additively into its generation graph, so
+/// the shape is identical either way. Dirty state clears
+/// only after a successful serialization.
+fn devGraphJson(full: bool) BuildError![]const u8 {
+    var indices: std.ArrayList(usize) = .empty;
+    if (full) {
+        try indices.ensureTotalCapacity(alloc(), nodes.items.len);
+        for (0..nodes.items.len) |index| indices.appendAssumeCapacity(index);
+    } else {
+        try indices.ensureTotalCapacity(alloc(), dev_dirty.count());
+        var it = dev_dirty.keyIterator();
+        while (it.next()) |key| indices.appendAssumeCapacity(key.*);
+        std.mem.sort(usize, indices.items, {}, std.sort.asc(usize));
+    }
     var out: std.ArrayList(u8) = .empty;
+    // Presize: growth doubling in the bump arena retains
+    // every intermediate buffer for the generation.
+    out.ensureTotalCapacity(alloc(), @min(indices.items.len *| 1200 +| 4096, 64 * 1024 * 1024)) catch {};
     const writer = bufWriter(&out);
     try writer.writeAll("{\"bundles\":{");
     for (config.bundles, 0..) |*bundle, bundle_idx| {
@@ -15618,8 +15679,9 @@ fn devGraphJson() BuildError![]const u8 {
         try writer.writeAll("]}");
     }
     try writer.writeAll("},\"modules\":[");
-    for (nodes.items, 0..) |node, index| {
-        if (index > 0) try writer.writeByte(',');
+    for (indices.items, 0..) |index, position| {
+        const node = nodes.items[index];
+        if (position > 0) try writer.writeByte(',');
         const module = modulePtr(index);
         try writer.writeAll("{\"id\":");
         try jsonEscape(writer, node.key);
@@ -15718,23 +15780,43 @@ fn devGraphJson() BuildError![]const u8 {
         try writer.writeAll("]}");
     }
     try writer.writeAll("],\"references\":[");
-    for (try referenceTargets(), 0..) |reference, i| {
-        if (i > 0) try writer.writeByte(',');
-        const target_node = nodes.items[reference.target];
-        try writer.writeAll("{\"target\":");
-        try jsonEscape(writer, target_node.key);
-        try writer.writeAll(",\"file\":");
-        try jsonEscape(writer, target_node.file);
-        try writer.print(",\"isClient\":{}", .{reference.is_client});
-        try writer.writeAll(",\"exports\":[");
-        for (try enumeratedNames(reference.target), 0..) |name, j| {
-            if (j > 0) try writer.writeByte(',');
-            try jsonEscape(writer, name);
+    var sent_references: std.ArrayList(struct { key: u64, hash: u64 }) = .empty;
+    if (full or dev_dirty.count() > 0) {
+        var first_reference = true;
+        for (try referenceTargets()) |reference| {
+            const key = (@as(u64, @intCast(reference.target)) << 1) |
+                @as(u64, @intFromBool(reference.is_client));
+            // A reference's export names grow as its export
+            // closure loads, which need not dirty the target
+            // itself; resend when the names change.
+            const names = try enumeratedNames(reference.target);
+            var hasher = std.hash.Wyhash.init(0);
+            for (names) |name| {
+                hasher.update(name);
+                hasher.update("\x00");
+            }
+            const hash = hasher.final();
+            if (!full and dev_sent_references.get(key) == hash and
+                !dev_dirty.contains(reference.target)) continue;
+            try sent_references.append(alloc(), .{ .key = key, .hash = hash });
+            if (!first_reference) try writer.writeByte(',');
+            first_reference = false;
+            const target_node = nodes.items[reference.target];
+            try writer.writeAll("{\"target\":");
+            try jsonEscape(writer, target_node.key);
+            try writer.writeAll(",\"file\":");
+            try jsonEscape(writer, target_node.file);
+            try writer.print(",\"isClient\":{}", .{reference.is_client});
+            try writer.writeAll(",\"exports\":[");
+            for (names, 0..) |name, j| {
+                if (j > 0) try writer.writeByte(',');
+                try jsonEscape(writer, name);
+            }
+            try writer.writeAll("]}");
         }
-        try writer.writeAll("]}");
     }
     try writer.writeAll("],\"assets\":[");
-    for (url_assets.items, 0..) |asset, i| {
+    for (url_assets.items[dev_sent_url_assets..], 0..) |asset, i| {
         if (i > 0) try writer.writeByte(',');
         try writer.writeAll("{\"file\":");
         try jsonEscape(writer, asset.file);
@@ -15746,7 +15828,8 @@ fn devGraphJson() BuildError![]const u8 {
     }
     try writer.writeAll("],\"cssAssets\":[");
     var first_css_asset = true;
-    for (nodes.items, 0..) |node, index| {
+    for (indices.items) |index| {
+        const node = nodes.items[index];
         const module = modulePtr(index) orelse continue;
         const css = module.css orelse continue;
         if (!first_css_asset) try writer.writeByte(',');
@@ -15763,7 +15846,8 @@ fn devGraphJson() BuildError![]const u8 {
     try writer.writeAll("],\"watchFiles\":[");
     var seen = std.StringHashMap(void).init(alloc());
     var first_file = true;
-    for (nodes.items) |node| {
+    for (indices.items) |index| {
+        const node = nodes.items[index];
         if (node.kind == .external) continue;
         const file = node.file;
         if (file.len == 0 or file[0] == 0) continue;
@@ -15775,7 +15859,7 @@ fn devGraphJson() BuildError![]const u8 {
         first_file = false;
         try jsonEscape(writer, file);
     }
-    for (url_assets.items) |asset| {
+    for (url_assets.items[dev_sent_url_assets..]) |asset| {
         if (seen.contains(asset.source_path)) continue;
         try seen.put(asset.source_path, {});
         if (!first_file) try writer.writeByte(',');
@@ -15784,7 +15868,7 @@ fn devGraphJson() BuildError![]const u8 {
     }
     try writer.writeAll("],\"watchDirs\":[");
     var first_dir = true;
-    for (glob_dirs.items) |dir| {
+    for (glob_dirs.items[dev_sent_glob_dirs..]) |dir| {
         if (seen.contains(dir)) continue;
         try seen.put(dir, {});
         if (!first_dir) try writer.writeByte(',');
@@ -15792,6 +15876,14 @@ fn devGraphJson() BuildError![]const u8 {
         try jsonEscape(writer, dir);
     }
     try writer.writeAll("]}");
+    dev_stat_graph_calls += 1;
+    dev_stat_graph_bytes += out.items.len;
+    dev_dirty.clearRetainingCapacity();
+    dev_sent_url_assets = url_assets.items.len;
+    dev_sent_glob_dirs = glob_dirs.items.len;
+    for (sent_references.items) |sent| {
+        dev_sent_references.put(sent.key, sent.hash) catch {};
+    }
     return out.items;
 }
 
@@ -15826,7 +15918,7 @@ pub fn devLoad(config_json: []const u8) BuildError![]const u8 {
         }
     }
     dev_loaded = true;
-    return devGraphJson();
+    return devGraphJson(true);
 }
 
 fn devBundleIndex(name: []const u8) BuildError!usize {
@@ -15886,7 +15978,7 @@ pub fn devResolve(request_json: []const u8) BuildError![]const u8 {
     else
         @tagName(nodes.items[index].module_type));
     try writer.writeAll(",\"graph\":");
-    try writer.writeAll(try devGraphJson());
+    try writer.writeAll(try devGraphJson(false));
     try writer.writeByte('}');
     return out.items;
 }
@@ -15915,7 +16007,7 @@ pub fn devLoadRoot(request_json: []const u8) BuildError![]const u8 {
     try writer.writeAll("{\"id\":");
     try jsonEscape(writer, nodes.items[index].key);
     try writer.writeAll(",\"graph\":");
-    try writer.writeAll(try devGraphJson());
+    try writer.writeAll(try devGraphJson(false));
     try writer.writeByte('}');
     return out.items;
 }
@@ -16027,9 +16119,7 @@ fn emitDevModule(index: usize, id: []const u8) BuildError![]const u8 {
             try jsonEscape(writer, nodes.items[target].file);
             try writer.writeAll(",\"token\":\"__JUNDLE_DEV_IMPORT_0__\",\"target\":");
             try jsonEscape(writer, nodes.items[target].key);
-            try writer.writeAll(",\"external\":false,\"kind\":\"static\",\"bindings\":[]}],\"graph\":");
-            try writer.writeAll(try devGraphJson());
-            try writer.writeByte('}');
+            try writer.writeAll(",\"external\":false,\"kind\":\"static\",\"bindings\":[]}]");
             return out.items;
         },
         .module => {},
@@ -16171,6 +16261,12 @@ fn emitDevModule(index: usize, id: []const u8) BuildError![]const u8 {
     } else null;
 
     var out: std.ArrayList(u8) = .empty;
+    // Presize for code + map + imports: growth doubling in
+    // the bump arena retains every intermediate buffer.
+    out.ensureTotalCapacity(
+        alloc(),
+        code.len + (if (map_json) |map| map.len else 0) + imports.items.len * 256 + 1024,
+    ) catch {};
     const writer = bufWriter(&out);
     try writer.writeAll("{\"id\":");
     try jsonEscape(writer, id);
@@ -16202,9 +16298,7 @@ fn emitDevModule(index: usize, id: []const u8) BuildError![]const u8 {
         }
         try writer.writeAll("]}");
     }
-    try writer.writeAll("],\"graph\":");
-    try writer.writeAll(try devGraphJson());
-    try writer.writeByte('}');
+    try writer.writeAll("]");
     return out.items;
 }
 
@@ -16216,12 +16310,40 @@ pub fn devModule(request: []const u8) BuildError![]const u8 {
         break :blk jsonString(jsonGet(parsed.value, "id")) orelse
             return fail("dev module request missing id", .{});
     } else request;
-    if (dev_emitted.get(id)) |cached| return cached;
     const index = node_by_key.get(id) orelse
         return fail("unknown dev module \"{s}\"", .{id});
-    const emitted = try emitDevModule(index, id);
-    try dev_emitted.put(try alloc().dupe(u8, id), emitted);
-    return emitted;
+    // dev_emitted caches the emitted prefix (id/code/map/
+    // imports); the graph delta is composed per request so
+    // no module retains a graph copy.
+    const prefix = if (dev_emitted.get(id)) |cached| cached else blk: {
+        const emitted = try emitDevModule(index, id);
+        try dev_emitted.put(try alloc().dupe(u8, id), emitted);
+        dev_stat_emitted_bytes += emitted.len;
+        break :blk emitted;
+    };
+    if (profile.enabled() and dev_emitted.count() % 100 == 0) {
+        const s = bump.stats();
+        std.debug.print(
+            "jundle-devmem emitted_count={d} emitted_bytes={d} graph_calls={d} graph_bytes={d} nodes={d} bump_requested={d} bump_reserved={d}\n",
+            .{
+                dev_emitted.count(),
+                dev_stat_emitted_bytes,
+                dev_stat_graph_calls,
+                dev_stat_graph_bytes,
+                nodes.items.len,
+                s.requested_bytes,
+                s.reserved_bytes,
+            },
+        );
+    }
+    var out: std.ArrayList(u8) = .empty;
+    out.ensureTotalCapacity(alloc(), prefix.len + 4096) catch {};
+    const writer = bufWriter(&out);
+    try writer.writeAll(prefix);
+    try writer.writeAll(",\"graph\":");
+    try writer.writeAll(try devGraphJson(false));
+    try writer.writeByte('}');
+    return out.items;
 }
 
 fn ensureCssClosure(index: usize, seen: *std.AutoHashMap(usize, void)) BuildError!void {
@@ -16280,6 +16402,7 @@ pub fn devCss(id: []const u8) BuildError![]const u8 {
         .{ try replaceExt(nodes.items[target].file, ""), shortHash(text) },
     );
     css.asset_modules = asset_modules.items;
+    markDevDirty(target);
     return text;
 }
 

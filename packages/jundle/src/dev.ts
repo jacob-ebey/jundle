@@ -286,6 +286,16 @@ type Generation = {
   session: CoreSession;
   graph: DevGraph;
   modules: Map<string, GraphModule>;
+  /** Positions in graph.modules/references/assets/cssAssets
+   * by identity key, so merging a graph delta updates the
+   * arrays in place instead of rebuilding them (and the
+   * merge maps) from the whole graph on every module. */
+  moduleIndex: Map<string, number>;
+  referenceIndex: Map<string, number>;
+  assetIndex: Map<string, number>;
+  cssAssetIndex: Map<string, number>;
+  watchFileSet: Set<string>;
+  watchDirSet: Set<string>;
   code: Map<string, DevModuleCode>;
   codeLoading: Map<string, Promise<DevModuleCode>>;
   refcount: number;
@@ -421,8 +431,22 @@ export class ModuleService implements DevModuleService {
       const generation: Generation = {
         id,
         session,
-        graph,
+        graph: {
+          bundles: graph.bundles,
+          modules: [],
+          references: [],
+          assets: [],
+          cssAssets: [],
+          watchFiles: [],
+          watchDirs: [],
+        },
         modules: new Map(),
+        moduleIndex: new Map(),
+        referenceIndex: new Map(),
+        assetIndex: new Map(),
+        cssAssetIndex: new Map(),
+        watchFileSet: new Set(),
+        watchDirSet: new Set(),
         code: new Map(),
         codeLoading: new Map(),
         refcount: 0,
@@ -437,34 +461,81 @@ export class ModuleService implements DevModuleService {
     }
   }
 
+  /**
+   * Merge a graph snapshot or delta into a generation. The
+   * core sends the full graph on devLoad and only changed
+   * metadata afterwards; merging is additive and in place
+   * (identity-keyed positions), so a one-module delta costs
+   * O(delta), not O(graph).
+   */
   private mergeGraph(generation: Generation, graph: DevGraph) {
+    generation.graph.bundles = graph.bundles;
     for (const mod of graph.modules) {
       const existing = generation.modules.get(mod.id);
       // Loaded state is monotonic within a generation; a
       // stale snapshot merging late must not regress it.
       if (existing?.loaded && !mod.loaded) continue;
       generation.modules.set(mod.id, mod);
+      const position = generation.moduleIndex.get(mod.id);
+      if (position === undefined) {
+        generation.moduleIndex.set(mod.id, generation.graph.modules.length);
+        generation.graph.modules.push(mod);
+      } else {
+        generation.graph.modules[position] = mod;
+      }
     }
-    const references = new Map(
-      generation.graph.references.map((ref) => [`${ref.target}\0${ref.isClient}`, ref]),
-    );
     for (const ref of graph.references) {
-      references.set(`${ref.target}\0${ref.isClient}`, ref);
+      const key = `${ref.target}\0${ref.isClient}`;
+      const position = generation.referenceIndex.get(key);
+      if (position === undefined) {
+        generation.referenceIndex.set(key, generation.graph.references.length);
+        generation.graph.references.push(ref);
+      } else {
+        generation.graph.references[position] = ref;
+      }
     }
-    const assets = new Map(generation.graph.assets.map((asset) => [asset.file, asset]));
-    for (const asset of graph.assets) assets.set(asset.file, asset);
-    const cssAssets = new Map(generation.graph.cssAssets.map((asset) => [asset.id, asset]));
-    for (const asset of graph.cssAssets) cssAssets.set(asset.id, asset);
-    generation.graph = {
-      bundles: graph.bundles,
-      modules: [...generation.modules.values()],
-      references: [...references.values()],
-      assets: [...assets.values()],
-      cssAssets: [...cssAssets.values()],
-      watchFiles: [...new Set([...generation.graph.watchFiles, ...graph.watchFiles])],
-      watchDirs: [...new Set([...generation.graph.watchDirs, ...graph.watchDirs])],
-    };
+    for (const asset of graph.assets) {
+      const position = generation.assetIndex.get(asset.file);
+      if (position === undefined) {
+        generation.assetIndex.set(asset.file, generation.graph.assets.length);
+        generation.graph.assets.push(asset);
+      } else {
+        generation.graph.assets[position] = asset;
+      }
+    }
+    for (const asset of graph.cssAssets) {
+      const position = generation.cssAssetIndex.get(asset.id);
+      if (position === undefined) {
+        generation.cssAssetIndex.set(asset.id, generation.graph.cssAssets.length);
+        generation.graph.cssAssets.push(asset);
+      } else {
+        generation.graph.cssAssets[position] = asset;
+      }
+    }
+    for (const file of graph.watchFiles) {
+      if (generation.watchFileSet.has(file)) continue;
+      generation.watchFileSet.add(file);
+      generation.graph.watchFiles.push(file);
+    }
+    for (const dir of graph.watchDirs) {
+      if (generation.watchDirSet.has(dir)) continue;
+      generation.watchDirSet.add(dir);
+      generation.graph.watchDirs.push(dir);
+    }
     for (const listener of this.discoverListeners) listener();
+  }
+
+  /** Rebuild merge indexes after code that rewrites
+   * generation.graph directly (structural seeding). */
+  private rebuildGraphIndexes(generation: Generation) {
+    generation.moduleIndex = new Map(generation.graph.modules.map((mod, i) => [mod.id, i]));
+    generation.referenceIndex = new Map(
+      generation.graph.references.map((ref, i) => [`${ref.target}\0${ref.isClient}`, i]),
+    );
+    generation.assetIndex = new Map(generation.graph.assets.map((asset, i) => [asset.file, i]));
+    generation.cssAssetIndex = new Map(generation.graph.cssAssets.map((asset, i) => [asset.id, i]));
+    generation.watchFileSet = new Set(generation.graph.watchFiles);
+    generation.watchDirSet = new Set(generation.graph.watchDirs);
   }
 
   onInvalidate(listener: (files: string[]) => void) {
@@ -1146,7 +1217,12 @@ export class ModuleService implements DevModuleService {
       code = { id, code: this.manifestCode(generation, mod.file, imports), imports };
     } else {
       code = await generation.session.devModule(id);
-      if (code.graph) this.mergeGraph(generation, code.graph);
+      if (code.graph) {
+        this.mergeGraph(generation, code.graph);
+        // The graph delta is merged; retaining it on every
+        // cached module would keep a graph copy per module.
+        delete code.graph;
+      }
       code = { ...code, code: await this.expandClosureTokens(generation, code.code) };
     }
     generation.code.set(cacheKey, code);
@@ -1897,6 +1973,7 @@ export class ModuleService implements DevModuleService {
       watchFiles: [...new Set([...generation.graph.watchFiles, ...previous.graph.watchFiles])],
       watchDirs: [...new Set([...generation.graph.watchDirs, ...previous.graph.watchDirs])],
     };
+    this.rebuildGraphIndexes(generation);
     return true;
   }
 

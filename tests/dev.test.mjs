@@ -1504,3 +1504,60 @@ test("HMR update loads the new module version through its dev URL", async (t) =>
   assert.equal(after.status, 200);
   assert.match(await after.text(), /msg \+ "!"/);
 });
+
+test("dev graph responses are deltas, not a full graph per module", async (t) => {
+  // Arrange: a chain of modules; loading each one discovers
+  // the next. Regression test for quadratic retention: every
+  // devModule response used to embed the entire graph, and
+  // both core and host cached a copy per module.
+  const { CoreSession } = await import("../packages/jundle/dist/node/build.js");
+  const count = 30;
+  const files = { "src/server.js": "export default { fetch: () => new Response('ok') };\n" };
+  for (let i = 0; i < count; i++) {
+    files[`src/m${i}.js`] =
+      i + 1 < count
+        ? `import { v${i + 1} } from "./m${i + 1}.js";\nexport const v${i} = v${i + 1} + 1;\n`
+        : `export const v${i} = 0;\n`;
+  }
+  files["src/client.js"] = 'import { v0 } from "./m0.js";\nconsole.log(v0);\n';
+  const root = makeProject(t, files);
+  const session = new CoreSession();
+  t.after(() => session.close());
+  const graph = await session.devLoad({
+    root,
+    clientBundle: "browser",
+    serverBundle: "node",
+    bundles: {
+      browser: { entries: ["./src/client.js"], platform: "browser" },
+      node: { entries: ["./src/server.js"], platform: "node" },
+    },
+    plugins: [],
+  });
+
+  // Act: emit every module in the chain.
+  const seen = new Set(graph.modules.map((mod) => mod.id));
+  const client = await session.devModule("browser::src/client.js");
+  for (const mod of client.graph.modules) seen.add(mod.id);
+  let graphModuleEntries = client.graph.modules.length;
+  let lastGraphModules = 0;
+  for (let i = 0; i < count; i++) {
+    const code = await session.devModule(`browser::src/m${i}.js`);
+    assert.ok(code.graph, "module response carries a graph delta");
+    graphModuleEntries += code.graph.modules.length;
+    lastGraphModules = code.graph.modules.length;
+    for (const mod of code.graph.modules) seen.add(mod.id);
+  }
+
+  // Assert: metadata for every module arrived exactly through
+  // the deltas, total delta entries stay linear in graph size
+  // (a full graph per module would be ~count^2/2), and a late
+  // response carries almost nothing new.
+  for (let i = 0; i < count; i++) {
+    assert.ok(seen.has(`browser::src/m${i}.js`), `m${i} metadata delivered`);
+  }
+  assert.ok(
+    graphModuleEntries <= count * 4,
+    `graph delta entries ${graphModuleEntries} should be linear, not quadratic`,
+  );
+  assert.ok(lastGraphModules <= 4, `late delta has ${lastGraphModules} modules`);
+});
